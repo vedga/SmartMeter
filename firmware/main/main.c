@@ -61,6 +61,93 @@ static uint8_t           s_retry_mode;
 static esp_timer_handle_t s_retry_timer;
 
 /* ------------------------------------------------------------------------- */
+/* Basic cluster LocationDescription (persisted per meter)                   */
+/* ------------------------------------------------------------------------- */
+#define VEDGA_LOCATION_MAX 16
+
+static char s_location[2][VEDGA_LOCATION_MAX + 1];
+
+static int ep_to_index(uint8_t ep)
+{
+    if (ep == VEDGA_EP_METER1) {
+        return 0;
+    }
+    if (ep == VEDGA_EP_METER2) {
+        return 1;
+    }
+    return -1;
+}
+
+static void location_set(uint8_t index, const char *text, size_t len)
+{
+    if (index >= 2 || !text) {
+        return;
+    }
+    if (len > VEDGA_LOCATION_MAX) {
+        len = VEDGA_LOCATION_MAX;
+    }
+    s_location[index][0] = (char)len;
+    memcpy(&s_location[index][1], text, len);
+}
+
+static void location_load(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open("vedga", NVS_READONLY, &handle) != ESP_OK) {
+        for (int i = 0; i < 2; i++) {
+            location_set(i, "", 0);
+        }
+        return;
+    }
+
+    for (int i = 0; i < 2; i++) {
+        char   key[16];
+        char   value[VEDGA_LOCATION_MAX + 1] = {0};
+        size_t len                            = sizeof(value);
+
+        snprintf(key, sizeof(key), "m%d_loc", i + 1);
+        if (nvs_get_str(handle, key, value, &len) == ESP_OK) {
+            location_set(i, value, strlen(value));
+        } else {
+            location_set(i, "", 0);
+        }
+    }
+
+    nvs_close(handle);
+}
+
+static void location_save(uint8_t ep, const void *value, uint16_t size)
+{
+    int index = ep_to_index(ep);
+    if (index < 0 || !value || size < 1) {
+        return;
+    }
+
+    const uint8_t *zcl_str = (const uint8_t *)value;
+    size_t         len     = zcl_str[0];
+    if (len > VEDGA_LOCATION_MAX) {
+        len = VEDGA_LOCATION_MAX;
+    }
+    if (len > size - 1) {
+        len = size - 1;
+    }
+
+    char text[VEDGA_LOCATION_MAX + 1] = {0};
+    memcpy(text, &zcl_str[1], len);
+    location_set(index, text, len);
+
+    nvs_handle_t handle;
+    if (nvs_open("vedga", NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    char key[16];
+    snprintf(key, sizeof(key), "m%d_loc", index + 1);
+    nvs_set_str(handle, key, text);
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+/* ------------------------------------------------------------------------- */
 /* Retry helper                                                              */
 /* ------------------------------------------------------------------------- */
 static void commissioning_retry_cb(void *arg)
@@ -188,7 +275,7 @@ static void control_task(void *arg)
 /* ------------------------------------------------------------------------- */
 /* ZCL data model                                                            */
 /* ------------------------------------------------------------------------- */
-static void add_basic_cluster(ezb_af_ep_desc_t ep_desc)
+static void add_basic_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
 {
     ezb_zcl_basic_cluster_server_config_t cfg = {
         .zcl_version  = 0x08,
@@ -202,6 +289,8 @@ static void add_basic_cluster(ezb_af_ep_desc_t ep_desc)
     ezb_zcl_basic_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_BASIC_SW_BUILD_ID_ID, (void *)VEDGA_SW_BUILD_ID);
     ezb_zcl_basic_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_BASIC_APPLICATION_VERSION_ID, &(uint8_t){VEDGA_APP_VERSION});
     ezb_zcl_basic_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_BASIC_HW_VERSION_ID, &(uint8_t){VEDGA_HW_VERSION});
+    ezb_zcl_basic_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_BASIC_LOCATION_DESCRIPTION_ID,
+                                        s_location[index % 2]);
 
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
@@ -209,13 +298,23 @@ static void add_basic_cluster(ezb_af_ep_desc_t ep_desc)
 static void add_metering_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
 {
     ezb_zcl_metering_cluster_server_config_t cfg = {
-        .current_summation_delivered = meter_volume_liters(index),
-        .status                      = 0,
+        .current_summation_delivered = meter_total_ml(index),
+        .status                      = meter_status_bits(index),
         .unit_of_measure             = 0x05, /* litres */
-        .summation_formatting        = 0x00,
+        .summation_formatting        = 0x03, /* three decimal places (value is in ml) */
         .metering_device_type        = 0x02, /* water */
     };
     ezb_zcl_cluster_desc_t desc = ezb_zcl_metering_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_SERVER);
+
+    uint32_t multiplier    = 1;
+    uint32_t divisor       = 1;
+    uint8_t  demand_format = 0x00; /* integer litres per hour */
+    int32_t  demand        = 0;
+
+    ezb_zcl_metering_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_METERING_MULTIPLIER_ID, &multiplier);
+    ezb_zcl_metering_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_METERING_DIVISOR_ID, &divisor);
+    ezb_zcl_metering_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_METERING_DEMAND_FORMATTING_ID, &demand_format);
+    ezb_zcl_metering_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID, &demand);
 
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
@@ -245,23 +344,35 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     };
     ezb_zcl_cluster_desc_t desc = ezb_zcl_custom_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_SERVER);
 
-    uint32_t pulses = meter_pulse_count(index);
-    uint32_t volume = meter_volume_liters(index);
-    uint16_t ppl    = meter_pulses_per_liter(index);
-    uint16_t deb    = meter_debounce_ms(index);
+    uint32_t pulses     = meter_pulse_count(index);
+    uint16_t ppl        = meter_pulses_per_liter(index);
+    uint16_t deb        = meter_debounce_ms(index);
+    uint16_t leak_after = meter_leak_after_min(index);
+    uint16_t leak_ack   = 0;
+    uint16_t flow_win   = meter_flow_window_s(index);
+    uint64_t base_ml    = meter_base_ml(index);
 
-    ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_PULSE_COUNT, EZB_ZCL_ATTR_TYPE_UINT32,
-                                         EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &pulses);
-    ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_VOLUME_LITERS, EZB_ZCL_ATTR_TYPE_UINT32,
-                                         EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &volume);
-    ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_PULSES_PER_LITER, EZB_ZCL_ATTR_TYPE_UINT16,
-                                         EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE |
-                                             EZB_ZCL_ATTR_ACCESS_PERSISTENT,
-                                         &ppl);
-    ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_DEBOUNCE_MS, EZB_ZCL_ATTR_TYPE_UINT16,
-                                         EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE |
-                                             EZB_ZCL_ATTR_ACCESS_PERSISTENT,
-                                         &deb);
+    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_PULSE_COUNT, EZB_ZCL_ATTR_TYPE_UINT32,
+                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING,
+                                               VEDGA_MANUFACTURER_CODE, &pulses);
+    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_PULSES_PER_LITER, EZB_ZCL_ATTR_TYPE_UINT16,
+                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
+                                               VEDGA_MANUFACTURER_CODE, &ppl);
+    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_DEBOUNCE_MS, EZB_ZCL_ATTR_TYPE_UINT16,
+                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
+                                               VEDGA_MANUFACTURER_CODE, &deb);
+    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_LEAK_AFTER_MINUTES, EZB_ZCL_ATTR_TYPE_UINT16,
+                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
+                                               VEDGA_MANUFACTURER_CODE, &leak_after);
+    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_LEAK_ACK, EZB_ZCL_ATTR_TYPE_UINT16,
+                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
+                                               VEDGA_MANUFACTURER_CODE, &leak_ack);
+    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_FLOW_WINDOW_S, EZB_ZCL_ATTR_TYPE_UINT16,
+                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
+                                               VEDGA_MANUFACTURER_CODE, &flow_win);
+    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_BASE_VOLUME_ML, EZB_ZCL_ATTR_TYPE_UINT48,
+                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
+                                               VEDGA_MANUFACTURER_CODE, &base_ml);
 
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
@@ -325,7 +436,7 @@ static esp_err_t add_meter_endpoint(ezb_af_device_desc_t dev_desc, uint8_t ep_id
     ezb_af_ep_desc_t ep_desc = ezb_af_create_endpoint_desc(&ep_cfg);
 
     ESP_LOGD(TAG, "ep %u: basic", ep_id);
-    add_basic_cluster(ep_desc);
+    add_basic_cluster(ep_desc, index);
     ESP_LOGD(TAG, "ep %u: identify", ep_id);
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(
         ep_desc, ezb_zcl_identify_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_SERVER)));
@@ -348,6 +459,8 @@ static esp_err_t add_meter_endpoint(ezb_af_device_desc_t dev_desc, uint8_t ep_id
 static esp_err_t create_device(void)
 {
     ezb_af_device_desc_t dev_desc = ezb_af_create_device_desc();
+
+    location_load();
 
     ESP_LOGD(TAG, "create ep1");
     ESP_RETURN_ON_ERROR(add_meter_endpoint(dev_desc, VEDGA_EP_METER1, 0, true), TAG, "Failed to add endpoint 1");
@@ -373,6 +486,13 @@ static void core_action_handler(ezb_zcl_core_action_callback_id_t callback_id, v
     }
 
     switch (callback_id) {
+    case EZB_ZCL_CORE_SET_ATTR_VALUE_CB_ID: {
+        ezb_zcl_set_attr_value_message_t *msg = (ezb_zcl_set_attr_value_message_t *)message;
+        if (msg && msg->info.cluster_id == EZB_ZCL_CLUSTER_ID_BASIC &&
+            msg->in.attribute.id == EZB_ZCL_ATTR_BASIC_LOCATION_DESCRIPTION_ID) {
+            location_save(msg->info.dst_ep, msg->in.attribute.data.value, msg->in.attribute.data.size);
+        }
+    } break;
     case EZB_ZCL_CORE_DEFAULT_RSP_CB_ID: {
         ezb_zcl_cmd_default_rsp_message_t *rsp = (ezb_zcl_cmd_default_rsp_message_t *)message;
         ESP_LOGD(TAG, "default response: status 0x%02x", rsp->in.status_code);
@@ -481,6 +601,9 @@ static void zigbee_task(void *arg)
 {
     (void)arg;
 
+    const esp_partition_t *run_part = esp_ota_get_running_partition();
+    bool running_partition_is_ota = run_part && strcmp(run_part->label, "factory") != 0;
+
     esp_zigbee_config_t config = VEDGA_DEFAULT_CONFIG();
 
     ESP_LOGD(TAG, "esp_zigbee_init");
@@ -503,8 +626,12 @@ static void zigbee_task(void *arg)
      * does not roll it back. A firmware that crashes before this point will
      * be rolled back to the previous slot on the next reset. */
 #if !VEDGA_OTA_SKIP_MARK_VALID
-    esp_ota_mark_app_valid_cancel_rollback();
-    ESP_LOGI(TAG, "OTA image marked valid");
+    if (running_partition_is_ota) {
+        esp_ota_mark_app_valid_cancel_rollback();
+        ESP_LOGI(TAG, "OTA image marked valid");
+    } else {
+        ESP_LOGI(TAG, "Running from factory, nothing to mark valid");
+    }
 #else
     ESP_LOGW(TAG, "OTA mark-valid SKIPPED (VEDGA_OTA_SKIP_MARK_VALID=1)");
 #endif
@@ -594,8 +721,12 @@ void app_main(void)
 
     const esp_partition_t *running = esp_ota_get_running_partition();
     const esp_app_desc_t  *desc    = esp_app_get_description();
-    esp_ota_img_states_t   ota_state = ESP_OTA_IMG_UNDEFINED;
-    esp_ota_get_state_partition(running, &ota_state);
+    /* Only OTA slots carry an OTA state; reading it from `factory` logs an error. */
+    bool     in_ota_slot = running && strcmp(running->label, "factory") != 0;
+    esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+    if (in_ota_slot) {
+        esp_ota_get_state_partition(running, &ota_state);
+    }
     ESP_LOGI(TAG, "Vedga Smart Meter starting: partition=%s, app=%s v%s, ota_version=0x%08lx, sw=%s, reset_reason=%d, ota_state=%d",
              running ? running->label : "?", desc->project_name, desc->version,
              (unsigned long)VEDGA_OTA_FILE_VERSION, VEDGA_FW_VERSION, esp_reset_reason(), (int)ota_state);
