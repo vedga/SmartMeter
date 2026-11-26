@@ -147,7 +147,7 @@ const definition = {
     zigbeeModel: ['Vedga Smart Meter'],
     model: 'Vedga Smart Meter',
     vendor: 'Vedga',
-    description: 'Smart meter with two dry-contact pulse inputs (water meters)',
+    description: 'Two water meters: m³ totals, flow L/h, leak alarm, configurable base reading',
     ota: true,
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
