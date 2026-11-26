@@ -188,7 +188,7 @@ idf.py -p /dev/ttyACM0 flash
 ```bash
 cd /workspace/firmware
 idf.py build
-./tools/make_ota_image.sh   # → dist/1234-0001-00000001-ota-file.zigbee
+./tools/make_ota_image.sh   # → dist/1234-0001-0A000000-ota-file.zigbee
 ```
 
 Скрипт читает `manufacturer code` / `image type` / `file version` из
@@ -224,9 +224,9 @@ idf.py build
 | Пины | **GPIO0** — счётчик 1, **GPIO1** — счётчик 2 |
 | Фронт | замыкание → падение уровня, `GPIO_INTR_NEGEDGE` |
 | Антидребезг | 50 мс (настраивается) |
-| Цена импульса | 1 импульс = 1 литр (настраивается) |
-| Хранение | NVS, namespace `vedga`, ключи `m1_cnt`, `m1_ppl`, `m1_deb` и т.д. |
-| Сохранение | раз в 60 с при наличии изменений (защита flash от износа) |
+| Цена импульса | 1 импульс = 1 литр (настраивается); внутренний учёт — в мл |
+| Хранение | NVS, namespace `vedga`: `m1_cnt`, `m1_base`, `m1_ppl`, `m1_deb`, `m1_leak`, `m1_win`, `m1_lflag`, `m1_loc` |
+| Сохранение | при изменениях: через 5 с после последнего импульса, но не реже 60 с при непрерывном потоке |
 
 ### 6.2. Питание
 
@@ -292,13 +292,14 @@ OTA Upgrade `0x0019` — **client** на EP1.
 | Атрибут | Значение |
 |---|---|
 | ZCLVersion | 8 |
-| ApplicationVersion | 13 (`VEDGA_APP_VERSION`, номер сборки) |
+| ApplicationVersion | 14 (`VEDGA_APP_VERSION`, номер сборки) |
 | HWVersion | 1 |
 | ManufacturerName | `Vedga` |
 | ModelIdentifier | `Vedga Smart Meter` |
 | DateCode | `20261126` |
 | PowerSource | Battery (`0x03`) |
-| SWBuildID | `0.9.4` (из `VEDGA_FW_VERSION`, версия релиза) |
+| SWBuildID | `0.10.0` (из `VEDGA_FW_VERSION`, версия релиза) |
+| LocationDescription | `0x0010`, строка ≤16 байт, read/write, persist в NVS (`m1_loc`/`m2_loc`) |
 
 > `ModelIdentifier` должен **точно** совпадать с `zigbeeModel` в конвертере z2m.
 
@@ -308,22 +309,32 @@ OTA Upgrade `0x0019` — **client** на EP1.
 |---|---|
 | MeteringDeviceType | `0x02` (Water) |
 | UnitOfMeasure | `0x05` (litres) |
-| CurrentSummationDelivered | объём в литрах (uint48) |
-| Status | `0x00` |
-| SummationFormatting | `0x00` |
+| CurrentSummationDelivered | объём в **миллилитрах** (uint48), `SummationFormatting=3` → 3 знака после запятой |
+| InstantaneousDemand | мгновенный расход, int24, **л/ч**; окно — `FlowWindowSeconds` |
+| Multiplier / Divisor | `1` / `1` (uint24) |
+| DemandFormatting | `0x00` (целые л/ч) |
+| Status | bitmap8: bit0 — защёлкнутая протечка, остальные 0 |
+| SummationFormatting | `0x03` |
+
+`CurrentSummationDelivered` = `BaseVolumeMl` + импульсы × 1000 / `PulsesPerLiter`.
+z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
 
 ### 8.4. Кастомный кластер Vedga `0xFC00` (оба EP)
 
 | Attr ID | Имя | Тип | Доступ | По умолчанию |
 |---|---|---|---|---|
 | `0x0000` | PulseCount | uint32 | read + report | 0 |
-| `0x0001` | VolumeLiters | uint32 | read + report | 0 |
-| `0x0002` | PulsesPerLiter | uint16 | read/write + persist | 1 |
-| `0x0003` | DebounceMs | uint16 | read/write + persist | 50 |
+| `0x0001` | PulsesPerLiter | uint16 | read/write + persist | 1 |
+| `0x0002` | DebounceMs | uint16 | read/write + persist | 50 |
+| `0x0003` | LeakAfterMinutes | uint16 | read/write + persist | 1440 (0 = off) |
+| `0x0004` | LeakAck | uint16 | read/write (действие) | 0 |
+| `0x0005` | FlowWindowSeconds | uint16 | read/write + persist | 60 (10–3600) |
+| `0x0006` | BaseVolumeMl | uint48 | read/write + persist | 0 |
 
-Кластер manufacturer-specific, но атрибуты — без manufacturer code (проще для
-z2m-конвертера). Запись `PulsesPerLiter`/`DebounceMs` пересчитывает объём и
-сохраняется в NVS.
+Кластер manufacturer-specific; **все атрибуты добавлены с manufacturer code
+`0x1234`**, поэтому z2m читает/пишет их с `{manufacturerCode: 0x1234}`.
+Запись калибровок/базы/порогов сразу пересчитывает Metering и сохраняется в NVS.
+`LeakAck` (любое значение) снимает защёлкнутый bit0 в `Status`.
 
 ---
 
@@ -339,15 +350,20 @@ z2m-конвертера). Запись `PulsesPerLiter`/`DebounceMs` перес
 - Файл конвертера кладётся в `external_converters/` (рядом с
   `configuration.yaml`).
 - `zigbeeModel` = `Vedga Smart Meter`, `vendor` = `Vedga`, `ota: true`.
-- Показывает `water_1`/`water_2` (литры) и батарею (`battery`, `voltage`).
-- **Кластер Metering `0x0702` в herdsman называется `seMetering`, атрибут —
-  `currentSummDelivered`** (не `msMetering`/`currentSummationDelivered`).
-- Reporting: устройство само настраивает min 1 с / max 3600 с; z2m может
-  переопределить через Configure Reporting (конвертер тоже настраивает).
+- Показывает `water_1`/`water_2` (**м³, 3 знака**), `flow_1/2` (л/ч),
+  `leak_1/2`, `leak_after_hours_1/2`, `flow_window_1/2`, `base_1/2`,
+  `pulses_1/2`, `location_1/2` и батарею (`battery`, `voltage`).
+- **Кластер Metering `0x0702` в herdsman называется `seMetering`**, атрибуты:
+  `currentSummDelivered` (сырые мл), `instantaneousDemand` (л/ч), `status`
+  (bit0 — протечка). Не `msMetering`/`currentSummationDelivered`.
+- Reporting: устройство само настраивает min 1 с / max 3600 с для суммации,
+  min 60 с для расхода/статуса; z2m переопределяет через Configure Reporting
+  (конвертер тоже настраивает).
 - Батарея `0xFF` (АЦП выключен) в конвертере фильтруется, чтобы не показывать
   фиктивные 127 %.
-- Кастомный кластер `0xFC00` z2m не знает — это нормально, он просто не
-  отображается; показания идут через стандартный Metering.
+- Кастомный кластер `0xFC00` z2m видит как неизвестный numeric-кластер
+  (`cluster: '65024'`), атрибуты читаются по числовым ID с
+  `{manufacturerCode: 0x1234}`. Регистрация custom cluster в herdsman не нужна.
 
 ---
 
@@ -358,7 +374,7 @@ z2m-конвертера). Запись `PulsesPerLiter`/`DebounceMs` перес
 | Кластер | OTA Upgrade `0x0019`, client, EP1 |
 | Manufacturer code | `0x1234` (временно) |
 | Image type | `0x0001` |
-| File version | `0x09040000` (текущая 0.9.4; повышать при каждом релизе) |
+| File version | `0x0A000000` (текущая 0.10.0; повышать при каждом релизе) |
 | Разделы | `factory`, `ota_0`, `ota_1` |
 | Block size (client max) | 223 байта (`ezb_zcl_ota_upgrade_set_download_block_size`) |
 | z2m block size | 50 байт (проверено; 100 байт приводят к abort) |
@@ -445,9 +461,11 @@ re-configure.
   вернулось на `ota_0` (v2). Для установки исправленной v3 — flash по USB +
   `erase_region 0xf000 0x2000` (otadata), чтобы загрузиться с `factory`;
   NVS/сеть при этом сохраняются.
-- Текущее состояние: в репозитории **v13 (0.9.4, `0x09040000`)**; на тестовой
-  плате проверена **v11 (0.9.2, `0x09020000`) на `ota_0`**, VALID, в сети.
-  OTA и LED-индикация проверены end-to-end. OTA-клиент:
+- Текущее состояние: в репозитории **0.10.0 (`0x0A000000`)** — добавлены
+  мгновенный расход, протечка/ack, окно расхода, база показаний, Location и
+  точность мл. На тестовой плате пока **v11 (0.9.2, `0x09020000`) на `ota_0`**,
+  VALID, в сети; 0.10.0 ещё не прошита. OTA и LED-индикация проверены
+  end-to-end для предыдущей линейки. OTA-клиент:
   `set_download_retry(ep, 60, 5000)` (до 5 минут без блоков, повтор запроса
   через 5 с).
 - Наблюдение по сети: во время OTA поток блоков периодически пропадает на

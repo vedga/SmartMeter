@@ -9,12 +9,35 @@
  *   - Drop this file into z2m's `external_converters` folder (ESM, `.mjs`).
  */
 
+import {Zcl} from 'zigbee-herdsman';
 import * as fz from 'zigbee-herdsman-converters/converters/fromZigbee';
 import * as exposes from 'zigbee-herdsman-converters/lib/exposes';
 import * as reporting from 'zigbee-herdsman-converters/lib/reporting';
 
 const e = exposes.presets;
 const ea = exposes.access;
+
+const VEDGA_CLUSTER = 0xFC00;
+const VEDGA_CLUSTER_NAME = '65024'; // herdsman's name for an unknown numeric cluster
+const VEDGA_MANUF = 0x1234;
+
+const ATTR = {
+    pulseCount: 0x0000,
+    pulsesPerLiter: 0x0001,
+    debounceMs: 0x0002,
+    leakAfterMinutes: 0x0003,
+    leakAck: 0x0004,
+    flowWindowSeconds: 0x0005,
+    baseVolumeMl: 0x0006,
+};
+
+const writeCustom = async (entity, attribute, value, type) => {
+    await entity.write(
+        VEDGA_CLUSTER,
+        {[attribute]: {value, type}},
+        {manufacturerCode: VEDGA_MANUF},
+    );
+};
 
 const fzVedgaBattery = {
     cluster: 'genPowerCfg',
@@ -32,16 +55,91 @@ const fzVedgaBattery = {
     },
 };
 
+const fzVedgaBasic = {
+    cluster: 'genBasic',
+    type: ['attributeReport', 'readResponse'],
+    convert: (model, msg, publish, options, meta) => {
+        const result = {};
+        const ep = msg.endpoint.ID;
+        if (msg.data.locationDesc !== undefined) {
+            result[`location_${ep}`] = msg.data.locationDesc;
+        }
+        return result;
+    },
+};
+
 const fzVedgaMeter = {
     cluster: 'seMetering',
     type: ['attributeReport', 'readResponse'],
     convert: (model, msg, publish, options, meta) => {
-        if (msg.data.currentSummDelivered === undefined) {
-            return {};
+        const result = {};
+        const ep = msg.endpoint.ID;
+
+        if (msg.data.currentSummDelivered !== undefined) {
+            // The device reports millilitres; publish m³ with 3 decimals.
+            const ml = Number(msg.data.currentSummDelivered);
+            result[`water_${ep}`] = Math.round(ml / 1000) / 1000;
         }
-        // Firmware reports litres directly (UnitOfMeasure = 0x05).
-        const litres = Number(msg.data.currentSummDelivered);
-        return {[`water_${msg.endpoint.ID}`]: litres};
+        if (msg.data.instantaneousDemand !== undefined) {
+            result[`flow_${ep}`] = Number(msg.data.instantaneousDemand); // L/h
+        }
+        if (msg.data.status !== undefined) {
+            result[`leak_${ep}`] = (Number(msg.data.status) & 0x01) !== 0;
+        }
+        return result;
+    },
+};
+
+const fzVedgaCustom = {
+    // herdsman reports unknown numeric clusters under their decimal ID as a string.
+    cluster: VEDGA_CLUSTER_NAME,
+    type: ['attributeReport', 'readResponse'],
+    convert: (model, msg, publish, options, meta) => {
+        const result = {};
+        const ep = msg.endpoint.ID;
+        const data = msg.data;
+
+        if (data[ATTR.pulseCount] !== undefined) {
+            result[`pulses_${ep}`] = Number(data[ATTR.pulseCount]);
+        }
+        if (data[ATTR.leakAfterMinutes] !== undefined) {
+            result[`leak_after_hours_${ep}`] = Number(data[ATTR.leakAfterMinutes]) / 60;
+        }
+        if (data[ATTR.flowWindowSeconds] !== undefined) {
+            result[`flow_window_${ep}`] = Number(data[ATTR.flowWindowSeconds]);
+        }
+        if (data[ATTR.baseVolumeMl] !== undefined) {
+            result[`base_${ep}`] = Number(data[ATTR.baseVolumeMl]) / 1e6;
+        }
+        return result;
+    },
+};
+
+const tzVedgaCustom = {
+    key: ['leak_after_hours', 'flow_window', 'base', 'leak_ack'],
+    convertSet: async (entity, key, value, meta) => {
+        if (key.startsWith('leak_after_hours')) {
+            const minutes = Math.max(0, Math.round(Number(value) * 60));
+            await writeCustom(entity, ATTR.leakAfterMinutes, minutes, Zcl.DataType.UINT16);
+        } else if (key.startsWith('flow_window')) {
+            const seconds = Math.max(10, Math.min(3600, Math.round(Number(value))));
+            await writeCustom(entity, ATTR.flowWindowSeconds, seconds, Zcl.DataType.UINT16);
+        } else if (key.startsWith('base')) {
+            const ml = Math.max(0, Math.round(Number(value) * 1e6));
+            await writeCustom(entity, ATTR.baseVolumeMl, ml, Zcl.DataType.UINT48);
+        } else if (key.startsWith('leak_ack')) {
+            await writeCustom(entity, ATTR.leakAck, 1, Zcl.DataType.UINT16);
+        }
+        return {state: {[key]: value}};
+    },
+};
+
+const tzVedgaLocation = {
+    key: ['location'],
+    convertSet: async (entity, key, value, meta) => {
+        const text = String(value).slice(0, 16);
+        await entity.write('genBasic', {locationDesc: text});
+        return {state: {[key]: text}};
     },
 };
 
@@ -51,13 +149,32 @@ const definition = {
     vendor: 'Vedga',
     description: 'Smart meter with two dry-contact pulse inputs (water meters)',
     ota: true,
-    fromZigbee: [fzVedgaBattery, fzVedgaMeter],
-    toZigbee: [],
+    // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
+    // the matching toZigbee write to the correct endpoint.
+    endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
+    fromZigbee: [fzVedgaBattery, fzVedgaBasic, fzVedgaMeter, fzVedgaCustom],
+    toZigbee: [tzVedgaCustom, tzVedgaLocation],
     exposes: [
         e.battery(),
         e.voltage(),
-        e.numeric('water_1', ea.STATE).withUnit('L').withDescription('Meter 1 volume'),
-        e.numeric('water_2', ea.STATE).withUnit('L').withDescription('Meter 2 volume'),
+        e.numeric('water_1', ea.STATE).withUnit('m³').withValueStep(0.001).withDescription('Meter 1 total volume'),
+        e.numeric('water_2', ea.STATE).withUnit('m³').withValueStep(0.001).withDescription('Meter 2 total volume'),
+        e.numeric('flow_1', ea.STATE).withUnit('L/h').withDescription('Meter 1 instantaneous flow'),
+        e.numeric('flow_2', ea.STATE).withUnit('L/h').withDescription('Meter 2 instantaneous flow'),
+        e.binary('leak_1', ea.STATE, true, false).withDescription('Meter 1 continuous-flow (leak) alarm'),
+        e.binary('leak_2', ea.STATE, true, false).withDescription('Meter 2 continuous-flow (leak) alarm'),
+        e.numeric('leak_after_hours_1', ea.ALL).withUnit('h').withValueMin(0).withValueMax(1092.25).withValueStep(0.25),
+        e.numeric('leak_after_hours_2', ea.ALL).withUnit('h').withValueMin(0).withValueMax(1092.25).withValueStep(0.25),
+        e.numeric('flow_window_1', ea.ALL).withUnit('s').withValueMin(10).withValueMax(3600),
+        e.numeric('flow_window_2', ea.ALL).withUnit('s').withValueMin(10).withValueMax(3600),
+        e.numeric('base_1', ea.ALL).withUnit('m³').withValueStep(0.001).withDescription('Meter 1 initial reading'),
+        e.numeric('base_2', ea.ALL).withUnit('m³').withValueStep(0.001).withDescription('Meter 2 initial reading'),
+        e.numeric('pulses_1', ea.STATE).withDescription('Meter 1 pulse count').withCategory('diagnostic'),
+        e.numeric('pulses_2', ea.STATE).withDescription('Meter 2 pulse count').withCategory('diagnostic'),
+        e.enum('leak_ack_1', ea.SET, ['ack']).withDescription('Acknowledge the meter 1 leak alarm'),
+        e.enum('leak_ack_2', ea.SET, ['ack']).withDescription('Acknowledge the meter 2 leak alarm'),
+        e.text('location_1', ea.ALL).withDescription('Meter 1 location'),
+        e.text('location_2', ea.ALL).withDescription('Meter 2 location'),
     ],
     configure: async (device, coordinatorEndpoint, logger) => {
         const ep1 = device.getEndpoint(1);
@@ -67,9 +184,16 @@ const definition = {
         await reporting.bind(ep2, coordinatorEndpoint, ['seMetering']);
 
         // Initial reads so values appear without waiting for the first report.
-        await ep1.read('seMetering', ['currentSummDelivered']).catch(() => {});
-        await ep2.read('seMetering', ['currentSummDelivered']).catch(() => {});
+        await ep1.read('seMetering', ['currentSummDelivered', 'instantaneousDemand', 'status']).catch(() => {});
+        await ep2.read('seMetering', ['currentSummDelivered', 'instantaneousDemand', 'status']).catch(() => {});
         await ep1.read('genPowerCfg', ['batteryPercentageRemaining', 'batteryVoltage']).catch(() => {});
+        await ep1.read('genBasic', ['locationDesc']).catch(() => {});
+        await ep2.read('genBasic', ['locationDesc']).catch(() => {});
+
+        await ep1.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
+            ATTR.flowWindowSeconds, ATTR.baseVolumeMl], {manufacturerCode: VEDGA_MANUF}).catch(() => {});
+        await ep2.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
+            ATTR.flowWindowSeconds, ATTR.baseVolumeMl], {manufacturerCode: VEDGA_MANUF}).catch(() => {});
 
         await ep1.configureReporting('genPowerCfg', [
             {attribute: 'batteryPercentageRemaining', minimumReportInterval: 3600, maximumReportInterval: 21600, reportableChange: 2},
@@ -78,8 +202,14 @@ const definition = {
 
         for (const ep of [ep1, ep2]) {
             await ep.configureReporting('seMetering', [
-                {attribute: 'currentSummDelivered', minimumReportInterval: 1, maximumReportInterval: 3600, reportableChange: 1},
+                {attribute: 'currentSummDelivered', minimumReportInterval: 1, maximumReportInterval: 3600, reportableChange: 1000},
+                {attribute: 'instantaneousDemand', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 5},
+                {attribute: 'status', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 1},
             ]).catch(() => {});
+
+            await ep.configureReporting(VEDGA_CLUSTER, [
+                {attribute: {ID: ATTR.pulseCount, type: Zcl.DataType.UINT32}, minimumReportInterval: 1, maximumReportInterval: 3600, reportableChange: 1},
+            ], {manufacturerCode: VEDGA_MANUF}).catch(() => {});
         }
     },
 };

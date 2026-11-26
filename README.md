@@ -61,8 +61,17 @@ idf.py -p /dev/ttyACM0 flash
    `external_converters` directory and restart zigbee2mqtt.
 3. Enable permit-join.
 4. Power the device: it starts network steering automatically.
-5. The device appears as `Vedga Smart Meter` with `water_1` / `water_2`
-   (litres) and battery state.
+5. The device appears as `Vedga Smart Meter` with:
+   - `water_1` / `water_2` — total volume in **m³** (3 decimals);
+   - `flow_1` / `flow_2` — instantaneous flow in **L/h**;
+   - `leak_1` / `leak_2` — latched continuous-flow alarm;
+   - `leak_after_hours_1/2`, `flow_window_1/2`, `base_1/2` — leak threshold,
+     flow window and initial meter reading (settable);
+   - `location_1` / `location_2` — free-text location (persisted on the device);
+   - battery (`battery`, `voltage`) on EP1.
+
+   `base_*` is added to the pulse-derived volume, so the reported total matches
+   the physical meter register. Set it once when installing the adapter.
 
 ## OTA update
 
@@ -113,9 +122,11 @@ image tool.
 Stage 1 is implemented and tested end-to-end: always-on ZED, pulse counting
 with debounce, Metering + custom cluster reporting, OTA client with rollback,
 RGB status LED, and BOOT-button control (report / network reset / factory
-reset). Sleepy mode, battery measurement on final hardware, and line-level
-noise hardening are next. See `AGENTS.md` for the full specification, the LED
-mode table, and open questions.
+reset). The 0.10 line adds millilitre accounting, instantaneous flow, a latched
+continuous-flow (leak) alarm with acknowledgement, a configurable base reading,
+and a persisted Basic `LocationDescription`. Sleepy mode, battery measurement
+on final hardware, and line-level noise hardening are next. See `AGENTS.md`
+for the full specification, the LED mode table, and open questions.
 
 ## License
 
