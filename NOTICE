@@ -1,0 +1,9 @@
+Vedga Smart Meter
+Copyright 2026 Igor V. Nikolaev
+
+This product includes code derived from the ESP-Zigbee-SDK examples
+(Copyright 2026 Espressif Systems (Shanghai) CO LTD), in particular the
+Zigbee OTA file parser in firmware/main/ota_file_parser.c and
+firmware/main/ota_file_parser.h. The ESP-Zigbee-SDK repository is licensed
+under Apache-2.0; the header of the derived example file additionally states
+that it is released into the Public Domain / under CC0, at your option.

@@ -1,0 +1,28 @@
+#
+# Partition table (8 MB flash, OTA-capable)
+#
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+#
+# Flash
+#
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+
+#
+# Zigbee
+#
+CONFIG_ZB_ENABLED=y
+CONFIG_ZB_ZED=y
+
+#
+# FreeRTOS / timing
+#
+CONFIG_FREERTOS_HZ=1000
+
+#
+# OTA rollback: a new image boots in "pending verify" state; the bootloader
+# rolls back to the previous slot if the app does not call
+# esp_ota_mark_app_valid_cancel_rollback().
+#
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

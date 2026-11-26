@@ -1,0 +1,6 @@
+* text=auto eol=lf
+
+*.bin binary
+*.zigbee binary
+*.png binary
+*.jpg binary

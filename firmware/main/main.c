@@ -1,0 +1,625 @@
+#include "app_config.h"
+#include "battery.h"
+#include "button.h"
+#include "meter.h"
+#include "ota.h"
+#include "status_led.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_app_desc.h"
+#include "esp_check.h"
+#include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "nvs_flash.h"
+
+#include "esp_zigbee.h"
+#include "ezbee/core.h"
+#include "ezbee/zha.h"
+#include "ezbee/zcl/cluster/custom.h"
+#include "ezbee/zcl/cluster/metering_desc.h"
+#include "ezbee/zcl/cluster/ota_upgrade_desc.h"
+#include "ezbee/zcl/cluster/power_config_desc.h"
+#include "ezbee/zdo/zdo_dev_srv_disc.h"
+
+static const char *TAG = "app";
+
+/* Channels 11..26. */
+#define VEDGA_CHANNEL_MASK_ALL 0x07FFF800u
+
+#define VEDGA_ZED_CONFIG()                        \
+    {                                             \
+        .device_type         = EZB_NWK_DEVICE_TYPE_END_DEVICE, \
+        .install_code_policy = false,             \
+        .zed_config          = {                  \
+            .ed_timeout = EZB_NWK_ED_TIMEOUT_64MIN, \
+            .keep_alive = 4000,                   \
+        },                                        \
+    }
+
+#define VEDGA_PLATFORM_CONFIG()                                 \
+    {                                                           \
+        .storage_partition_name = "nvs",                        \
+        .radio_config           = {                             \
+            .radio_mode = ESP_ZIGBEE_RADIO_MODE_NATIVE,         \
+        },                                                      \
+    }
+
+#define VEDGA_DEFAULT_CONFIG()                     \
+    {                                              \
+        .device_config   = VEDGA_ZED_CONFIG(),     \
+        .platform_config = VEDGA_PLATFORM_CONFIG(),\
+    }
+
+static uint8_t           s_retry_mode;
+static esp_timer_handle_t s_retry_timer;
+
+/* ------------------------------------------------------------------------- */
+/* Retry helper                                                              */
+/* ------------------------------------------------------------------------- */
+static void commissioning_retry_cb(void *arg)
+{
+    (void)arg;
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_bdb_start_top_level_commissioning(s_retry_mode);
+    esp_zigbee_lock_release();
+}
+
+static void schedule_commissioning(uint8_t mode)
+{
+    s_retry_mode = mode;
+
+    if (!s_retry_timer) {
+        const esp_timer_create_args_t args = {
+            .callback = commissioning_retry_cb,
+            .name     = "bdb_retry",
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&args, &s_retry_timer));
+    }
+
+    esp_timer_stop(s_retry_timer);
+    esp_timer_start_once(s_retry_timer, 1000 * 1000);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Button / device control                                                   */
+/* ------------------------------------------------------------------------- */
+typedef enum {
+    CTRL_REPORT,
+    CTRL_NET_RESET,
+    CTRL_FACTORY_RESET,
+} ctrl_cmd_t;
+
+static QueueHandle_t s_ctrl_queue;
+static volatile bool s_factory_reset;
+
+static void device_annce_cb(const ezb_zdo_device_annce_req_result_t *result, void *user_ctx)
+{
+    (void)result;
+    (void)user_ctx;
+}
+
+static void do_report(void)
+{
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_zdo_device_annce_req_t req = {.cb = device_annce_cb, .user_ctx = NULL};
+    ezb_zdo_device_annce_req(&req);
+    meter_force_report();
+    esp_zigbee_lock_release();
+}
+
+static void do_net_reset(void)
+{
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    if (ezb_bdb_dev_joined()) {
+        ezb_bdb_reset_via_local_action();
+    } else {
+        ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
+    }
+    esp_zigbee_lock_release();
+}
+
+static void do_factory_reset(void)
+{
+    s_factory_reset = true;
+    meter_erase_nvs();
+
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    if (ezb_bdb_dev_joined()) {
+        ezb_bdb_reset_via_local_action();
+    }
+    esp_zigbee_lock_release();
+
+    status_led_set_mode(LED_MODE_FACTORY_RESET_ARMED);
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    esp_restart();
+}
+
+static void button_event_handler(button_event_t event)
+{
+    ctrl_cmd_t cmd;
+    switch (event) {
+    case BUTTON_EVENT_SHORT_PRESS:
+        ESP_LOGI(TAG, "button: report");
+        status_led_pulse(0, 48, 48, 100); /* cyan activity pulse */
+        cmd = CTRL_REPORT;
+        break;
+    case BUTTON_EVENT_NETWORK_RESET:
+        ESP_LOGI(TAG, "button: network reset");
+        cmd = CTRL_NET_RESET;
+        break;
+    case BUTTON_EVENT_FACTORY_RESET:
+        ESP_LOGI(TAG, "button: factory reset");
+        cmd = CTRL_FACTORY_RESET;
+        break;
+    default:
+        return;
+    }
+    xQueueSend(s_ctrl_queue, &cmd, 0);
+}
+
+static void control_task(void *arg)
+{
+    (void)arg;
+    ctrl_cmd_t cmd;
+    for (;;) {
+        if (xQueueReceive(s_ctrl_queue, &cmd, portMAX_DELAY) == pdTRUE) {
+            switch (cmd) {
+            case CTRL_REPORT:
+                do_report();
+                break;
+            case CTRL_NET_RESET:
+                do_net_reset();
+                break;
+            case CTRL_FACTORY_RESET:
+                do_factory_reset();
+                break;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* ZCL data model                                                            */
+/* ------------------------------------------------------------------------- */
+static void add_basic_cluster(ezb_af_ep_desc_t ep_desc)
+{
+    ezb_zcl_basic_cluster_server_config_t cfg = {
+        .zcl_version  = 0x08,
+        .power_source = EZB_ZCL_BASIC_POWER_SOURCE_BATTERY,
+    };
+    ezb_zcl_cluster_desc_t desc = ezb_zcl_basic_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_SERVER);
+
+    ezb_zcl_basic_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_BASIC_MANUFACTURER_NAME_ID, (void *)VEDGA_MANUFACTURER_NAME);
+    ezb_zcl_basic_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID, (void *)VEDGA_MODEL_IDENTIFIER);
+    ezb_zcl_basic_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_BASIC_DATE_CODE_ID, (void *)VEDGA_DATE_CODE);
+    ezb_zcl_basic_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_BASIC_SW_BUILD_ID_ID, (void *)VEDGA_SW_BUILD_ID);
+    ezb_zcl_basic_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_BASIC_APPLICATION_VERSION_ID, &(uint8_t){VEDGA_APP_VERSION});
+    ezb_zcl_basic_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_BASIC_HW_VERSION_ID, &(uint8_t){VEDGA_HW_VERSION});
+
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
+}
+
+static void add_metering_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
+{
+    ezb_zcl_metering_cluster_server_config_t cfg = {
+        .current_summation_delivered = meter_volume_liters(index),
+        .status                      = 0,
+        .unit_of_measure             = 0x05, /* litres */
+        .summation_formatting        = 0x00,
+        .metering_device_type        = 0x02, /* water */
+    };
+    ezb_zcl_cluster_desc_t desc = ezb_zcl_metering_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_SERVER);
+
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
+}
+
+static void custom_cluster_init(uint8_t ep_id)
+{
+    (void)ep_id;
+    const ezb_zcl_custom_cluster_handlers_t handlers = {
+        .cluster_id    = VEDGA_CLUSTER_ID_CUSTOM,
+        .cluster_role  = EZB_ZCL_CLUSTER_SERVER,
+        .write_attr_cb = meter_write_attr_cb,
+    };
+    ezb_zcl_custom_cluster_handlers_register(&handlers);
+}
+
+static void custom_cluster_deinit(uint8_t ep_id)
+{
+    (void)ep_id;
+}
+
+static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
+{
+    ezb_zcl_custom_cluster_config_t cfg = {
+        .cluster_id  = VEDGA_CLUSTER_ID_CUSTOM,
+        .init_func   = custom_cluster_init,
+        .deinit_func = custom_cluster_deinit,
+    };
+    ezb_zcl_cluster_desc_t desc = ezb_zcl_custom_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_SERVER);
+
+    uint32_t pulses = meter_pulse_count(index);
+    uint32_t volume = meter_volume_liters(index);
+    uint16_t ppl    = meter_pulses_per_liter(index);
+    uint16_t deb    = meter_debounce_ms(index);
+
+    ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_PULSE_COUNT, EZB_ZCL_ATTR_TYPE_UINT32,
+                                         EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &pulses);
+    ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_VOLUME_LITERS, EZB_ZCL_ATTR_TYPE_UINT32,
+                                         EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &volume);
+    ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_PULSES_PER_LITER, EZB_ZCL_ATTR_TYPE_UINT16,
+                                         EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE |
+                                             EZB_ZCL_ATTR_ACCESS_PERSISTENT,
+                                         &ppl);
+    ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_DEBOUNCE_MS, EZB_ZCL_ATTR_TYPE_UINT16,
+                                         EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE |
+                                             EZB_ZCL_ATTR_ACCESS_PERSISTENT,
+                                         &deb);
+
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
+}
+
+static void add_power_config_cluster(ezb_af_ep_desc_t ep_desc)
+{
+    ezb_zcl_power_config_cluster_server_config_t cfg = {
+        .mains_voltage               = 0xFFFF,
+        .mains_voltage_min_threshold = 0,
+        .mains_voltage_max_threshold = 0,
+    };
+    ezb_zcl_cluster_desc_t desc = ezb_zcl_power_config_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_SERVER);
+
+    uint8_t unknown        = 0xFF;
+    uint8_t battery_size   = EZB_ZCL_POWER_CONFIG_BATTERY_SIZE_AA;
+    uint8_t battery_qty    = 2;
+    uint8_t rated_voltage  = 15; /* 1.5 V */
+    uint8_t min_threshold  = 20; /* 2.0 V */
+
+    ezb_zcl_power_config_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &unknown);
+    ezb_zcl_power_config_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
+                                               &unknown);
+    ezb_zcl_power_config_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_SIZE_ID, &battery_size);
+    ezb_zcl_power_config_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_QUANTITY_ID, &battery_qty);
+    ezb_zcl_power_config_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_RATED_VOLTAGE_ID,
+                                               &rated_voltage);
+    ezb_zcl_power_config_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID,
+                                               &min_threshold);
+
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
+}
+
+static void add_ota_cluster(ezb_af_ep_desc_t ep_desc)
+{
+    ezb_zcl_ota_upgrade_cluster_client_config_t cfg = {
+        .upgrade_server_id    = EZB_ZCL_OTA_UPGRADE_UPGRADE_SERVER_ID_DEFAULT_VALUE,
+        .file_offset          = 0,
+        .image_upgrade_status = EZB_ZCL_OTA_UPGRADE_IMAGE_UPGRADE_STATUS_DEFAULT_VALUE,
+        .manufacturer_id      = VEDGA_MANUFACTURER_CODE,
+        .image_type_id        = VEDGA_OTA_IMAGE_TYPE,
+    };
+    ezb_zcl_cluster_desc_t desc = ezb_zcl_ota_upgrade_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_CLIENT);
+    uint32_t               version       = VEDGA_OTA_FILE_VERSION;
+    uint16_t               stack_version = EZB_ZIGBEE_STACK_PRO; /* Zigbee 3.0 runs on Zigbee Pro */
+
+    ezb_zcl_ota_upgrade_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_OTA_UPGRADE_CURRENT_FILE_VERSION_ID, &version);
+    ezb_zcl_ota_upgrade_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_OTA_UPGRADE_CURRENT_ZIGBEE_STACK_VERSION_ID,
+                                              &stack_version);
+
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
+}
+
+static esp_err_t add_meter_endpoint(ezb_af_device_desc_t dev_desc, uint8_t ep_id, uint8_t index, bool device_services)
+{
+    ezb_af_ep_config_t ep_cfg = {
+        .ep_id              = ep_id,
+        .app_profile_id     = EZB_AF_HA_PROFILE_ID,
+        .app_device_id      = EZB_ZHA_METER_INTERFACE_DEVICE_ID,
+        .app_device_version = 1,
+    };
+    ezb_af_ep_desc_t ep_desc = ezb_af_create_endpoint_desc(&ep_cfg);
+
+    ESP_LOGD(TAG, "ep %u: basic", ep_id);
+    add_basic_cluster(ep_desc);
+    ESP_LOGD(TAG, "ep %u: identify", ep_id);
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(
+        ep_desc, ezb_zcl_identify_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_SERVER)));
+    ESP_LOGD(TAG, "ep %u: metering", ep_id);
+    add_metering_cluster(ep_desc, index);
+    ESP_LOGD(TAG, "ep %u: custom", ep_id);
+    add_custom_cluster(ep_desc, index);
+
+    if (device_services) {
+        ESP_LOGD(TAG, "ep %u: power config", ep_id);
+        add_power_config_cluster(ep_desc);
+        ESP_LOGD(TAG, "ep %u: ota", ep_id);
+        add_ota_cluster(ep_desc);
+    }
+
+    ESP_LOGD(TAG, "ep %u: attach", ep_id);
+    return ezb_af_device_add_endpoint_desc(dev_desc, ep_desc);
+}
+
+static esp_err_t create_device(void)
+{
+    ezb_af_device_desc_t dev_desc = ezb_af_create_device_desc();
+
+    ESP_LOGD(TAG, "create ep1");
+    ESP_RETURN_ON_ERROR(add_meter_endpoint(dev_desc, VEDGA_EP_METER1, 0, true), TAG, "Failed to add endpoint 1");
+    ESP_LOGD(TAG, "create ep2");
+    ESP_RETURN_ON_ERROR(add_meter_endpoint(dev_desc, VEDGA_EP_METER2, 1, false), TAG, "Failed to add endpoint 2");
+
+    ESP_LOGD(TAG, "register device desc");
+    ESP_RETURN_ON_ERROR(ezb_af_device_desc_register(dev_desc), TAG, "Failed to register device");
+    ESP_LOGD(TAG, "device desc registered");
+
+    ota_setup(VEDGA_EP_METER1);
+
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Zigbee callbacks                                                          */
+/* ------------------------------------------------------------------------- */
+static void core_action_handler(ezb_zcl_core_action_callback_id_t callback_id, void *message)
+{
+    if (ota_handle_core_action(callback_id, message)) {
+        return;
+    }
+
+    switch (callback_id) {
+    case EZB_ZCL_CORE_DEFAULT_RSP_CB_ID: {
+        ezb_zcl_cmd_default_rsp_message_t *rsp = (ezb_zcl_cmd_default_rsp_message_t *)message;
+        ESP_LOGD(TAG, "default response: status 0x%02x", rsp->in.status_code);
+    } break;
+    default:
+        ESP_LOGD(TAG, "ZCL core action: 0x%04lx", (unsigned long)callback_id);
+        break;
+    }
+}
+
+static void setup_reporting(void)
+{
+    meter_setup_reporting();
+    battery_setup_reporting();
+}
+
+static bool app_signal_handler(const ezb_app_signal_t *app_signal)
+{
+    ezb_app_signal_type_t type = ezb_app_signal_get_type(app_signal);
+
+    switch (type) {
+    case EZB_ZDO_SIGNAL_SKIP_STARTUP:
+        ESP_LOGI(TAG, "initialising Zigbee stack");
+        status_led_set_mode(LED_MODE_STEERING);
+        ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_INITIALIZATION);
+        break;
+
+    case EZB_BDB_SIGNAL_DEVICE_FIRST_START:
+    case EZB_BDB_SIGNAL_DEVICE_REBOOT: {
+        ezb_bdb_comm_status_t status = *(ezb_bdb_comm_status_t *)ezb_app_signal_get_params(app_signal);
+        if (status == EZB_BDB_STATUS_SUCCESS) {
+            if (ezb_bdb_is_factory_new()) {
+                ESP_LOGI(TAG, "factory new, starting network steering");
+                status_led_set_mode(LED_MODE_STEERING);
+                ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
+            } else {
+                ESP_LOGI(TAG, "reboot, already joined");
+                status_led_set_mode(LED_MODE_JOINED);
+                setup_reporting();
+            }
+        } else {
+            ESP_LOGW(TAG, "start failed (0x%02x), retrying", status);
+            schedule_commissioning(EZB_BDB_MODE_INITIALIZATION);
+        }
+    } break;
+
+    case EZB_BDB_SIGNAL_STEERING: {
+        ezb_bdb_comm_status_t status = *(ezb_bdb_comm_status_t *)ezb_app_signal_get_params(app_signal);
+        if (status == EZB_BDB_STATUS_SUCCESS) {
+            ezb_extpanid_t ext_pan_id;
+            ezb_nwk_get_extended_panid(&ext_pan_id);
+            ESP_LOGI(TAG, "joined: PAN 0x%04hx (ext 0x%llx), channel %d, short 0x%04hx", ezb_nwk_get_panid(),
+                     ext_pan_id.u64, ezb_nwk_get_current_channel(), ezb_nwk_get_short_address());
+            status_led_set_mode(LED_MODE_JOINED);
+            setup_reporting();
+        } else {
+            ESP_LOGW(TAG, "steering failed (0x%02x), retrying", status);
+            status_led_set_mode(LED_MODE_STEERING);
+            schedule_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
+        }
+    } break;
+
+    case EZB_ZDO_SIGNAL_LEAVE: {
+        const ezb_zdo_signal_leave_params_t *leave = ezb_app_signal_get_params(app_signal);
+        ESP_LOGW(TAG, "left network (type 0x%02x), re-steering", leave->leave_type);
+        if (s_factory_reset) {
+            /* We are rebooting after a factory reset; keep the red indication
+             * and do not re-steer. */
+            status_led_set_mode(LED_MODE_FACTORY_RESET_ARMED);
+        } else {
+            status_led_set_mode(LED_MODE_STEERING);
+            schedule_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
+        }
+    } break;
+
+    case EZB_NWK_SIGNAL_PERMIT_JOIN_STATUS: {
+        uint8_t duration = *(uint8_t *)ezb_app_signal_get_params(app_signal);
+        ESP_LOGI(TAG, "permit join: %u s", duration);
+    } break;
+
+    default:
+        ESP_LOGD(TAG, "signal: %s (0x%02x)", ezb_app_signal_to_string(type), type);
+        break;
+    }
+
+    return true;
+}
+
+static esp_err_t setup_commissioning(void)
+{
+    ezb_aps_secur_enable_distributed_security(false);
+    ESP_ERROR_CHECK(ezb_bdb_set_primary_channel_set(VEDGA_CHANNEL_MASK_ALL));
+    ESP_ERROR_CHECK(ezb_bdb_set_secondary_channel_set(0));
+    ESP_ERROR_CHECK(ezb_app_signal_add_handler(app_signal_handler));
+
+    /* Node descriptor manufacturer code (used for manufacturer-specific clusters). */
+    ezb_af_node_desc_set_manuf_code(VEDGA_MANUFACTURER_CODE);
+
+    /* Stage 1: always-on end device (no polling/sleep). */
+    ezb_nwk_set_rx_on_when_idle(true);
+
+    return ESP_OK;
+}
+
+static void zigbee_task(void *arg)
+{
+    (void)arg;
+
+    esp_zigbee_config_t config = VEDGA_DEFAULT_CONFIG();
+
+    ESP_LOGD(TAG, "esp_zigbee_init");
+    ESP_ERROR_CHECK(esp_zigbee_init(&config));
+    ESP_LOGD(TAG, "setup_commissioning");
+    ESP_ERROR_CHECK(setup_commissioning());
+    ESP_LOGD(TAG, "create_device");
+    ESP_ERROR_CHECK(create_device());
+    ESP_LOGI(TAG, "device created");
+
+    ezb_zcl_core_action_handler_register(core_action_handler);
+
+    ESP_ERROR_CHECK(meter_start());
+    ESP_ERROR_CHECK(battery_start());
+
+    ESP_LOGD(TAG, "esp_zigbee_start");
+    ESP_ERROR_CHECK(esp_zigbee_start(false));
+
+    /* The Zigbee stack is up; mark the OTA image as valid so the bootloader
+     * does not roll it back. A firmware that crashes before this point will
+     * be rolled back to the previous slot on the next reset. */
+#if !VEDGA_OTA_SKIP_MARK_VALID
+    esp_ota_mark_app_valid_cancel_rollback();
+    ESP_LOGI(TAG, "OTA image marked valid");
+#else
+    ESP_LOGW(TAG, "OTA mark-valid SKIPPED (VEDGA_OTA_SKIP_MARK_VALID=1)");
+#endif
+
+    esp_zigbee_launch_mainloop();
+
+    esp_zigbee_deinit();
+    vTaskDelete(NULL);
+}
+
+#if VEDGA_LED_TEST
+/* USB debug console: type "led <mode>" to set a specific LED mode.
+ *   led off|boot|steering|joined|receiving|verify|success|error
+ *   pct <0-100>
+ */
+static void led_apply_command(const char *line)
+{
+    const char *m = line + 4; /* skip "led " */
+    led_mode_t  mode;
+
+    if (strcmp(m, "off") == 0) {
+        mode = LED_MODE_OFF;
+    } else if (strcmp(m, "boot") == 0) {
+        mode = LED_MODE_BOOT;
+    } else if (strcmp(m, "steering") == 0) {
+        mode = LED_MODE_STEERING;
+    } else if (strcmp(m, "joined") == 0) {
+        mode = LED_MODE_JOINED;
+    } else if (strcmp(m, "receiving") == 0) {
+        mode = LED_MODE_OTA_RECEIVING;
+        status_led_ota_activity(0);
+    } else if (strcmp(m, "verify") == 0) {
+        mode = LED_MODE_OTA_VERIFY;
+    } else if (strcmp(m, "success") == 0) {
+        mode = LED_MODE_OTA_SUCCESS;
+    } else if (strcmp(m, "error") == 0) {
+        mode = LED_MODE_OTA_ERROR;
+    } else {
+        printf("unknown mode: %s\n", m);
+        return;
+    }
+
+    status_led_set_mode(mode);
+    printf("-> %s\n", m);
+}
+
+static void led_test_task(void *arg)
+{
+    (void)arg;
+    char line[64];
+
+    printf("\nLED test console:\n");
+    printf("  led off|boot|steering|joined|receiving|verify|success|error\n");
+
+    for (;;) {
+        if (fgets(line, sizeof(line), stdin) == NULL) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        char *nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        }
+        if (strncmp(line, "led ", 4) == 0) {
+            led_apply_command(line);
+        } else {
+            printf("? %s\n", line);
+        }
+    }
+}
+#endif
+
+void app_main(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ESP_ERROR_CHECK(nvs_flash_init());
+    } else {
+        ESP_ERROR_CHECK(err);
+    }
+
+    ESP_ERROR_CHECK(meter_init());
+    ESP_ERROR_CHECK(battery_init());
+    ESP_ERROR_CHECK(status_led_init());
+    status_led_set_mode(LED_MODE_BOOT);
+
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_app_desc_t  *desc    = esp_app_get_description();
+    esp_ota_img_states_t   ota_state = ESP_OTA_IMG_UNDEFINED;
+    esp_ota_get_state_partition(running, &ota_state);
+    ESP_LOGI(TAG, "Vedga Smart Meter starting: partition=%s, app=%s v%s, ota_version=0x%08lx, sw=%s, reset_reason=%d, ota_state=%d",
+             running ? running->label : "?", desc->project_name, desc->version,
+             (unsigned long)VEDGA_OTA_FILE_VERSION, VEDGA_FW_VERSION, esp_reset_reason(), (int)ota_state);
+
+#if VEDGA_LED_TEST
+    ESP_LOGI(TAG, "LED test mode (VEDGA_LED_TEST=1)");
+    if (xTaskCreate(led_test_task, "led_test", 4096, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create led_test task");
+    }
+#else
+    s_ctrl_queue = xQueueCreate(8, sizeof(ctrl_cmd_t));
+    if (!s_ctrl_queue) {
+        ESP_LOGE(TAG, "Failed to create control queue");
+        esp_restart();
+    }
+    if (xTaskCreate(control_task, "ctrl", 4096, NULL, 3, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create control task");
+        esp_restart();
+    }
+    ESP_ERROR_CHECK(button_init(button_event_handler));
+
+    if (xTaskCreate(zigbee_task, "zigbee", 8192, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create zigbee task");
+        esp_restart();
+    }
+#endif
+}

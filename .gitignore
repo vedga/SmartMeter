@@ -1,0 +1,26 @@
+# ESP-IDF build artifacts
+firmware/build/
+firmware/dist/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/managed_components/
+firmware/.espressif/
+firmware/dependencies.lock.tmp
+
+# Secrets / environment
+.env
+.env.*
+*.key
+
+# Python
+__pycache__/
+*.pyc
+
+# IDE
+.vscode/
+.idea/
+compile_commands.json
+
+# OS
+.DS_Store
+Thumbs.db

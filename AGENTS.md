@@ -1,0 +1,596 @@
+# AGENTS.md — Zigbee-устройство «Vedga Smart Meter» на ESP32-C6
+
+Справочник по проекту, целевой плате и окружению разработки. Предназначен для
+агентов (OpenCode и других), работающих над этим проектом. Держи актуальным.
+
+---
+
+## Token & Context Optimization Rules
+
+- **NEVER read or search** inside `build/`, `managed_components/`, `.git/`, or
+  `sdkconfig` (unless specifically debugging a Kconfig option). Rely on
+  `sdkconfig.defaults` instead. (Reading a specific SDK header to confirm an
+  API signature is allowed when needed.)
+- **Filter build logs:** always run
+  `idf.py build 2>&1 | grep -E "error:|warning:|FAILED:|ninja: build stopped" | tail -n 40`
+  instead of raw `idf.py build` so successful compilation lines do not flood the
+  context.
+- **Targeted file reads:** read specific line ranges of large files instead of
+  dumping entire files into context.
+- **Minimal diffs:** when editing C/H files, modify only the necessary functions;
+  never rewrite an entire file if a small patch suffices.
+- **Concise responses:** keep explanations brief (1–3 sentences) and focus on
+  code execution.
+
+---
+
+## Zigbee lock rule (critical)
+
+- Any `ezb_*` / `esp_zb_*` call made **outside** a Zigbee callback (app signal
+  handler, ZCL core action handler, custom-cluster callbacks) must be wrapped:
+  ```c
+  esp_zigbee_lock_acquire(portMAX_DELAY);
+  /* ... ezb_* call ... */
+  esp_zigbee_lock_release();
+  ```
+  (`esp_zb_lock_acquire` is the V1 alias of `esp_zigbee_lock_acquire`.)
+- Do **not** take the lock inside Zigbee callbacks: they already run in the
+  Zigbee context, and taking it there can deadlock.
+- Keep the critical section short; no long blocking work while holding the lock
+  (NVS/flash are independent of the Zigbee lock).
+- When adding or editing Zigbee calls, **always check this and remind the user**.
+- Examples: `main.c` `do_report` / `do_net_reset` / `do_factory_reset` /
+  `commissioning_retry_cb` take the lock; `ota.c` progress handler runs in the
+  callback and must not.
+
+---
+
+## 1. О проекте
+
+Разрабатываем **батарейное Zigbee-устройство** (Zigbee End Device, ZED) на базе
+ESP32-C6, которое считывает показания **двух водосчётчиков** по сухим контактам
+(герконам) и передаёт их в сеть **zigbee2mqtt**.
+
+Стек — ESP-Zigbee SDK (компонент `esp-zigbee-lib`, API `ezb`) в составе ESP-IDF
+v5.5. Проект создан с нуля; тестовый пример `HA_on_off_light` и временные
+артефакты bring-up удалены.
+
+Ключевые требования:
+
+- **OTA обязательна** (обновление через zigbee2mqtt).
+- Производитель в ZCL Basic: **`Vedga`**.
+- Подключение к существующей сети zigbee2mqtt; при необходимости — внешний
+  конвертер z2m (лежит в `firmware/z2m/`).
+- Питание от **2×AA**; на первом этапе энергопотребление не оптимизируем
+  (устройство всегда на приёме). Sleepy-режим — второй этап.
+- Сухие контакты **без внешних подтяжек** — внутренние pull-up включаются в
+  прошивке.
+
+---
+
+## 2. Целевая плата
+
+### ESP32-C6-DevKitC-1-N8
+
+| Параметр | Значение |
+|---|---|
+| Модуль | ESP32-C6-WROOM-1 (PCB-антенна) |
+| SoC | ESP32-C6 (RISC-V 32-bit, одно ядро HP @ 160 МГц + LP-ядро) |
+| Flash | **8 МБ** SPI (вариант N8) |
+| PSRAM | нет |
+| SRAM (HP) | 512 КБ (`0x40800000`–`0x40880000`) |
+| LP SRAM (RTC) | 16 КБ (`0x50000000`–`0x50004000`) |
+| ROM | 320 КБ |
+| Радио | Wi-Fi 6 (2.4 ГГц), BLE 5, IEEE 802.15.4 (Zigbee 3.0 / Thread 1.3) |
+| Кристалл | 40 МГц |
+| Ревизия чипа (наша плата) | v0.0 |
+| MAC | зависит от конкретной платы (`esptool.py read_mac`), в репозитории не публикуется |
+
+Полезный heap (замерено при загрузке): ~404 КБ.
+
+### Встроенная периферия (важно!)
+
+| Элемент | Подключение | Примечание |
+|---|---|---|
+| RGB-светодиод | **GPIO8** | Адресуемый WS2812 (драйвер `led_strip`) |
+| Кнопка **BOOT** | **GPIO9** | Strapping-pin; «BOOT»+«RESET» = режим прошивки |
+| Кнопка **RESET** | **EN** | Аппаратный сброс чипа (не GPIO) |
+
+Strapping-пины платы: GPIO8, GPIO9, GPIO15, MTMS(GPIO4), MTDI(GPIO5) — не
+занимай их без оглядки на состояние при старте.
+
+### USB-порты (два)
+
+| Порт | USB-устройство (VID:PID) | В контейнере | Назначение |
+|---|---|---|---|
+| USB-C → UART (мост) | CH343 `1a86:55d3` | `/dev/ttyACM0` | **прошивка + serial-монитор** (UART0) |
+| USB-C (нативный ESP32-C6) | `303a:1001` | `/dev/ttyACM1` | serial-консоль + **JTAG** (raw USB) |
+
+Правило: прошивка/монитор — `/dev/ttyACM0`; JTAG-отладка (openocd
+`board/esp32c6-builtin.cfg`, транспорт `usb_jtag`) — по raw USB `303a:1001`.
+
+---
+
+## 3. Окружение разработки
+
+Разработка идёт **в Docker-контейнере** на базе `espressif/idf:release-v5.5`.
+Dockerfile и docker-compose.yml **в репозиторий не входят** — это локальное
+окружение агента/разработчика, файлы хранятся отдельно на хост-машине.
+Для сборки firmware достаточно ESP-IDF v5.5 и клонированного `esp-zigbee-sdk`.
+
+- **ESP-IDF**: v5.5.6 (`/opt/esp/idf`), таргет `esp32c6`.
+- **Тулчейн**: `riscv32-esp-elf` (RISC-V), cmake 3.30, ninja, esptool 4.13, openocd.
+- **Zigbee SDK**: клонирован в `/opt/esp-zigbee-sdk` (источник `esp-zigbee-lib`).
+  Компонент подтягивается менеджером в `firmware/managed_components`.
+- Пользователь в контейнере: `dev` (UID 1000), группы `dialout`, `plugdev`.
+- Кэш менеджера компонентов: `/opt/esp/root_managed_components` (владелец
+  `dev`). Redirect `IDF_TOOLS_PATH` не нужен.
+
+### Доступ к плате
+
+Плата проброшена в локальный контейнер через `devices:` (в compose, который
+хранится на хосте). Перед работой убедиться, что видны узлы `/dev/ttyACM0` и
+`/dev/ttyACM1`.
+
+---
+
+## 4. Структура репозитория
+
+```
+/workspace
+├── AGENTS.md                  ← этот файл
+├── README.md                  ← краткое описание и быстрый старт
+├── LICENSE                    ← Apache License 2.0
+├── NOTICE                     ← атрибуция сторонних компонентов
+├── .github/workflows/build.yml ← CI-сборка прошивки
+└── firmware/                  ← прошивка устройства
+    ├── CMakeLists.txt
+    ├── partitions.csv         ← 8 МБ, factory + ota_0 + ota_1
+    ├── sdkconfig.defaults
+    ├── sdkconfig.mbedtls_minimal
+    ├── main/
+    │   ├── main.c             ← инициализация стека, ZCL-модель, сигналы
+    │   ├── app_config.h       ← ID, строки, пины, кластеры
+    │   ├── meter.c / .h       ← счёт импульсов, NVS, reporting
+    │   ├── battery.c / .h     ← АЦП батареи (пока отключён)
+    │   ├── ota.c / .h         ← OTA-клиент
+    │   └── ota_file_parser.c / .h
+    ├── tools/
+    │   ├── make_ota_image.sh  ← сборка OTA-образа + index.json для z2m
+    │   └── inspect_ota.py     ← печать заголовка OTA-образа (проверка)
+    ├── dist/                  ← (генерируется) OTA-образы, в git не входит
+    └── z2m/
+        └── vedga_smart_meter.mjs  ← внешний конвертер zigbee2mqtt (ESM)
+```
+
+---
+
+## 5. Сборка и прошивка
+
+```bash
+cd /workspace/firmware
+idf.py set-target esp32c6          # один раз, при создании проекта
+idf.py build
+idf.py -p /dev/ttyACM0 flash       # прошивка
+idf.py -p /dev/ttyACM0 monitor     # лог (Ctrl+] — выход)
+```
+
+При смене раскладки разделов (как при переходе с тестового примера) — стереть
+ flash целиком:
+
+```bash
+idf.py -p /dev/ttyACM0 erase-flash
+idf.py -p /dev/ttyACM0 flash
+```
+
+### Сборка OTA-образа
+
+```bash
+cd /workspace/firmware
+idf.py build
+./tools/make_ota_image.sh   # → dist/1234-0001-00000001-ota-file.zigbee
+```
+
+Скрипт читает `manufacturer code` / `image type` / `file version` из
+`main/app_config.h` (те же константы использует OTA-клиент), поэтому
+расхождения исключены. Перед выпуском обновления поднять
+`VEDGA_OTA_FILE_VERSION`.
+
+### Замечания
+
+- **Размер флеша**: плата 8 МБ, в `sdkconfig.defaults` задано
+  `CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y`. Проверка: `CONFIG_ESPTOOLPY_FLASHSIZE="8MB"`.
+- **OTA-разделы**: `factory` + `ota_0` + `ota_1` по 1.5 МБ. Приложение занимает
+  ~0.55 МБ, запаса хватает.
+- **Менеджер компонентов**: кэш в `/opt/esp/root_managed_components`, владелец
+  `dev`.
+- **esptool на `/dev/ttyACM1` не работает** (нативный USB без RTS/DTR) —
+  прошивать только через `/dev/ttyACM0`.
+- JTAG-отладка: `openocd -f board/esp32c6-builtin.cfg` (GDB на `:3333`).
+  На ESP32-C6 встроенный USB-JTAG при сбросе может кратковременно
+  «отваливаться» от шины (известная особенность, не критично).
+
+---
+
+## 6. Спецификация устройства
+
+### 6.1. Счётчики и входы
+
+| Параметр | Значение |
+|---|---|
+| Количество счётчиков | 2 |
+| Тип входа | сухой контакт (геркон), замыкание на GND |
+| Подтяжка | внутренняя `GPIO_PULLUP_ENABLE` (внешних нет) |
+| Пины | **GPIO0** — счётчик 1, **GPIO1** — счётчик 2 |
+| Фронт | замыкание → падение уровня, `GPIO_INTR_NEGEDGE` |
+| Антидребезг | 50 мс (настраивается) |
+| Цена импульса | 1 импульс = 1 литр (настраивается) |
+| Хранение | NVS, namespace `vedga`, ключи `m1_cnt`, `m1_ppl`, `m1_deb` и т.д. |
+| Сохранение | раз в 60 с при наличии изменений (защита flash от износа) |
+
+### 6.2. Питание
+
+| Параметр | Значение |
+|---|---|
+| Батарея | 2×AA (3.0 В номинал, 3.2 В свежая, 2.0 В порог) |
+| Измерение | АЦП, делитель (пин/коэффициент — уточнить по схеме) |
+| Кластер | Power Configuration `0x0001` на EP1 |
+| Отчёт | BatteryVoltage (0.1 В) + BatteryPercentageRemaining (0.5 %) |
+| Статус | **АЦП пока отключён** (`VEDGA_BATTERY_ADC_ENABLED 0`), атрибуты = `0xFF` (unknown) |
+
+Планируемый пин АЦП — **GPIO3** (`ADC1_CH3`), делитель 2:1. Включить после
+подтверждения аппаратной схемы: `VEDGA_BATTERY_ADC_ENABLED 1` в
+`firmware/main/app_config.h`.
+
+### 6.3. Роль в сети
+
+| Параметр | Значение |
+|---|---|
+| Тип устройства | Zigbee End Device (ZED) |
+| Режим 1-го этапа | always-on, `rx_on_when_idle = true` |
+| ED timeout | 64 мин |
+| keep-alive | 4000 мс |
+| Каналы | 11–26 (`0x07FFF800`) |
+| PAN | любой (steering) |
+| Commissioning | Zigbee 3.0, permit-join, **без install code** |
+| Distributed security | выключена |
+| Координатор | zigbee2mqtt (внешний) |
+
+---
+
+## 7. Zigbee-параметры: вопросы и ответы
+
+Зафиксированы с заказчиком; использовать как исходные данные.
+
+| № | Вопрос | Ответ |
+|---|---|---|
+| 1 | Роль и режим сна | **ZED, всегда на приёме** (`rx_on_when_idle=true`); sleepy — позже |
+| 2 | Модель данных | **Metering `0x0702` + кастомный кластер Vedga `0xFC00`** |
+| 3 | Эндпоинты | **EP1 и EP2**, по одному счётчику на эндпоинт |
+| 4 | Manufacturer code | **`0x1234`** — временный, до регистрации в CSA |
+| 5 | Reporting | **по изменению + раз в час** (min 1 с, max 3600 с) |
+| 6 | Commissioning | **Zigbee 3.0, permit-join, без install code** |
+| 7 | GPIO герконов | **GPIO0 и GPIO1**, внутренние pull-up |
+| 8 | Импульсы | **1 импульс = 1 л**, антидребезг **50 мс** |
+| 9 | Батарея | **2×AA**, отчёт напряжения и процента |
+
+---
+
+## 8. ZCL-модель
+
+### 8.1. Эндпоинты
+
+| EP | Device ID | Кластеры (server, кроме OTA) |
+|---|---|---|
+| 1 | `0x0053` Meter Interface | Basic `0x0000`, Identify `0x0003`, Metering `0x0702`, Vedga `0xFC00`, Power Config `0x0001` |
+| 2 | `0x0053` Meter Interface | Basic `0x0000`, Identify `0x0003`, Metering `0x0702`, Vedga `0xFC00` |
+
+OTA Upgrade `0x0019` — **client** на EP1.
+
+### 8.2. Basic (оба EP)
+
+| Атрибут | Значение |
+|---|---|
+| ZCLVersion | 8 |
+| ApplicationVersion | 13 (`VEDGA_APP_VERSION`, номер сборки) |
+| HWVersion | 1 |
+| ManufacturerName | `Vedga` |
+| ModelIdentifier | `Vedga Smart Meter` |
+| DateCode | `20261126` |
+| PowerSource | Battery (`0x03`) |
+| SWBuildID | `0.9.4` (из `VEDGA_FW_VERSION`, версия релиза) |
+
+> `ModelIdentifier` должен **точно** совпадать с `zigbeeModel` в конвертере z2m.
+
+### 8.3. Metering `0x0702` (оба EP)
+
+| Параметр | Значение |
+|---|---|
+| MeteringDeviceType | `0x02` (Water) |
+| UnitOfMeasure | `0x05` (litres) |
+| CurrentSummationDelivered | объём в литрах (uint48) |
+| Status | `0x00` |
+| SummationFormatting | `0x00` |
+
+### 8.4. Кастомный кластер Vedga `0xFC00` (оба EP)
+
+| Attr ID | Имя | Тип | Доступ | По умолчанию |
+|---|---|---|---|---|
+| `0x0000` | PulseCount | uint32 | read + report | 0 |
+| `0x0001` | VolumeLiters | uint32 | read + report | 0 |
+| `0x0002` | PulsesPerLiter | uint16 | read/write + persist | 1 |
+| `0x0003` | DebounceMs | uint16 | read/write + persist | 50 |
+
+Кластер manufacturer-specific, но атрибуты — без manufacturer code (проще для
+z2m-конвертера). Запись `PulsesPerLiter`/`DebounceMs` пересчитывает объём и
+сохраняется в NVS.
+
+---
+
+## 9. zigbee2mqtt
+
+Целевая версия для теста: **z2m 2.14.3 / frontend 2.15.1 / herdsman-converters
+26.125.0 / zigbee-herdsman 11.2.0**.
+
+- Внешний конвертер: `firmware/z2m/vedga_smart_meter.mjs` (ESM, `.mjs`).
+- В z2m **2.11+ внешние JS-конвертеры выключены по умолчанию** — нужен
+  `advanced.enable_external_js: true` (frontend Settings → Advanced или
+  `configuration.yaml`).
+- Файл конвертера кладётся в `external_converters/` (рядом с
+  `configuration.yaml`).
+- `zigbeeModel` = `Vedga Smart Meter`, `vendor` = `Vedga`, `ota: true`.
+- Показывает `water_1`/`water_2` (литры) и батарею (`battery`, `voltage`).
+- **Кластер Metering `0x0702` в herdsman называется `seMetering`, атрибут —
+  `currentSummDelivered`** (не `msMetering`/`currentSummationDelivered`).
+- Reporting: устройство само настраивает min 1 с / max 3600 с; z2m может
+  переопределить через Configure Reporting (конвертер тоже настраивает).
+- Батарея `0xFF` (АЦП выключен) в конвертере фильтруется, чтобы не показывать
+  фиктивные 127 %.
+- Кастомный кластер `0xFC00` z2m не знает — это нормально, он просто не
+  отображается; показания идут через стандартный Metering.
+
+---
+
+## 10. OTA
+
+| Параметр | Значение |
+|---|---|
+| Кластер | OTA Upgrade `0x0019`, client, EP1 |
+| Manufacturer code | `0x1234` (временно) |
+| Image type | `0x0001` |
+| File version | `0x09040000` (текущая 0.9.4; повышать при каждом релизе) |
+| Разделы | `factory`, `ota_0`, `ota_1` |
+| Block size (client max) | 223 байта (`ezb_zcl_ota_upgrade_set_download_block_size`) |
+| z2m block size | 50 байт (проверено; 100 байт приводят к abort) |
+
+Образ для z2m собирается из `build/vedga_water_meter.bin` инструментом
+`/opt/esp-zigbee-sdk/tools/image_builder_tool/image_builder_tool.py` с теми же
+`manufacturer code` / `image type` / `file version` (обёрнуто в
+`firmware/tools/make_ota_image.sh`, см. раздел 5). Скрипт также генерирует
+`dist/index.json` (запись OTA-индекса с `sha512`/`fileSize`).
+
+Способы доставки образа в z2m (без глобальных правок конфига):
+
+1. **Frontend-загрузка** (проще всего): в OTA-странице устройства загрузить
+   `dist/*-ota-file.zigbee`. z2m читает заголовок файла (manufacturer/image
+   type/file version) и сравнивает с `CurrentFileVersion` устройства. Нюанс:
+   ручная загрузка может сразу запустить update, не показывая `available`.
+2. **Per-request check с локальным index**: скопировать `index.json` + `.zigbee`
+   в data-каталог z2m-контейнера и отправить
+   `bridge/request/device/ota_update/check` с `{"id":"...","url":"<путь к index.json>"}`.
+   Тогда z2m покажет `update.state: available`. `configuration.yaml` не меняется.
+3. Frontend также может предложить `available`, если сам создаёт запись в
+   локальном индексе — зависит от версии.
+
+Проверка заголовка образа перед загрузкой: `python3 tools/inspect_ota.py dist/*.zigbee`.
+
+После OTA устройство перезагружается; в логе видно `partition=ota_0` (или
+`ota_1`), новую версию и `reset_reason`. z2m после OTA делает re-interview и
+re-configure.
+
+### Версионирование: три разных «версии», не путать
+
+1. **`SWBuildID`** (Basic `0x0006`, строка) — человекочитаемая семантическая
+   версия `major.minor.patch` (например, `0.2.0`). z2m показывает её на
+   странице **Info**. На OTA не влияет, можно менять свободно (до 16 символов).
+2. **`VEDGA_OTA_FILE_VERSION`** (32-бит) — версия OTA-образа и атрибут
+   `CurrentFileVersion` OTA-кластера. z2m сравнивает её численно с версией файла;
+   следующая должна быть **больше** предыдущей. На OTA-странице z2m раскладывает
+   её на 4 байта `[app release][app build][stack release][stack build]` — это
+   **не** версия ESP-Zigbee SDK, а соглашение ZCL. Например, `0x00020000` →
+   «приложение 0.2, стек 0.0», а `0x00000002` → «приложение 0.0, стек 0.0,
+   build 2» (так получилось у v2 — просто число 2).
+3. **`Zigbee Stack Version` в заголовке OTA** (2 байта, `-s` в image_builder,
+   по умолчанию `0x0002`) — поле спецификации Zigbee OTA, тоже не версия
+   ESP-Zigbee SDK. На отображение OTA-страницы z2m не влияет.
+
+Версия ESP-Zigbee SDK — это версия компонента `espressif/esp-zigbee-lib`
+(см. `dependencies.lock`). В OTA-файл она автоматически не попадает; при
+необходимости пишем её в `SWBuildID`, `DateCode` или header string.
+
+### Правило для следующих агентов
+
+- Версию менять **только в `main/app_config.h`**:
+  `VEDGA_FW_VERSION` (semver, идёт в `SWBuildID`) и
+  `VEDGA_OTA_FILE_VERSION` (32-бит, OTA). CMake сам читает `VEDGA_FW_VERSION`
+  и подставляет в `esp_app_desc_t.version` — в CMake вручную не дублировать.
+- `VEDGA_OTA_FILE_VERSION` должна монотонно расти. Схема:
+  `0x{app_release_hex}{patch_hex}0000`, где `app_release_hex` — две hex-цифры
+  (например, `03` = app 0.3), `patch_hex` — patch (например, `00`).
+  Примеры: `0.3.0` → `0x03000000`, `0.3.1` → `0x03010000`, `0.4.0` → `0x04000000`.
+  Полный semver с patch всегда дублируется в `SWBuildID`.
+- После смены версии: `idf.py reconfigure` (CMake перечитывает
+  `VEDGA_FW_VERSION`; без этого `project_version` останется старым), затем
+  `idf.py build && tools/make_ota_image.sh`, затем
+  `python3 tools/inspect_ota.py dist/*.zigbee`, и только потом OTA.
+- Скорость OTA: дефолт z2m (50 байт / 250 мс) даёт ~45 мин на 568 КБ. Для
+  ускорения — `image_block_response_delay: 50` (frontend OTA settings /
+  per-request / `ota:`). Размер блока **оставить 50** (см. ниже), тогда ~15 мин.
+- **Не ставить `default_maximum_data_size: 100`**: на этой сети 100-байтные
+  блоки приводят к потере первого блока (фрагментация) и abort через ~20 с.
+  50 байт проверено. 64 — только как отдельный эксперимент.
+
+### OTA: известные грабли (первый цикл тестов)
+
+- **Блоки 100 байт** → клиент не получает первый блок, abort через ~20 с.
+- **Зависание на последнем блоке** (v3): парсер мог зациклиться на
+  zero-length/паддинг-элементе после конца образа → watchdog в задаче `zigbee`.
+  Исправлено в v3:
+  - `esp_zb_ota_file_parser_process()` останавливается при
+    `total_offset >= total_image_size`;
+  - в `ota.c` добавлен guard на отсутствие прогресса и запись только в
+    пределах `s_ota_image_size`;
+  - retry/timeout OTA-клиента: `ezb_zcl_ota_upgrade_set_download_retry(ep, 5, 10000)`.
+- После зависания помогло: `esptool.py --after hard_reset chip_id`, устройство
+  вернулось на `ota_0` (v2). Для установки исправленной v3 — flash по USB +
+  `erase_region 0xf000 0x2000` (otadata), чтобы загрузиться с `factory`;
+  NVS/сеть при этом сохраняются.
+- Текущее состояние: в репозитории **v13 (0.9.4, `0x09040000`)**; на тестовой
+  плате проверена **v11 (0.9.2, `0x09020000`) на `ota_0`**, VALID, в сети.
+  OTA и LED-индикация проверены end-to-end. OTA-клиент:
+  `set_download_retry(ep, 60, 5000)` (до 5 минут без блоков, повтор запроса
+  через 5 с).
+- Наблюдение по сети: во время OTA поток блоков периодически пропадает на
+  минуты (z2m затем пишет `timeout after 150000ms`). Поднимайте
+  `image_block_request_timeout` до 600000 и оставляйте 50 байт / 50 мс.
+
+### Статус-светодиод (RGB WS2812, GPIO8)
+
+Модуль `main/status_led.c/.h` (драйвер `espressif/led_strip`, 1 LED, формат
+**RGB** — не GRB!). Задача LED с приоритетом **6** (выше задачи `zigbee`), поэтому
+рисует паттерны даже при зависшей задаче Zigbee. Остальные модули только шлют
+события в очередь / обновляют volatile-счётчики.
+
+| Режим | Индикация |
+|---|---|
+| BOOT | белая вспышка |
+| STEERING | синий 500/500 мс |
+| JOINED | зелёный heartbeat (50 мс раз в 5 с) |
+| OTA_RECEIVING | жёлтая вспышка 150 мс после каждых ~2,5 с принятых данных (`LED_OTA_BYTES_PER_BLINK`); при отсутствии блоков >10 с — оранжевый двойной |
+| OTA_VERIFY | голубой 150/150 мс (check/apply) |
+| OTA_SUCCESS | зелёный 2 с → перезагрузка |
+| OTA_ERROR | красный ~10 с → возврат в предыдущий сетевой режим |
+| NET_RESET_ARMED | синий быстрый (удержание кнопки 5 с) |
+| FACTORY_RESET_ARMED | красный быстрый (удержание кнопки 10 с) |
+
+Отладочный режим: `VEDGA_LED_TEST 1` в `app_config.h` — после старта не
+поднимается Zigbee, а работает консоль `led off|boot|steering|joined|receiving|verify|success|error`
+(команды шлём через `/dev/ttyACM0`, напр. `printf 'led steering\n' > /dev/ttyACM0`).
+Для продакшена и OTA-теста `VEDGA_LED_TEST 0`.
+
+### Кнопка BOOT (GPIO9, активный низкий)
+
+Модуль `main/button.c/.h` — опрос каждые 20 мс, антидребезг аппаратный
+(конденсатор на плате). Жесты (по отпусканию):
+
+| Длительность | Действие | LED |
+|---|---|---|
+| < 1 с | короткое нажатие: device announce + `meter_force_report()` | голубая вспышка |
+| 1–5 с | ничего (мёртвая зона) | белая вспышка на 1 с |
+| 5–10 с | **сброс сети** (`ezb_bdb_reset_via_local_action()`, NVS `vedga` сохраняется) | синий быстрый при удержании, затем steering |
+| > 10 с | **factory reset** (`meter_erase_nvs()` + сброс сети + `esp_restart()`) | красный быстрый при удержании, красный ~2 с, перезагрузка |
+
+Удержание кнопки в момент подачи питания игнорируется (strapping-pin →
+download mode). Обработчик кнопки шлёт события в control-очередь; сами
+действия (announce/reset) выполняются в задаче `ctrl` под Zigbee-lock.
+
+### OTA rollback (проверено)
+
+- `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` в `sdkconfig.defaults` (меняет
+  **bootloader** — после изменения нужен `idf.py flash` по USB; OTA обновляет
+  только app). В `sdkconfig` подтверждается как
+  `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` + `CONFIG_APP_ROLLBACK_ENABLE=y`.
+- После `esp_zigbee_start()` вызывается
+  `esp_ota_mark_app_valid_cancel_rollback()`. Новая OTA-прошивка стартует с
+  `ota_state=1` (PENDING_VERIFY), затем подтверждается.
+- Отладочный флаг `VEDGA_OTA_SKIP_MARK_VALID=1` пропускает подтверждение:
+  прошивка остаётся PENDING_VERIFY, и после **аппаратного RESET** bootloader
+  откатывается на предыдущий валидный слот.
+- Проверено: v10→v11 happy path (`ota_state=1` → marked valid, остался v11);
+  v11→v12 (skip) → RESET → откат на v11 (`ota_0`, `0.9.2`).
+
+### Отладчик JTAG (важно)
+
+- Встроенный USB-JTAG на C6 (`303a:1001`) **не подключается**, пока включён
+  вторичный USB-консольный порт: `CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y`
+  (симптомы: `libusb_get_string_descriptor_ascii() failed -9`,
+  `Unsupported DTM version: -1`, `Could not identify target type`).
+- Для JTAG-отладки выключить вторичный консоль
+  (`CONFIG_ESP_CONSOLE_SECONDARY_NONE=y`), перепрошить по USB, затем
+  `openocd -f board/esp32c6-builtin.cfg` (GDB `:3333`).
+- OTA-«зависание» (устройство ждёт блоки, z2m не шлёт) — это **не зависание
+  CPU**: watchdog не срабатывает, задача Zigbee в обычном ожидании; состояние
+  OTA-машины находится в закрытой `esp-zigbee-lib`. Причина — заклинившая
+  сессия z2m (после обрыва); лечится abort/перезапуском z2m, а не отладчиком.
+
+---
+
+## 11. Энергопотребление (этап 2)
+
+Сейчас устройство всегда на приёме — это осознанный компромисс ради отладки.
+На втором этапе:
+
+- перейти на sleepy ZED (`rx_on_when_idle=false`, poll interval);
+- использовать light/deep sleep между импульсами;
+- будить по GPIO (герконы) и по таймеру отчёта;
+- проверить, что OTA и команды z2m не теряются при сне;
+- замерить средний ток и время жизни 2×AA.
+
+---
+
+## 12. Открытые вопросы (TODO)
+
+- [ ] Подтвердить пин и делитель АЦП батареи (сейчас GPIO3, делитель 2:1, АЦП выключен).
+- [ ] Зарегистрировать реальный manufacturer code в Connectivity Standards Alliance.
+- [ ] Уточнить модель/серийный номер и формат DateCode для релиза.
+- [x] Проверить поведение z2m-конвертера на целевой версии zigbee2mqtt.
+- [x] Проверить OTA end-to-end через z2m (v2→…→v11, LED-индикация). Подпись/rollback — ниже.
+- [x] Реализовать индикацию режимов на RGB-LED (см. «Статус-светодиод», раздел 10).
+- [x] Включить rollback (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` +
+      `esp_ota_mark_app_valid_cancel_rollback()`) и проверить (happy path + откат).
+- [x] Реализовать управление кнопкой BOOT (report / сброс сети / factory reset).
+- [ ] Решить, нужен ли `factory`-раздел в релизной раскладке (сейчас есть).
+- [ ] Продумать защиту от дребезга/помех на длинных проводах герконов.
+- [ ] Этап 2: sleepy-режим и замер энергопотребления.
+- [ ] Добавить CI-сборку (GitHub Actions) и релизные артефакты.
+
+---
+
+## 13. Полезные ссылки
+
+- ESP32-C6-DevKitC-1: https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32c6/esp32-c6-devkitc-1/
+- ESP32-C6 Datasheet: https://www.espressif.com/sites/default/files/documentation/esp32-c6_datasheet_en.pdf
+- ESP32-C6-WROOM-1 Datasheet: https://www.espressif.com/sites/default/files/documentation/esp32-c6-wroom-1_wroom-1u_datasheet_en.pdf
+- ESP-Zigbee SDK: https://github.com/espressif/esp-zigbee-sdk
+- zigbee2mqtt: https://www.zigbee2mqtt.io/
+
+---
+
+## 14. Git и публикация
+
+- Основная ветка — `main`; история — **один коммит** (публикация без внутренней
+  истории разработки).
+- `user.name` = `Igor V. Nikolaev`, `user.email` = `support@vedga.com` (локальная
+  конфигурация в `/workspace/.git/config`).
+- Лицензия — **Apache-2.0** (`LICENSE`), атрибуция — `NOTICE`.
+- Сгенерированные артефакты (`firmware/build/`, `firmware/dist/`,
+  `firmware/managed_components/`, `firmware/sdkconfig`, `firmware/sdkconfig.old`)
+  в git не входят (см. `.gitignore`).
+
+### Публикация (push)
+
+- Публикация выполняется только по явному запросу пользователя и после
+  подтверждения: перед push показать `git remote -v`, ветку,
+  `git log --oneline`, `git status --short`.
+- Команда: `git push -u origin main`.
+- Релизный тег (`vX.Y.Z`) добавляется **только после подтверждения
+  пользователя**. Агент предлагает тег, когда это имеет смысл: завершённая и
+  проверенная функциональность, зафиксированная версия прошивки/OTA, готовый
+  релиз. Без подтверждения тег не создаётся и не публикуется.
+- Запрещены `git push --force` и переписывание опубликованной истории без
+  отдельного явного согласия.
+- Remote `origin` — HTTPS-URL репозитория (например,
+  `https://github.com/<account>/SmartMeter.git`).
+- Токен передаётся через переменную окружения `GH_TOKEN`; credential helper
+  читает её из окружения, токен не хранится в `.git/config`. Не коммитить
+  токен и не выводить его в чат/логи; `.env` остаётся в `.gitignore`.
