@@ -188,7 +188,7 @@ idf.py -p /dev/ttyACM0 flash
 ```bash
 cd /workspace/firmware
 idf.py build
-./tools/make_ota_image.sh   # → dist/1234-0001-0A010000-ota-file.zigbee
+./tools/make_ota_image.sh   # → dist/1234-0001-0A020000-ota-file.zigbee
 ```
 
 Скрипт читает `manufacturer code` / `image type` / `file version` из
@@ -298,7 +298,7 @@ OTA Upgrade `0x0019` — **client** на EP1.
 | ModelIdentifier | `Vedga Smart Meter` |
 | DateCode | `20261126` |
 | PowerSource | Battery (`0x03`) |
-| SWBuildID | `0.10.1` (из `VEDGA_FW_VERSION`, версия релиза) |
+| SWBuildID | `0.10.2` (из `VEDGA_FW_VERSION`, версия релиза) |
 | LocationDescription | `0x0010`, строка ≤16 байт, read/write, persist в NVS (`m1_loc`/`m2_loc`) |
 
 > `ModelIdentifier` должен **точно** совпадать с `zigbeeModel` в конвертере z2m.
@@ -374,7 +374,7 @@ z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
 | Кластер | OTA Upgrade `0x0019`, client, EP1 |
 | Manufacturer code | `0x1234` (временно) |
 | Image type | `0x0001` |
-| File version | `0x0A010000` (текущая 0.10.1; повышать при каждом релизе) |
+| File version | `0x0A020000` (текущая 0.10.2; повышать при каждом релизе) |
 | Разделы | `factory`, `ota_0`, `ota_1` |
 | Block size (client max) | 223 байта (`ezb_zcl_ota_upgrade_set_download_block_size`) |
 | z2m block size | 50 байт (проверено; 100 байт приводят к abort) |
@@ -461,10 +461,10 @@ re-configure.
   вернулось на `ota_0` (v2). Для установки исправленной v3 — flash по USB +
   `erase_region 0xf000 0x2000` (otadata), чтобы загрузиться с `factory`;
   NVS/сеть при этом сохраняются.
-- Текущее состояние: в репозитории **0.10.1 (`0x0A010000`)** — добавлены
+- Текущее состояние: в репозитории **0.10.2 (`0x0A020000`)** — добавлены
   мгновенный расход, протечка/ack, окно расхода, база показаний, Location и
-  точность мл. На тестовой плате отладочная **0.10.0 в `factory`** (прошита по
-  USB, в сети, значения/калибровки проверены); 0.10.1 ставится через OTA в
+  точность мл. На тестовой плате в `factory` — **0.10.1** (последний USB-flash,
+  в сети, настройки заданы); 0.10.2 ставится через OTA в
   `ota_0/ota_1` — финальная проверка OTA-цепочки на новой модели. OTA-клиент:
   `set_download_retry(ep, 60, 5000)` (до 5 минут без блоков, повтор запроса
   через 5 с).
@@ -484,7 +484,7 @@ re-configure.
 | BOOT | белая вспышка |
 | STEERING | синий 500/500 мс |
 | JOINED | зелёный heartbeat (50 мс раз в 5 с) |
-| OTA_RECEIVING | жёлтая вспышка 150 мс после каждых ~2,5 с принятых данных (`LED_OTA_BYTES_PER_BLINK`); при отсутствии блоков >10 с — оранжевый двойной |
+| OTA_RECEIVING | жёлтая вспышка 150 мс после каждых ~2,5 с принятых данных (`LED_OTA_BYTES_PER_BLINK`); при отсутствии блоков >10 с — попеременные красный/оранжевый по 300 мс (застой) |
 | OTA_VERIFY | голубой 150/150 мс (check/apply) |
 | OTA_SUCCESS | зелёный 2 с → перезагрузка |
 | OTA_ERROR | красный ~10 с → возврат в предыдущий сетевой режим |

@@ -121,9 +121,10 @@ static led_color_t render_pattern(uint32_t now)
     case LED_MODE_OTA_RECEIVING: {
         bool stalled = (now - s_ota_last_activity_ms) > LED_OTA_STALL_MS;
         if (stalled) {
-            /* orange double-blink: 100 on / 100 off / 100 on / 700 off */
-            uint32_t p = now % 1000;
-            return (p < 100 || (p >= 200 && p < 300)) ? C_ORANGE : C_BLACK;
+            /* alternating red/orange flashes (300 ms each) — no blocks coming,
+             * impossible to confuse with the yellow data-arrival flash */
+            uint32_t p = now % 600;
+            return (p < 300) ? C_RED : C_ORANGE;
         }
         /* Blink 150 ms after every ~2.5 s worth of data actually received;
          * the blink stops on its own as soon as the data flow stops. */

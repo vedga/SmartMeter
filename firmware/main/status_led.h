@@ -21,7 +21,7 @@ typedef enum {
     LED_MODE_BOOT,           /* white flash */
     LED_MODE_STEERING,       /* blue slow blink — waiting for network */
     LED_MODE_JOINED,         /* green heartbeat — normal operation */
-    LED_MODE_OTA_RECEIVING,  /* yellow blink (rate = progress); orange double-blink when stalled */
+    LED_MODE_OTA_RECEIVING,  /* yellow flash per data chunk; stalled >10 s = alternating red/orange */
     LED_MODE_OTA_VERIFY,     /* cyan fast blink — check/apply */
     LED_MODE_OTA_SUCCESS,    /* green solid — about to reboot */
     LED_MODE_OTA_ERROR,      /* red flashes, then back to the previous network mode */
