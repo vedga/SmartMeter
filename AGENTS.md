@@ -127,8 +127,8 @@ Strapping-пины обеих плат: GPIO8, GPIO9, GPIO15, MTMS(GPIO4), MTDI(
   assert'ом DTR/RTS, а USB-Serial/JTAG аппаратно завязан на EN/GPIO9 →
   **чип уходит в download mode** (`wait usb download`). Обычный `idf.py
   monitor` на этой плате убивает приложение. Для чтения логов/команд без
-  сброса использовать libusb-клиент, не трогающий line state
-  (скрипт-помощник, см. «Отладка Super Mini» ниже).
+  сброса использовать libusb-клиент `tools/usj_host.py` (см. «Отладка Super
+  Mini» ниже).
 - **Ловушка 2**: USB bus reset при нечитанных CDC-данных клинит OUT-эндпоинт
   до полного power cycle (esp-idf issue #19192). Симптом: read работает,
   все write дают timeout. Лечение: передёрнуть кабель (на хосте — перeauthorize
@@ -139,6 +139,29 @@ Strapping-пины обеих плат: GPIO8, GPIO9, GPIO15, MTMS(GPIO4), MTDI(
 - После `esptool write_flash --after hard_reset` приложение стартует
   нормально (boot:0x8); но если чип попал в download mode через DTR-strap,
   из него можно выйти только power cycle (esptool issue #970).
+
+### Super Mini «из коробки» в странном состоянии (опыт bring-up)
+
+Заводская прошивка может циклически падать: `ttyACM0` пересоздаётся каждые
+несколько секунд, `lsusb` показывает `303a:1001` нестабильно, esptool падает
+с `Write timeout`. Порядок действий:
+
+1. Войти в download mode: зажать **BOOT** → нажать **RESET** → отпустить
+   **BOOT**. Признаки: порт перестал пересоздаваться, в консоли ROM-баннер
+   `ESP-ROM:esp32c6-...` и `wait usb download`.
+2. Прошить: `tools/build.sh supermini openocd-flash` (JTAG не зависит от
+   состояния CDC). Либо esptool с `--before no_reset` на свежевошедшем
+   download mode.
+3. Если после прошивки чип остался в download mode (в логе `wait usb
+   download`, баннер приложения не идёт) — **полный power cycle** (вынуть/
+   вставить кабель; из download mode через USB-SJ иначе не выйти).
+4. Диагностика «зависшего» CDC: порт открывается, `read` возвращает данные
+   (ROM-баннер), `write` — timeout. Причины: DTR/RTS assert (чип в download)
+   либо клин OUT-эндпоинта (ловушка 2). Лечится power cycle / reauthorize на
+   хосте; USB softreset через pyusb (`dev.reset()`) — только после полного
+   дренирования данных, иначе воспроизводится клин.
+5. `flash_id` после power cycle в download mode показывает чип/flash: у нашей
+   платы ESP32-C6FH4 (QFN32) rev v0.2, 4 МБ embedded.
 
 ---
 
@@ -410,10 +433,11 @@ z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
 - **Вариант платы** определяется атрибутом `BoardType` (0xFC00/0x0007): конвертер
   маппит `1→devkitc1`, `2→supermini`. При появлении новых ревизий — добавить в
   `BOARD_NAMES` в конвертере.
-- configure (и чтение `board`) выполняется при подключении устройства; для
-  перечитывания на живом устройстве — MQTT
-  `bridge/request/device/configure` `{"id": "<ieee>"}`. В конвертере задан
-  `version`: при его повышении z2m сам пере-конфигурирует устройства.
+- configure (и чтение `board`) выполняется **только при подключении
+  устройства к сети** — re-interview его НЕ запускает. Для перечитывания на
+  живом устройстве — MQTT `bridge/request/device/configure` `{"id": "<ieee>"}`
+  (или bump `version` конвертера: z2m сам пере-конфигурирует устройства при
+  следующем событии lastSeen/announce).
 - **Кластер Metering `0x0702` в herdsman называется `seMetering`**, атрибуты:
   `currentSummDelivered` (сырые мл), `instantaneousDemand` (л/ч), `status`
   (bit0 — протечка). Не `msMetering`/`currentSummationDelivered`.
@@ -432,6 +456,9 @@ z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
   Регистрация custom cluster в herdsman не нужна.
 - Диагностическая заметка: если значения кастомных атрибутов не обновляются —
   в первую очередь проверяйте совпадение `cluster` в fromZigbee (`'64512'`).
+  Ещё две «тихие» ловушки herdsman: записи readResponse со статусом ошибки
+  (UNSUPPORTED_ATTRIBUTE и т.п.) молча пропускаются (пустой `data`, без
+  ошибок в логе), а re-interview не запускает configure.
 
 ---
 
@@ -628,16 +655,20 @@ download mode). Обработчик кнопки шлёт события в con
 
 Любое открытие `/dev/ttyACM0` терминалом/monitor'ом assert'ит DTR/RTS и
 сбрасывает чип в download mode (см. раздел 2). Для логов и консольных команд
-используется libusb-клиент, который claim'ит CDC data-интерфейс напрямую и не
-трогает line state (скрипт временный, живёт вне репозитория — `/tmp`):
+используется `tools/usj_host.py` — libusb-клиент, который claim'ит CDC
+data-интерфейс напрямую и не трогает line state (нужен `pip install pyusb`):
 
-- хост: `PYTHONPATH=<pyusb> python3 usj_host.py` — читает команды из
-  `/tmp/opencode/cmd.fifo`, пишет вывод в `/tmp/opencode/device.log`;
-- отправка команды: `echo 'led steering' > /tmp/opencode/cmd.fifo`.
+```bash
+python3 tools/usj_host.py                          # держит порт, ждёт команды
+echo 'led steering' > /tmp/opencode/cmd.fifo       # отправить команду
+tail -f /tmp/opencode/device.log                   # смотреть вывод
+# пути/VID:PID настраиваются: --fifo, --log, --vid, --pid, --serial
+```
 
-Если нужен постоянный инструмент — вынести в `firmware/tools/` (пока не
-реализовано). Для `VEDGA_LED_TEST=1` на Super Mini консоль ввода работает
-через `usb_serial_jtag` драйвер внутри прошивки (не через stdin/vfs).
+При завершении (Ctrl+C/SIGTERM) скрипт возвращает CDC-интерфейс ядру, и
+esptool/idf.py снова видят tty. Для `VEDGA_LED_TEST=1` на Super Mini консоль
+ввода внутри прошивки работает через `usb_serial_jtag` драйвер (не через
+stdin/vfs).
 
 ---
 
@@ -709,7 +740,8 @@ download mode). Обработчик кнопки шлёт события в con
       Super Mini bring-up: LED GRB, кнопки, сеть — проверено на 0.11.0.
 - [x] Прогнать OTA на Super Mini (4-МБ раскладка, image type 0x0002) —
       0.11.0 → 0.12.0, полный цикл, rollback mark-valid подтверждён.
-- [ ] Вынести libusb-хелпер логов Super Mini в `firmware/tools/` (сейчас в /tmp).
+- [x] Вынести libusb-хелпер логов Super Mini в `firmware/tools/` —
+      `tools/usj_host.py` (нужен `pip install pyusb`).
 - [ ] Решить, нужен ли `factory`-раздел в релизной раскладке (сейчас есть).
 - [ ] Продумать защиту от дребезга/помех на длинных проводах герконов.
 - [ ] Этап 2: sleepy-режим и замер энергопотребления (на Super Mini учесть
