@@ -308,7 +308,7 @@ static void meter_publish_values(const meter_state_t *m, uint64_t total_ml, uint
                            EZB_ZCL_ATTR_METERING_CURRENT_SUMMATION_DELIVERED_ID, EZB_ZCL_STD_MANUF_CODE,
                            &total_ml, false);
     ezb_zcl_set_attr_value(m->ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER, VEDGA_ATTR_PULSE_COUNT,
-                           VEDGA_MANUFACTURER_CODE, &pulses, false);
+                           EZB_ZCL_STD_MANUF_CODE, &pulses, false);
     esp_zigbee_lock_release();
 }
 
@@ -627,7 +627,7 @@ void meter_setup_reporting(void)
         }
 
         info = ezb_zcl_reporting_info_find(m->ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
-                                           VEDGA_ATTR_PULSE_COUNT, VEDGA_MANUFACTURER_CODE);
+                                           VEDGA_ATTR_PULSE_COUNT, EZB_ZCL_STD_MANUF_CODE);
         if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
             ezb_zcl_attr_variable_t delta = {.u32 = 1};
             ezb_zcl_reporting_info_update(info, VEDGA_REPORT_MIN_S, VEDGA_REPORT_MAX_S, &delta);

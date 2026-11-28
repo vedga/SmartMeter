@@ -18,7 +18,10 @@ const e = exposes.presets;
 const ea = exposes.access;
 
 const VEDGA_CLUSTER = 0xFC00;
-const VEDGA_CLUSTER_NAME = '65024'; // herdsman's name for an unknown numeric cluster
+// herdsman's name for an unknown numeric cluster is its DECIMAL id as a
+// string: 0xFC00 == 64512 (NOT 65024 = 0xFE00 — that was an old typo which
+// silently broke all fromZigbee matching for this cluster).
+const VEDGA_CLUSTER_NAME = '64512';
 const VEDGA_MANUF = 0x1234;
 
 const ATTR = {
@@ -37,10 +40,12 @@ const ATTR = {
 const BOARD_NAMES = {1: 'devkitc1', 2: 'supermini'};
 
 const writeCustom = async (entity, attribute, value, type) => {
+    // NOTE: attributes are registered without a manufacturer code (Espressif
+    // custom cluster pattern) — frames must NOT carry a manufacturer code,
+    // otherwise the device does not match them.
     await entity.write(
         VEDGA_CLUSTER,
         {[attribute]: {value, type}},
-        {manufacturerCode: VEDGA_MANUF},
     );
 };
 
@@ -66,9 +71,6 @@ const fzVedgaBasic = {
     convert: (model, msg, publish, options, meta) => {
         const result = {};
         const ep = msg.endpoint.ID;
-        if (msg.data.hwVersion !== undefined) {
-            result.board = BOARD_NAMES[Number(msg.data.hwVersion)] ?? Number(msg.data.hwVersion);
-        }
         if (msg.data.locationDesc !== undefined) {
             result[`location_${ep}`] = msg.data.locationDesc;
         }
@@ -162,8 +164,10 @@ const definition = {
     description: 'Two water meters: m³ totals, flow L/h, leak alarm, configurable base reading',
     ota: true,
     /* Bump when configure() changes: z2m re-runs configure on all devices
-     * whose stored meta.configured differs from this version. */
-    version: '1',
+     * whose stored meta.configured differs from this version.
+     * v2: custom cluster attrs re-registered without a manufacturer code.
+     * v3: fixed fromZigbee cluster match (64512, was typo '65024'). */
+    version: '3',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -208,9 +212,9 @@ const definition = {
         await ep2.read('genBasic', ['locationDesc']).catch(() => {});
 
         await ep1.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
-            ATTR.flowWindowSeconds, ATTR.baseVolumeMl, ATTR.boardType], {manufacturerCode: VEDGA_MANUF}).catch(() => {});
+            ATTR.flowWindowSeconds, ATTR.baseVolumeMl, ATTR.boardType]).catch(() => {});
         await ep2.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
-            ATTR.flowWindowSeconds, ATTR.baseVolumeMl], {manufacturerCode: VEDGA_MANUF}).catch(() => {});
+            ATTR.flowWindowSeconds, ATTR.baseVolumeMl]).catch(() => {});
 
         await ep1.configureReporting('genPowerCfg', [
             {attribute: 'batteryPercentageRemaining', minimumReportInterval: 3600, maximumReportInterval: 21600, reportableChange: 2},
@@ -226,7 +230,7 @@ const definition = {
 
             await ep.configureReporting(VEDGA_CLUSTER, [
                 {attribute: {ID: ATTR.pulseCount, type: Zcl.DataType.UINT32}, minimumReportInterval: 1, maximumReportInterval: 3600, reportableChange: 1},
-            ], {manufacturerCode: VEDGA_MANUF}).catch(() => {});
+            ]).catch(() => {});
         }
     },
 };

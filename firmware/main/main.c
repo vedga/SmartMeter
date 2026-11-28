@@ -374,9 +374,12 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     };
 
     for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
-        ezb_err_t err = ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, attrs[i].id, attrs[i].type,
-                                                                   attrs[i].access, VEDGA_MANUFACTURER_CODE,
-                                                                   attrs[i].value);
+        /* Registered WITHOUT a manufacturer code (Espressif's official custom
+         * cluster pattern): ezbee's attribute lookup only matches these attrs
+         * reliably; frames to/from this cluster are sent without a manuf code.
+         * The cluster ID itself (0xFC00) stays manufacturer-specific. */
+        ezb_err_t err = ezb_zcl_custom_cluster_desc_add_attr(desc, attrs[i].id, attrs[i].type,
+                                                             attrs[i].access, attrs[i].value);
         if (err != 0) {
             ESP_LOGE(TAG, "custom attr 0x%04x add failed: 0x%x (ep%u)", attrs[i].id, err, ep_desc);
         }
@@ -537,8 +540,8 @@ static void report_board_info(void)
             .dst_ep     = 1,
             .src_ep     = items[i].ep,
             .cluster_id = VEDGA_CLUSTER_ID_CUSTOM,
-            .manuf_code = VEDGA_MANUFACTURER_CODE,
-            .fc         = {.manuf_specific = 1, .direction = 1, .dis_default_rsp = 1},
+            .manuf_code = EZB_ZCL_STD_MANUF_CODE,
+            .fc         = {.direction = 1, .dis_default_rsp = 1},
         };
         ezb_zcl_report_attr_cmd_t req = {
             .cmd_ctrl        = ctrl,
