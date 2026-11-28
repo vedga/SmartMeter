@@ -532,15 +532,15 @@ re-configure.
   `erase_region 0xf000 0x2000` (otadata), чтобы загрузиться с `factory`;
   NVS/сеть при этом сохраняются.
 - Текущее состояние: в репозитории **0.12.0 (`0x0C000000`)**, сборки под обе
-  платы. На **Super Mini** в `factory` стоит 0.11.0 (bring-up платы, в сети);
-  0.12.0 доставляется OTA — первый OTA-цикл на 4-МБ раскладке. На **DevKitC** —
-  0.10.2 в `ota_0`
-  (VALID, в сети; OTA end-to-end проверена: скачивание → check → apply →
-  перезагрузка → pending-verify → mark-valid), в `factory` — 0.10.1 (fallback),
-  в `ota_1` — мусор 0.9.3. OTA-клиент:
+  платы. **Super Mini**: 0.11.0 в `factory` (fallback), **0.12.0 в `ota_0`,
+  VALID, в сети** — OTA на 4-МБ раскладке проверена end-to-end (скачивание
+  ~26 мин при 50 Б/~50 мс → check → apply → перезагрузка → pending-verify →
+  mark-valid; настройки/счётчики пережили). **DevKitC** — 0.10.2 в `ota_0`
+  (VALID, в сети; OTA end-to-end проверена ранее), в `factory` — 0.10.1
+  (fallback), в `ota_1` — мусор 0.9.3; при обновлении на 0.12.0 image type
+  `0x0001` сохраняется. OTA-клиент:
   `set_download_retry(ep, 60, 5000)` (до 5 минут без блоков, повтор запроса
-  через 5 с). Image type per board (`0x0001` DevKitC / `0x0002` Super Mini) —
-  путь обновления сохранён для обеих.
+  через 5 с).
 - Наблюдение по сети: во время OTA поток блоков периодически пропадает на
   минуты (z2m затем пишет `timeout after 150000ms`). Поднимайте
   `image_block_request_timeout` до 600000 и оставляйте 50 байт / 50 мс.
@@ -707,7 +707,8 @@ download mode). Обработчик кнопки шлёт события в con
 - [x] Реализовать управление кнопкой BOOT (report / сброс сети / factory reset).
 - [x] Поддержка двух плат (Kconfig `VEDGA_BOARD`, board-заголовки, `tools/build.sh`);
       Super Mini bring-up: LED GRB, кнопки, сеть — проверено на 0.11.0.
-- [ ] Прогнать OTA на Super Mini (4-МБ раскладка, image type 0x0002).
+- [x] Прогнать OTA на Super Mini (4-МБ раскладка, image type 0x0002) —
+      0.11.0 → 0.12.0, полный цикл, rollback mark-valid подтверждён.
 - [ ] Вынести libusb-хелпер логов Super Mini в `firmware/tools/` (сейчас в /tmp).
 - [ ] Решить, нужен ли `factory`-раздел в релизной раскладке (сейчас есть).
 - [ ] Продумать защиту от дребезга/помех на длинных проводах герконов.
