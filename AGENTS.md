@@ -68,38 +68,47 @@ v5.5. Проект создан с нуля; тестовый пример `HA_o
 
 ---
 
-## 2. Целевая плата
+## 2. Целевые платы
 
-### ESP32-C6-DevKitC-1-N8
+Прошивка собирается под **два варианта плат** (Kconfig `VEDGA_BOARD`, сборка —
+`tools/build.sh <board>`); код общий, различия — в `main/boards/board_*.h` и
+`sdkconfig.defaults.<board>`.
 
-| Параметр | Значение |
-|---|---|
-| Модуль | ESP32-C6-WROOM-1 (PCB-антенна) |
-| SoC | ESP32-C6 (RISC-V 32-bit, одно ядро HP @ 160 МГц + LP-ядро) |
-| Flash | **8 МБ** SPI (вариант N8) |
-| PSRAM | нет |
-| SRAM (HP) | 512 КБ (`0x40800000`–`0x40880000`) |
-| LP SRAM (RTC) | 16 КБ (`0x50000000`–`0x50004000`) |
-| ROM | 320 КБ |
-| Радио | Wi-Fi 6 (2.4 ГГц), BLE 5, IEEE 802.15.4 (Zigbee 3.0 / Thread 1.3) |
-| Кристалл | 40 МГц |
-| Ревизия чипа (наша плата) | v0.0 |
-| MAC | зависит от конкретной платы (`esptool.py read_mac`), в репозитории не публикуется |
+| | DevKitC-1-N8 | Super Mini |
+|---|---|---|
+| Модуль/чип | ESP32-C6-WROOM-1 | ESP32-C6FH4 (QFN32, rev v0.2) |
+| Flash | **8 МБ** SPI | **4 МБ** embedded |
+| PSRAM | нет | нет |
+| Радио | Wi-Fi 6, BLE 5, 802.15.4 | те же |
+| WS2812 (GPIO8) | порядок **RGB** | порядок **GRB** |
+| Доп. LED | нет | **GPIO15**, синий, активный высокий (strapping; в конфиге, по умолчанию off) |
+| BOOT (GPIO9) | да | да |
+| Консоль/прошивка | CH343 мост → UART0 (`ttyACM0`) | нативный USB Serial/JTAG (`303a:1001`) |
+| JTAG | нативный USB (второй порт) | тот же USB (работает параллельно с приложением) |
+| Разделы | `partitions.csv` (3×1.5 МБ) | `partitions_4mb.csv` (3×1.25 МБ) |
+| OTA image type | `0x0001` | `0x0002` |
+| BoardType (0xFC00) | 1 | 2 |
+| HWVersion (Basic) | 1 | 2 |
 
-Полезный heap (замерено при загрузке): ~404 КБ.
+Общее для обеих плат: RISC-V 32-bit одно ядро HP @ 160 МГц + LP-ядро, SRAM
+512 КБ HP + 16 КБ LP, ROM 320 КБ, кристалл 40 МГц. Полезный heap при загрузке
+~404 КБ (DevKitC). MAC не публикуется (`esptool.py read_mac`).
 
 ### Встроенная периферия (важно!)
 
 | Элемент | Подключение | Примечание |
 |---|---|---|
-| RGB-светодиод | **GPIO8** | Адресуемый WS2812 (драйвер `led_strip`) |
+| RGB-светодиод | **GPIO8** | Адресуемый WS2812 (драйвер `led_strip`); порядок байт — из board-заголовка |
 | Кнопка **BOOT** | **GPIO9** | Strapping-pin; «BOOT»+«RESET» = режим прошивки |
-| Кнопка **RESET** | **EN** | Аппаратный сброс чипа (не GPIO) |
+| Кнопка **RESET** | **EN** | Аппаратный сброс чипа (не GPIO); на Super Mini есть |
+| LED (Super Mini) | **GPIO15** | Синий, strapping (JTAG source); конфигурируется, по умолчанию off |
 
-Strapping-пины платы: GPIO8, GPIO9, GPIO15, MTMS(GPIO4), MTDI(GPIO5) — не
+Strapping-пины обеих плат: GPIO8, GPIO9, GPIO15, MTMS(GPIO4), MTDI(GPIO5) — не
 занимай их без оглядки на состояние при старте.
 
-### USB-порты (два)
+### USB-порты
+
+**DevKitC-1** (два порта):
 
 | Порт | USB-устройство (VID:PID) | В контейнере | Назначение |
 |---|---|---|---|
@@ -108,6 +117,28 @@ Strapping-пины платы: GPIO8, GPIO9, GPIO15, MTMS(GPIO4), MTDI(GPIO5) �
 
 Правило: прошивка/монитор — `/dev/ttyACM0`; JTAG-отладка (openocd
 `board/esp32c6-builtin.cfg`, транспорт `usb_jtag`) — по raw USB `303a:1001`.
+
+**Super Mini** (один порт, нативный USB `303a:1001` = `ttyACM0`):
+
+- Прошивка: `tools/build.sh supermini openocd-flash` (работает всегда, без
+  boot-режима) или esptool/idf.py после ручного входа в download mode
+  (зажать BOOT → RESET → отпустить BOOT).
+- **Ловушка 1**: открытие CDC-порта любым терминалом ядро сопровождает
+  assert'ом DTR/RTS, а USB-Serial/JTAG аппаратно завязан на EN/GPIO9 →
+  **чип уходит в download mode** (`wait usb download`). Обычный `idf.py
+  monitor` на этой плате убивает приложение. Для чтения логов/команд без
+  сброса использовать libusb-клиент, не трогающий line state
+  (скрипт-помощник, см. «Отладка Super Mini» ниже).
+- **Ловушка 2**: USB bus reset при нечитанных CDC-данных клинит OUT-эндпоинт
+  до полного power cycle (esp-idf issue #19192). Симптом: read работает,
+  все write дают timeout. Лечение: передёрнуть кабель (на хосте — перeauthorize
+  `1-x` устройства через sysfs, из контейнера sysfs read-only).
+- JTAG vendor-интерфейс работает **одновременно** с приложением и CDC:
+  openocd подключается к живому устройству и может прошивать
+  (`program_esp`) — основной путь прошивки Super Mini.
+- После `esptool write_flash --after hard_reset` приложение стартует
+  нормально (boot:0x8); но если чип попал в download mode через DTR-strap,
+  из него можно выйти только power cycle (esptool issue #970).
 
 ---
 
@@ -145,18 +176,25 @@ Dockerfile и docker-compose.yml **в репозиторий не входят**
 ├── .github/workflows/build.yml ← CI-сборка прошивки
 └── firmware/                  ← прошивка устройства
     ├── CMakeLists.txt
-    ├── partitions.csv         ← 8 МБ, factory + ota_0 + ota_1
-    ├── sdkconfig.defaults
+    ├── partitions.csv         ← DevKitC: 8 МБ, factory + ota_0 + ota_1 (1.5 МБ)
+    ├── partitions_4mb.csv     ← Super Mini: 4 МБ, factory + ota_0 + ota_1 (1.25 МБ)
+    ├── sdkconfig.defaults     ← общие настройки (обе платы)
+    ├── sdkconfig.defaults.devkitc1   ← 8 МБ, UART-консоль
+    ├── sdkconfig.defaults.supermini  ← 4 МБ, USB Serial/JTAG-консоль
     ├── sdkconfig.mbedtls_minimal
     ├── main/
     │   ├── main.c             ← инициализация стека, ZCL-модель, сигналы
-    │   ├── app_config.h       ← ID, строки, пины, кластеры
+    │   ├── app_config.h       ← ID, строки, версии, атрибуты; включает board-заголовок
+    │   ├── boards/            ← описания плат (пины, LED-порядок, image type)
+    │   ├── Kconfig.projbuild  ← выбор платы (VEDGA_BOARD)
     │   ├── meter.c / .h       ← счёт импульсов, NVS, reporting
     │   ├── battery.c / .h     ← АЦП батареи (пока отключён)
     │   ├── ota.c / .h         ← OTA-клиент
+    │   ├── status_led.c / .h  ← WS2812 + AUX LED (GPIO15, off)
     │   └── ota_file_parser.c / .h
     ├── tools/
-    │   ├── make_ota_image.sh  ← сборка OTA-образа + index.json для z2m
+    │   ├── build.sh           ← сборка/прошивка варианта платы (build-<board>/)
+    │   ├── make_ota_image.sh  ← сборка OTA-образа + index-<board>.json
     │   └── inspect_ota.py     ← печать заголовка OTA-образа (проверка)
     ├── dist/                  ← (генерируется) OTA-образы, в git не входит
     └── z2m/
@@ -167,48 +205,61 @@ Dockerfile и docker-compose.yml **в репозиторий не входят**
 
 ## 5. Сборка и прошивка
 
+Вариант платы выбирается при сборке; у каждой платы свой каталог сборки и
+свой sdkconfig (не конфликтуют):
+
 ```bash
 cd /workspace/firmware
-idf.py set-target esp32c6          # один раз, при создании проекта
-idf.py build
-idf.py -p /dev/ttyACM0 flash       # прошивка
-idf.py -p /dev/ttyACM0 monitor     # лог (Ctrl+] — выход)
+./tools/build.sh devkitc1 build            # DevKitC (8 МБ)
+./tools/build.sh supermini build           # Super Mini (4 МБ)
+
+./tools/build.sh devkitc1 flash monitor    # esptool через CH343 (/dev/ttyACM0)
+./tools/build.sh supermini openocd-flash   # Super Mini: через USB JTAG, без boot-режима
+./tools/build.sh supermini flash           # Super Mini: esptool (нужен download mode)
 ```
+
+- `idf.py build` без параметров собирает вариант по умолчанию (devkitc1) в
+  `build/` — сохранилось старое поведение.
+- OpenOCD для прошивки берёт оффсеты из `build-<board>/flasher_args.json`
+  (factory в 4-МБ таблице лежит на 0x20000, не на 0x10000!).
 
 При смене раскладки разделов (как при переходе с тестового примера) — стереть
  flash целиком:
 
 ```bash
-idf.py -p /dev/ttyACM0 erase-flash
-idf.py -p /dev/ttyACM0 flash
+idf.py -p /dev/ttyACM0 erase-flash && idf.py -p /dev/ttyACM0 flash
 ```
 
 ### Сборка OTA-образа
 
 ```bash
 cd /workspace/firmware
-idf.py build
-./tools/make_ota_image.sh   # → dist/1234-0001-0A020000-ota-file.zigbee
+./tools/build.sh supermini build
+./tools/make_ota_image.sh supermini   # → dist/1234-0002-0B000000-ota-file.zigbee + dist/index-supermini.json
 ```
 
-Скрипт читает `manufacturer code` / `image type` / `file version` из
-`main/app_config.h` (те же константы использует OTA-клиент), поэтому
-расхождения исключены. Перед выпуском обновления поднять
-`VEDGA_OTA_FILE_VERSION`.
+Скрипт читает `manufacturer code` / `file version` из `main/app_config.h`, а
+`image type` — из `main/boards/board_<board>.h` (те же константы использует
+OTA-клиент), расхождения исключены. Image type уникален per board — z2m
+доставляет образ по нему (`queryNextImageRequest`), поэтому образы плат не
+перепутаются. Перед выпуском обновления поднять `VEDGA_OTA_FILE_VERSION`.
 
 ### Замечания
 
-- **Размер флеша**: плата 8 МБ, в `sdkconfig.defaults` задано
-  `CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y`. Проверка: `CONFIG_ESPTOOLPY_FLASHSIZE="8MB"`.
-- **OTA-разделы**: `factory` + `ota_0` + `ota_1` по 1.5 МБ. Приложение занимает
-  ~0.55 МБ, запаса хватает.
+- **Размер флеша**: задаётся per board — `CONFIG_ESPTOOLPY_FLASHSIZE_8MB`
+  (DevKitC) / `_4MB` (Super Mini) в `sdkconfig.defaults.<board>`.
+- **OTA-разделы**: DevKitC — 3×1.5 МБ, Super Mini — 3×1.25 МБ. Приложение
+  занимает ~0.6 МБ, запаса хватает на обеих.
 - **Менеджер компонентов**: кэш в `/opt/esp/root_managed_components`, владелец
   `dev`.
-- **esptool на `/dev/ttyACM1` не работает** (нативный USB без RTS/DTR) —
-  прошивать только через `/dev/ttyACM0`.
+- **DevKitC**: esptool на `/dev/ttyACM1` (нативный USB) не работал — прошивать
+  через `/dev/ttyACM0` (CH343). **Super Mini**: см. ловушки в разделе 2;
+  надёжный путь — `openocd-flash`.
 - JTAG-отладка: `openocd -f board/esp32c6-builtin.cfg` (GDB на `:3333`).
   На ESP32-C6 встроенный USB-JTAG при сбросе может кратковременно
   «отваливаться» от шины (известная особенность, не критично).
+- Предупреждения kconfig про «unknown kconfig symbol MBEDTLS_*» — старые,
+  атрибуция символов из `sdkconfig.mbedtls_minimal` (не влияют на сборку).
 
 ---
 
@@ -292,13 +343,13 @@ OTA Upgrade `0x0019` — **client** на EP1.
 | Атрибут | Значение |
 |---|---|
 | ZCLVersion | 8 |
-| ApplicationVersion | 14 (`VEDGA_APP_VERSION`, номер сборки) |
-| HWVersion | 1 |
+| ApplicationVersion | 15 (`VEDGA_APP_VERSION`, номер сборки) |
+| HWVersion | 1 (DevKitC) / **2 (Super Mini)** |
 | ManufacturerName | `Vedga` |
 | ModelIdentifier | `Vedga Smart Meter` |
 | DateCode | `20261126` |
 | PowerSource | Battery (`0x03`) |
-| SWBuildID | `0.10.2` (из `VEDGA_FW_VERSION`, версия релиза) |
+| SWBuildID | `0.11.0` (из `VEDGA_FW_VERSION`, версия релиза) |
 | LocationDescription | `0x0010`, строка ≤16 байт, read/write, persist в NVS (`m1_loc`/`m2_loc`) |
 
 > `ModelIdentifier` должен **точно** совпадать с `zigbeeModel` в конвертере z2m.
@@ -330,11 +381,13 @@ z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
 | `0x0004` | LeakAck | uint16 | read/write (действие) | 0 |
 | `0x0005` | FlowWindowSeconds | uint16 | read/write + persist | 60 (10–3600) |
 | `0x0006` | BaseVolumeMl | uint48 | read/write + persist | 0 |
+| `0x0007` | BoardType | uint8 | read-only | 1 (DevKitC) / 2 (Super Mini) |
 
 Кластер manufacturer-specific; **все атрибуты добавлены с manufacturer code
 `0x1234`**, поэтому z2m читает/пишет их с `{manufacturerCode: 0x1234}`.
 Запись калибровок/базы/порогов сразу пересчитывает Metering и сохраняется в NVS.
-`LeakAck` (любое значение) снимает защёлкнутый bit0 в `Status`.
+`LeakAck` (любое значение) снимает защёлкнутый bit0 в `Status`. `BoardType`
+читается конвертером при interview и публикуется как `board` (diagnostic).
 
 ---
 
@@ -352,7 +405,11 @@ z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
 - `zigbeeModel` = `Vedga Smart Meter`, `vendor` = `Vedga`, `ota: true`.
 - Показывает `water_1`/`water_2` (**м³, 3 знака**), `flow_1/2` (л/ч),
   `leak_1/2`, `leak_after_hours_1/2`, `flow_window_1/2`, `base_1/2`,
-  `pulses_1/2`, `location_1/2` и батарею (`battery`, `voltage`).
+  `pulses_1/2`, `location_1/2`, `board` (вариант платы, diagnostic) и батарею
+  (`battery`, `voltage`).
+- **Вариант платы** определяется атрибутом `BoardType` (0xFC00/0x0007): конвертер
+  маппит `1→devkitc1`, `2→supermini`. При появлении новых ревизий — добавить в
+  `BOARD_NAMES` в конвертере.
 - **Кластер Metering `0x0702` в herdsman называется `seMetering`**, атрибуты:
   `currentSummDelivered` (сырые мл), `instantaneousDemand` (л/ч), `status`
   (bit0 — протечка). Не `msMetering`/`currentSummationDelivered`.
@@ -373,27 +430,29 @@ z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
 |---|---|
 | Кластер | OTA Upgrade `0x0019`, client, EP1 |
 | Manufacturer code | `0x1234` (временно) |
-| Image type | `0x0001` |
-| File version | `0x0A020000` (текущая 0.10.2; повышать при каждом релизе) |
+| Image type | DevKitC `0x0001` / **Super Mini `0x0002`** (per board, из `main/boards/`) |
+| File version | `0x0B000000` (текущая 0.11.0; повышать при каждом релизе, общий для плат) |
 | Разделы | `factory`, `ota_0`, `ota_1` |
 | Block size (client max) | 223 байта (`ezb_zcl_ota_upgrade_set_download_block_size`) |
 | z2m block size | 50 байт (проверено; 100 байт приводят к abort) |
 
-Образ для z2m собирается из `build/vedga_water_meter.bin` инструментом
+Образ для z2m собирается из `build-<board>/vedga_water_meter.bin` инструментом
 `/opt/esp-zigbee-sdk/tools/image_builder_tool/image_builder_tool.py` с теми же
-`manufacturer code` / `image type` / `file version` (обёрнуто в
-`firmware/tools/make_ota_image.sh`, см. раздел 5). Скрипт также генерирует
-`dist/index.json` (запись OTA-индекса с `sha512`/`fileSize`).
+`manufacturer code` / `file version` из `app_config.h` и `image type` из
+board-заголовка (обёрнуто в `firmware/tools/make_ota_image.sh <board>`, см.
+раздел 5). Скрипт также генерирует `dist/index-<board>.json` (запись OTA-индекса
+с `sha512`/`fileSize`).
 
 Способы доставки образа в z2m (без глобальных правок конфига):
 
 1. **Frontend-загрузка** (проще всего): в OTA-странице устройства загрузить
-   `dist/*-ota-file.zigbee`. z2m читает заголовок файла (manufacturer/image
-   type/file version) и сравнивает с `CurrentFileVersion` устройства. Нюанс:
-   ручная загрузка может сразу запустить update, не показывая `available`.
-2. **Per-request check с локальным index**: скопировать `index.json` + `.zigbee`
-   в data-каталог z2m-контейнера и отправить
-   `bridge/request/device/ota_update/check` с `{"id":"...","url":"<путь к index.json>"}`.
+   `dist/*-ota-file.zigbee` **нужной платы**. z2m читает заголовок файла
+   (manufacturer/image type/file version) и сравнивает с `CurrentFileVersion`
+   устройства. Нюанс: ручная загрузка может сразу запустить update, не показывая
+   `available`.
+2. **Per-request check с локальным index**: скопировать `index-<board>.json` +
+   `.zigbee` в data-каталог z2m-контейнера и отправить
+   `bridge/request/device/ota_update/check` с `{"id":"...","url":"<путь к index>"}`.
    Тогда z2m покажет `update.state: available`. `configuration.yaml` не меняется.
 3. Frontend также может предложить `available`, если сам создаёт запись в
    локальном индексе — зависит от версии.
@@ -461,23 +520,29 @@ re-configure.
   вернулось на `ota_0` (v2). Для установки исправленной v3 — flash по USB +
   `erase_region 0xf000 0x2000` (otadata), чтобы загрузиться с `factory`;
   NVS/сеть при этом сохраняются.
-- Текущее состояние: в репозитории **0.10.2 (`0x0A020000`)**; **на устройстве
-  0.10.2 в `ota_0`, VALID, в сети** — OTA на новой модели проверена end-to-end
-  (скачивание → check → apply → перезагрузка → pending-verify → mark-valid,
-  настройки/счётчики пережили обновление). В `factory` — **0.10.1** (fallback
-  для даунгрейда), в `ota_1` — мусор 0.9.3. OTA-клиент:
+- Текущее состояние: в репозитории **0.11.0 (`0x0B000000`)**, сборки под обе
+  платы. На **Super Mini** 0.11.0 стоит в `factory` и в сети (bring-up платы,
+  OTA на 4-МБ раскладке ещё не прогоняли). На **DevKitC** — 0.10.2 в `ota_0`
+  (VALID, в сети; OTA end-to-end проверена: скачивание → check → apply →
+  перезагрузка → pending-verify → mark-valid), в `factory` — 0.10.1 (fallback),
+  в `ota_1` — мусор 0.9.3. OTA-клиент:
   `set_download_retry(ep, 60, 5000)` (до 5 минут без блоков, повтор запроса
-  через 5 с).
+  через 5 с). При выходе 0.11.0 для DevKitC image type остаётся `0x0001` —
+  путь обновления сохранён.
 - Наблюдение по сети: во время OTA поток блоков периодически пропадает на
   минуты (z2m затем пишет `timeout after 150000ms`). Поднимайте
   `image_block_request_timeout` до 600000 и оставляйте 50 байт / 50 мс.
 
 ### Статус-светодиод (RGB WS2812, GPIO8)
 
-Модуль `main/status_led.c/.h` (драйвер `espressif/led_strip`, 1 LED, формат
-**RGB** — не GRB!). Задача LED с приоритетом **6** (выше задачи `zigbee`), поэтому
-рисует паттерны даже при зависшей задаче Zigbee. Остальные модули только шлют
-события в очередь / обновляют volatile-счётчики.
+Модуль `main/status_led.c/.h` (драйвер `espressif/led_strip`, 1 LED). Порядок
+байт задаётся в board-заголовке: DevKitC — **RGB**, Super Mini — **GRB**
+(проверено экспериментально при bring-up Super Mini). Там же — необязательный
+AUX LED (Super Mini: GPIO15, синий; сконфигурирован, по умолчанию выключен,
+`status_led_aux_set()` — no-op на платах без него). Задача LED с приоритетом
+**6** (выше задачи `zigbee`), поэтому рисует паттерны даже при зависшей задаче
+Zigbee. Остальные модули только шлют события в очередь / обновляют
+volatile-счётчики.
 
 | Режим | Индикация |
 |---|---|
@@ -493,7 +558,9 @@ re-configure.
 
 Отладочный режим: `VEDGA_LED_TEST 1` в `app_config.h` — после старта не
 поднимается Zigbee, а работает консоль `led off|boot|steering|joined|receiving|verify|success|error`
-(команды шлём через `/dev/ttyACM0`, напр. `printf 'led steering\n' > /dev/ttyACM0`).
+(команды шлём через `/dev/ttyACM0`, напр. `printf 'led steering\n' > /dev/ttyACM0`;
+на Super Mini ввод идёт через `usb_serial_jtag` драйвер — обычный monitor чип
+сбросит, см. «Отладка Super Mini»).
 Для продакшена и OTA-теста `VEDGA_LED_TEST 0`.
 
 ### Кнопка BOOT (GPIO9, активный низкий)
@@ -536,10 +603,29 @@ download mode). Обработчик кнопки шлёт события в con
 - Для JTAG-отладки выключить вторичный консоль
   (`CONFIG_ESP_CONSOLE_SECONDARY_NONE=y`), перепрошить по USB, затем
   `openocd -f board/esp32c6-builtin.cfg` (GDB `:3333`).
+- На **Super Mini** обе настройки консоли и так выключают вторичный порт
+  (USB-Serial/JTAG — primary), и JTAG **работает одновременно** с запущенным
+  приложением и CDC-консолью: openocd подключается и прошивает на живом
+  устройстве (`program_esp`).
 - OTA-«зависание» (устройство ждёт блоки, z2m не шлёт) — это **не зависание
   CPU**: watchdog не срабатывает, задача Zigbee в обычном ожидании; состояние
   OTA-машины находится в закрытой `esp-zigbee-lib`. Причина — заклинившая
   сессия z2m (после обрыва); лечится abort/перезапуском z2m, а не отладчиком.
+
+### Отладка Super Mini (логи без сброса чипа)
+
+Любое открытие `/dev/ttyACM0` терминалом/monitor'ом assert'ит DTR/RTS и
+сбрасывает чип в download mode (см. раздел 2). Для логов и консольных команд
+используется libusb-клиент, который claim'ит CDC data-интерфейс напрямую и не
+трогает line state (скрипт временный, живёт вне репозитория — `/tmp`):
+
+- хост: `PYTHONPATH=<pyusb> python3 usj_host.py` — читает команды из
+  `/tmp/opencode/cmd.fifo`, пишет вывод в `/tmp/opencode/device.log`;
+- отправка команды: `echo 'led steering' > /tmp/opencode/cmd.fifo`.
+
+Если нужен постоянный инструмент — вынести в `firmware/tools/` (пока не
+реализовано). Для `VEDGA_LED_TEST=1` на Super Mini консоль ввода работает
+через `usb_serial_jtag` драйвер внутри прошивки (не через stdin/vfs).
 
 ---
 
@@ -567,10 +653,15 @@ download mode). Обработчик кнопки шлёт события в con
 - [x] Включить rollback (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` +
       `esp_ota_mark_app_valid_cancel_rollback()`) и проверить (happy path + откат).
 - [x] Реализовать управление кнопкой BOOT (report / сброс сети / factory reset).
+- [x] Поддержка двух плат (Kconfig `VEDGA_BOARD`, board-заголовки, `tools/build.sh`);
+      Super Mini bring-up: LED GRB, кнопки, сеть — проверено на 0.11.0.
+- [ ] Прогнать OTA на Super Mini (4-МБ раскладка, image type 0x0002).
+- [ ] Вынести libusb-хелпер логов Super Mini в `firmware/tools/` (сейчас в /tmp).
 - [ ] Решить, нужен ли `factory`-раздел в релизной раскладке (сейчас есть).
 - [ ] Продумать защиту от дребезга/помех на длинных проводах герконов.
-- [ ] Этап 2: sleepy-режим и замер энергопотребления.
-- [ ] Добавить CI-сборку (GitHub Actions) и релизные артефакты.
+- [ ] Этап 2: sleepy-режим и замер энергопотребления (на Super Mini учесть
+      потребление WS2812 даже в «выключенном» состоянии — рассмотреть демонтаж).
+- [ ] Добавить CI-сборку (GitHub Actions, обе платы) и релизные артефакты.
 
 ---
 

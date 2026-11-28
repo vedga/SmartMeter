@@ -29,7 +29,11 @@ const ATTR = {
     leakAck: 0x0004,
     flowWindowSeconds: 0x0005,
     baseVolumeMl: 0x0006,
+    boardType: 0x0007,
 };
+
+// 0xFC00 BoardType (uint8, read-only): firmware build variant -> human name.
+const BOARD_NAMES = {1: 'devkitc1', 2: 'supermini'};
 
 const writeCustom = async (entity, attribute, value, type) => {
     await entity.write(
@@ -99,6 +103,10 @@ const fzVedgaCustom = {
         const ep = msg.endpoint.ID;
         const data = msg.data;
 
+        if (ep === 1 && data[ATTR.boardType] !== undefined) {
+            const board = BOARD_NAMES[Number(data[ATTR.boardType])];
+            result.board = board ?? Number(data[ATTR.boardType]);
+        }
         if (data[ATTR.pulseCount] !== undefined) {
             result[`pulses_${ep}`] = Number(data[ATTR.pulseCount]);
         }
@@ -173,6 +181,8 @@ const definition = {
         e.numeric('pulses_2', ea.STATE).withDescription('Meter 2 pulse count').withCategory('diagnostic'),
         e.enum('leak_ack_1', ea.SET, ['ack']).withDescription('Acknowledge the meter 1 leak alarm'),
         e.enum('leak_ack_2', ea.SET, ['ack']).withDescription('Acknowledge the meter 2 leak alarm'),
+        e.enum('board', ea.STATE, ['devkitc1', 'supermini']).withCategory('diagnostic')
+            .withDescription('Board variant (read-only)'),
         e.text('location_1', ea.ALL).withDescription('Meter 1 location'),
         e.text('location_2', ea.ALL).withDescription('Meter 2 location'),
     ],
@@ -191,7 +201,7 @@ const definition = {
         await ep2.read('genBasic', ['locationDesc']).catch(() => {});
 
         await ep1.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
-            ATTR.flowWindowSeconds, ATTR.baseVolumeMl], {manufacturerCode: VEDGA_MANUF}).catch(() => {});
+            ATTR.flowWindowSeconds, ATTR.baseVolumeMl, ATTR.boardType], {manufacturerCode: VEDGA_MANUF}).catch(() => {});
         await ep2.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
             ATTR.flowWindowSeconds, ATTR.baseVolumeMl], {manufacturerCode: VEDGA_MANUF}).catch(() => {});
 

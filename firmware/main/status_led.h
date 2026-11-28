@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -41,6 +42,10 @@ void status_led_pulse(uint8_t r, uint8_t g, uint8_t b, uint32_t ms);
 /** Mark a received OTA block: @p file_offset is the current download offset.
  *  Resets the stall timer and drives the yellow "data heartbeat". */
 void status_led_ota_activity(uint32_t file_offset);
+
+/** Drive the secondary plain LED, if the board has one (no-op otherwise).
+ *  Off by default; the firmware does not call this yet (battery budget). */
+void status_led_aux_set(bool on);
 
 #ifdef __cplusplus
 }

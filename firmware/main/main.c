@@ -19,6 +19,10 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
+#if VEDGA_LED_TEST && VEDGA_CONSOLE_USB
+#include "driver/usb_serial_jtag.h"
+#endif
+
 #include "esp_zigbee.h"
 #include "ezbee/core.h"
 #include "ezbee/zha.h"
@@ -374,6 +378,11 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
                                                EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
                                                VEDGA_MANUFACTURER_CODE, &base_ml);
 
+    uint8_t board_type = VEDGA_BOARD_TYPE; /* read-only board variant id */
+    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_BOARD_TYPE, EZB_ZCL_ATTR_TYPE_UINT8,
+                                               EZB_ZCL_ATTR_ACCESS_READ,
+                                               VEDGA_MANUFACTURER_CODE, &board_type);
+
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
 
@@ -646,7 +655,48 @@ static void zigbee_task(void *arg)
 /* USB debug console: type "led <mode>" to set a specific LED mode.
  *   led off|boot|steering|joined|receiving|verify|success|error
  *   pct <0-100>
- */
+ *
+ * On boards whose only console is the native USB Serial/JTAG, stdin is not
+ * wired up, so the console talks through the usb_serial_jtag driver. */
+static void console_init(void)
+{
+#if VEDGA_CONSOLE_USB
+    usb_serial_jtag_driver_config_t cfg = {
+        .rx_buffer_size = 1024,
+        .tx_buffer_size = 1024,
+    };
+    /* The console may already own the peripheral; ignore the result either
+     * way — usb_serial_jtag_write_bytes/read_bytes still work. */
+    usb_serial_jtag_driver_install(&cfg);
+#endif
+}
+
+static char *console_getline(char *buf, size_t len)
+{
+#if VEDGA_CONSOLE_USB
+    static size_t pos;
+    char c;
+    while (usb_serial_jtag_read_bytes(&c, 1, 0) == 1) {
+        if (c == '\n' || c == '\r') {
+            if (pos == 0) {
+                continue; /* ignore empty lines / CRLF */
+            }
+            buf[pos] = '\0';
+            pos = 0;
+            return buf;
+        }
+        if (pos + 1 < len) {
+            buf[pos++] = c;
+        }
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+    return NULL;
+#else
+    (void)len;
+    return fgets(buf, sizeof(buf) / sizeof(buf[0]), stdin);
+#endif
+}
+
 static void led_apply_command(const char *line)
 {
     const char *m = line + 4; /* skip "led " */
@@ -687,7 +737,7 @@ static void led_test_task(void *arg)
     printf("  led off|boot|steering|joined|receiving|verify|success|error\n");
 
     for (;;) {
-        if (fgets(line, sizeof(line), stdin) == NULL) {
+        if (console_getline(line, sizeof(line)) == NULL) {
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }

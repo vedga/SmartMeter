@@ -6,11 +6,14 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
+#include "driver/gpio.h"
 #include "led_strip.h"
+
+#include "app_config.h"
 
 static const char *TAG = "led";
 
-#define LED_GPIO        8
+#define LED_GPIO        VEDGA_LED_RGB_GPIO /* from the board header */
 #define LED_COUNT       1
 #define LED_TICK_MS     50
 #define LED_QUEUE_LEN   16
@@ -200,7 +203,11 @@ esp_err_t status_led_init(void)
         .strip_gpio_num           = LED_GPIO,
         .max_leds                 = LED_COUNT,
         .led_model                = LED_MODEL_WS2812,
+#if VEDGA_LED_FMT_RGB
         .color_component_format   = LED_STRIP_COLOR_COMPONENT_FMT_RGB,
+#else
+        .color_component_format   = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
+#endif
         .flags.invert_out         = false,
     };
     led_strip_rmt_config_t rmt_cfg = {
@@ -215,6 +222,19 @@ esp_err_t status_led_init(void)
         return err;
     }
     led_strip_clear(s_strip);
+
+#if VEDGA_HAS_AUX_LED
+    /* Secondary plain LED (board-dependent): configured, stays off. */
+    gpio_config_t aux_cfg = {
+        .pin_bit_mask = 1ULL << VEDGA_AUX_LED_GPIO,
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&aux_cfg);
+    gpio_set_level(VEDGA_AUX_LED_GPIO, 0);
+#endif
 
     s_queue = xQueueCreate(LED_QUEUE_LEN, sizeof(led_evt_t));
     if (!s_queue) {
@@ -251,4 +271,13 @@ void status_led_ota_activity(uint32_t file_offset)
 {
     s_ota_last_activity_ms = now_ms();
     s_ota_last_offset      = file_offset;
+}
+
+void status_led_aux_set(bool on)
+{
+#if VEDGA_HAS_AUX_LED
+    gpio_set_level(VEDGA_AUX_LED_GPIO, on ? 1 : 0);
+#else
+    (void)on;
+#endif
 }

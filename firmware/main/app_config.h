@@ -6,6 +6,8 @@
  */
 #pragma once
 
+#include "sdkconfig.h" /* CONFIG_VEDGA_BOARD_* */
+
 /* ------------------------------------------------------------------------- */
 /* Device identity (ZCL Basic cluster)                                       */
 /* ------------------------------------------------------------------------- */
@@ -15,11 +17,21 @@
 #define VEDGA_DATE_CODE         "\x08" "20261126"
 
 /* Plain firmware version string (for logs); keep in sync with the length prefix. */
-#define VEDGA_FW_VERSION  "0.10.2"
+#define VEDGA_FW_VERSION  "0.11.0"
 #define VEDGA_SW_BUILD_ID "\x06" VEDGA_FW_VERSION
 
-#define VEDGA_APP_VERSION 14
-#define VEDGA_HW_VERSION  1
+#define VEDGA_APP_VERSION 15
+
+/* ------------------------------------------------------------------------- */
+/* Board selection (pins, LED layout, console, OTA image type)               */
+/* ------------------------------------------------------------------------- */
+#if CONFIG_VEDGA_BOARD_SUPERMINI
+#include "boards/board_supermini.h"
+#elif CONFIG_VEDGA_BOARD_DEVKITC1
+#include "boards/board_devkitc1.h"
+#else
+#error "No Vedga board selected (Kconfig: VEDGA_BOARD; use tools/build.sh <board>)"
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Status LED                                                                */
@@ -42,10 +54,10 @@
 /* ------------------------------------------------------------------------- */
 /* Temporary test code. Register a real code with the CSA before release. */
 #define VEDGA_MANUFACTURER_CODE 0x1234
-#define VEDGA_OTA_IMAGE_TYPE    0x0001
 /* ZCL file version: [app release][app build][stack release][stack build].
- * 0.10.2 -> app 0.10 / build 2; stack 0.0 / build 0. Must increase monotonically. */
-#define VEDGA_OTA_FILE_VERSION  0x0A020000u
+ * 0.11.0 -> app 0.11 / build 0; stack 0.0 / build 0. Must increase monotonically.
+ * VEDGA_OTA_IMAGE_TYPE (per board) comes from the board header above. */
+#define VEDGA_OTA_FILE_VERSION  0x0B000000u
 
 /* ------------------------------------------------------------------------- */
 /* Endpoints                                                                 */
@@ -66,17 +78,15 @@ enum {
     VEDGA_ATTR_LEAK_ACK           = 0x0004, /* uint16, write action: clears the leak latch */
     VEDGA_ATTR_FLOW_WINDOW_S      = 0x0005, /* uint16, read/write + persist, 10..3600 s */
     VEDGA_ATTR_BASE_VOLUME_ML     = 0x0006, /* uint48, read/write + persist, initial reading */
+    VEDGA_ATTR_BOARD_TYPE         = 0x0007, /* uint8, read-only: board variant */
 };
 
 /* ------------------------------------------------------------------------- */
 /* Pulse inputs                                                              */
 /* ------------------------------------------------------------------------- */
-/* Dry contact between GPIO and GND; internal pull-up is enabled in firmware. */
-#define VEDGA_GPIO_METER1 0
-#define VEDGA_GPIO_METER2 1
-
-/* BOOT button on the DevKitC (active low, strapping pin). */
-#define VEDGA_GPIO_BUTTON 9
+/* Dry contact between GPIO and GND; internal pull-up is enabled in firmware.
+ * Pins VEDGA_GPIO_METER1/METER2 and VEDGA_GPIO_BUTTON come from the board
+ * headers in main/boards/. */
 
 #define VEDGA_PULSES_PER_LITER_DEFAULT 1
 #define VEDGA_DEBOUNCE_MS_DEFAULT      50
@@ -103,12 +113,10 @@ enum {
 /* ------------------------------------------------------------------------- */
 /* Battery measurement (optional, hardware not finalised yet)                */
 /* ------------------------------------------------------------------------- */
-/* Set to 1 once the divider is wired. GPIO3 = ADC1_CH3 on ESP32-C6. */
+/* Set to 1 once the divider is wired. Pin from the board header (ADC1_CH3). */
 #ifndef VEDGA_BATTERY_ADC_ENABLED
 #define VEDGA_BATTERY_ADC_ENABLED 0
 #endif
-
-#define VEDGA_BATTERY_ADC_GPIO 3
 
 /* Measured voltage = ADC pin voltage * NUM / DEN. */
 #define VEDGA_BATTERY_DIVIDER_NUM 2

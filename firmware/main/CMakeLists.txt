@@ -6,4 +6,4 @@ idf_component_register(SRCS "main.c"
                             "status_led.c"
                             "button.c"
                        INCLUDE_DIRS "."
-                       PRIV_REQUIRES nvs_flash driver esp_timer esp_adc app_update led_strip)
+                       PRIV_REQUIRES nvs_flash driver esp_timer esp_adc app_update led_strip esp_driver_usb_serial_jtag)

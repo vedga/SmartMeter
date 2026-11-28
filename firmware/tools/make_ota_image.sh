@@ -2,35 +2,47 @@
 #
 # Build a Zigbee OTA upgrade image for zigbee2mqtt from the firmware binary.
 #
-# Reads the OTA parameters (manufacturer code, image type, file version)
-# directly from firmware/main/app_config.h so they cannot drift from the
-# client-side constants.
+# Reads the OTA parameters (manufacturer code, file version) from
+# main/app_config.h and the image type from the board header, so they cannot
+# drift from the client-side constants. The image type is unique per board,
+# which keeps z2m from delivering an image to the wrong board variant.
 #
-#   ./tools/make_ota_image.sh
+#   ./tools/make_ota_image.sh <devkitc1|supermini>
 #
 # Output (in firmware/dist/):
 #   - <manuf>-<image>-<version>-ota-file.zigbee   the OTA image
-#   - index.json                                  a z2m OTA override index entry
+#   - index-<board>.json                          a z2m OTA override index entry
 #
 # To publish an update:
 #   1. Bump VEDGA_FW_VERSION and VEDGA_OTA_FILE_VERSION in
 #      firmware/main/app_config.h (OTA version must be higher than the
 #      version currently running on the devices).
-#   2. Rebuild:  idf.py build
-#   3. Run this script.
+#   2. Rebuild both boards: tools/build.sh devkitc1 build
+#                           tools/build.sh supermini build
+#   3. Run this script per board.
 #   4a. Frontend: upload the .zigbee file in the z2m OTA page.
-#   4b. Or: copy index.json + .zigbee into the z2m data dir and run a
+#   4b. Or: copy index-<board>.json + .zigbee into the z2m data dir and run a
 #       per-request check/update with the index path (no global config).
 #
 set -euo pipefail
+
+BOARD="${1:-}"
+case "$BOARD" in
+devkitc1|supermini) ;;
+*)
+    echo "usage: $0 <devkitc1|supermini>" >&2
+    exit 1
+    ;;
+esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 SDK_ROOT="${ESP_ZIGBEE_SDK:-/opt/esp-zigbee-sdk}"
 TOOL="${SDK_ROOT}/tools/image_builder_tool/image_builder_tool.py"
-BUILD_DIR="${ROOT}/build"
+BUILD_DIR="${ROOT}/build-${BOARD}"
 OUT_DIR="${ROOT}/dist"
 CFG="${ROOT}/main/app_config.h"
+BOARD_CFG="${ROOT}/main/boards/board_${BOARD}.h"
 BIN="${BUILD_DIR}/vedga_water_meter.bin"
 
 # Model string used in the OTA header (max 32 bytes) and the index modelId.
@@ -38,25 +50,26 @@ HEADER_STRING="${OTA_HEADER_STRING:-Vedga Smart Meter}"
 
 die() { echo "error: $*" >&2; exit 1; }
 
-[ -f "$TOOL" ] || die "image_builder_tool.py not found at $TOOL (set ESP_ZIGBEE_SDK)"
-[ -f "$CFG" ]  || die "app_config.h not found at $CFG"
-[ -f "$BIN" ]  || die "firmware binary not found: $BIN — run 'idf.py build' first"
+[ -f "$TOOL" ]      || die "image_builder_tool.py not found at $TOOL (set ESP_ZIGBEE_SDK)"
+[ -f "$CFG" ]       || die "app_config.h not found at $CFG"
+[ -f "$BOARD_CFG" ] || die "board header not found at $BOARD_CFG"
+[ -f "$BIN" ]       || die "firmware binary not found: $BIN — run 'tools/build.sh ${BOARD} build' first"
 
-read_hex() {
-    sed -n "s/^#define $1[[:space:]]\+\(0x[0-9a-fA-F]\+\).*/\1/p" "$CFG" | head -n1
+read_hex_from() {
+    sed -n "s/^#define $2[[:space:]]\+\(0x[0-9a-fA-F]\+\).*/\1/p" "$1" | head -n1
 }
 
-MANUF_ID="$(read_hex VEDGA_MANUFACTURER_CODE)"
-IMAGE_TYPE="$(read_hex VEDGA_OTA_IMAGE_TYPE)"
-FILE_VERSION="$(read_hex VEDGA_OTA_FILE_VERSION)"
+MANUF_ID="$(read_hex_from "$CFG" VEDGA_MANUFACTURER_CODE)"
+IMAGE_TYPE="$(read_hex_from "$BOARD_CFG" VEDGA_OTA_IMAGE_TYPE)"
+FILE_VERSION="$(read_hex_from "$CFG" VEDGA_OTA_FILE_VERSION)"
 
 [ -n "$MANUF_ID" ]     || die "VEDGA_MANUFACTURER_CODE not found in app_config.h"
-[ -n "$IMAGE_TYPE" ]   || die "VEDGA_OTA_IMAGE_TYPE not found in app_config.h"
+[ -n "$IMAGE_TYPE" ]   || die "VEDGA_OTA_IMAGE_TYPE not found in $BOARD_CFG"
 [ -n "$FILE_VERSION" ] || die "VEDGA_OTA_FILE_VERSION not found in app_config.h"
 
 mkdir -p "$OUT_DIR"
 
-echo "Building OTA image: manuf=$MANUF_ID image=$IMAGE_TYPE version=$FILE_VERSION"
+echo "Building OTA image for ${BOARD}: manuf=$MANUF_ID image=$IMAGE_TYPE version=$FILE_VERSION"
 python3 "$TOOL" \
     --manuf-id "$MANUF_ID" \
     --image-type "$IMAGE_TYPE" \
@@ -71,10 +84,10 @@ mv -f "$OUT" "$OUT_DIR/"
 OUT_FILE="$OUT_DIR/$(basename "$OUT")"
 
 # Generate a z2m OTA override index entry with the file metadata.
-python3 - "$OUT_FILE" "$MANUF_ID" "$IMAGE_TYPE" "$FILE_VERSION" "$HEADER_STRING" > "$OUT_DIR/index.json" <<'PY'
+python3 - "$OUT_FILE" "$MANUF_ID" "$IMAGE_TYPE" "$FILE_VERSION" "$HEADER_STRING" "$BOARD" > "$OUT_DIR/index-${BOARD}.json" <<'PY'
 import sys, hashlib, json, os
 
-path, manuf_hex, image_hex, ver_hex, header = sys.argv[1:6]
+path, manuf_hex, image_hex, ver_hex, header, board = sys.argv[1:7]
 manuf = int(manuf_hex, 0)
 image = int(image_hex, 0)
 version = int(ver_hex, 0)
@@ -95,4 +108,4 @@ json.dump([entry], sys.stdout, indent=2)
 PY
 
 echo "Wrote $OUT_FILE"
-echo "Wrote $OUT_DIR/index.json"
+echo "Wrote $OUT_DIR/index-${BOARD}.json"

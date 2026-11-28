@@ -1,13 +1,8 @@
 #
-# Partition table (8 MB flash, OTA-capable)
+# Common project settings (both board variants).
+# Board-specific settings live in sdkconfig.defaults.<board>; select the
+# variant with tools/build.sh <board> or SDKCONFIG_DEFAULTS.
 #
-CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
-
-#
-# Flash
-#
-CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 
 #
 # Zigbee

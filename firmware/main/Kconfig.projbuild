@@ -1,0 +1,27 @@
+menu "Vedga board selection"
+
+    choice VEDGA_BOARD
+        prompt "Target board variant"
+        default VEDGA_BOARD_DEVKITC1
+        help
+            Selects the pin map, LED colour order, aux LED, console type and
+            the Zigbee OTA image type baked into the firmware. The flash size
+            and partition table come from sdkconfig.defaults.<board>.
+
+        config VEDGA_BOARD_DEVKITC1
+            bool "ESP32-C6-DevKitC-1-N8 (8 MB flash, CH343 UART console)"
+            help
+                Dev board: WS2812 on GPIO8 (RGB), console and flashing via
+                the CH343 USB-UART bridge on UART0, native USB port kept free
+                for JTAG.
+
+        config VEDGA_BOARD_SUPERMINI
+            bool "ESP32-C6 Super Mini (4 MB flash, native USB console)"
+            help
+                Minimal board: WS2812 on GPIO8 (GRB), plain blue LED on
+                GPIO15, console and flashing via the native USB Serial/JTAG
+                (no UART bridge).
+
+    endchoice
+
+endmenu
