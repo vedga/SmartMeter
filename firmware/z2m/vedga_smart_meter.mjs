@@ -32,7 +32,8 @@ const ATTR = {
     boardType: 0x0007,
 };
 
-// 0xFC00 BoardType (uint8, read-only): firmware build variant -> human name.
+// Basic cluster HWVersion -> board variant (interview reads genBasic 0-7,
+// so this path works even if custom-cluster reads are unreliable).
 const BOARD_NAMES = {1: 'devkitc1', 2: 'supermini'};
 
 const writeCustom = async (entity, attribute, value, type) => {
@@ -65,6 +66,9 @@ const fzVedgaBasic = {
     convert: (model, msg, publish, options, meta) => {
         const result = {};
         const ep = msg.endpoint.ID;
+        if (msg.data.hwVersion !== undefined) {
+            result.board = BOARD_NAMES[Number(msg.data.hwVersion)] ?? Number(msg.data.hwVersion);
+        }
         if (msg.data.locationDesc !== undefined) {
             result[`location_${ep}`] = msg.data.locationDesc;
         }

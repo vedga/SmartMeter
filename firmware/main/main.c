@@ -355,33 +355,32 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     uint16_t leak_ack   = 0;
     uint16_t flow_win   = meter_flow_window_s(index);
     uint64_t base_ml    = meter_base_ml(index);
+    uint8_t  board_type = VEDGA_BOARD_TYPE; /* read-only board variant id */
 
-    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_PULSE_COUNT, EZB_ZCL_ATTR_TYPE_UINT32,
-                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING,
-                                               VEDGA_MANUFACTURER_CODE, &pulses);
-    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_PULSES_PER_LITER, EZB_ZCL_ATTR_TYPE_UINT16,
-                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
-                                               VEDGA_MANUFACTURER_CODE, &ppl);
-    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_DEBOUNCE_MS, EZB_ZCL_ATTR_TYPE_UINT16,
-                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
-                                               VEDGA_MANUFACTURER_CODE, &deb);
-    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_LEAK_AFTER_MINUTES, EZB_ZCL_ATTR_TYPE_UINT16,
-                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
-                                               VEDGA_MANUFACTURER_CODE, &leak_after);
-    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_LEAK_ACK, EZB_ZCL_ATTR_TYPE_UINT16,
-                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
-                                               VEDGA_MANUFACTURER_CODE, &leak_ack);
-    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_FLOW_WINDOW_S, EZB_ZCL_ATTR_TYPE_UINT16,
-                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
-                                               VEDGA_MANUFACTURER_CODE, &flow_win);
-    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_BASE_VOLUME_ML, EZB_ZCL_ATTR_TYPE_UINT48,
-                                               EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
-                                               VEDGA_MANUFACTURER_CODE, &base_ml);
+    struct {
+        uint16_t   id;
+        uint8_t    type;
+        uint8_t    access;
+        const void *value;
+    } attrs[] = {
+        {VEDGA_ATTR_PULSE_COUNT,        EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &pulses},
+        {VEDGA_ATTR_PULSES_PER_LITER,   EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &ppl},
+        {VEDGA_ATTR_DEBOUNCE_MS,        EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &deb},
+        {VEDGA_ATTR_LEAK_AFTER_MINUTES, EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &leak_after},
+        {VEDGA_ATTR_LEAK_ACK,           EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &leak_ack},
+        {VEDGA_ATTR_FLOW_WINDOW_S,      EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &flow_win},
+        {VEDGA_ATTR_BASE_VOLUME_ML,     EZB_ZCL_ATTR_TYPE_UINT48, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &base_ml},
+        {VEDGA_ATTR_BOARD_TYPE,         EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &board_type},
+    };
 
-    uint8_t board_type = VEDGA_BOARD_TYPE; /* read-only board variant id */
-    ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, VEDGA_ATTR_BOARD_TYPE, EZB_ZCL_ATTR_TYPE_UINT8,
-                                               EZB_ZCL_ATTR_ACCESS_READ,
-                                               VEDGA_MANUFACTURER_CODE, &board_type);
+    for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
+        ezb_err_t err = ezb_zcl_custom_cluster_desc_add_manuf_attr(desc, attrs[i].id, attrs[i].type,
+                                                                   attrs[i].access, VEDGA_MANUFACTURER_CODE,
+                                                                   attrs[i].value);
+        if (err != 0) {
+            ESP_LOGE(TAG, "custom attr 0x%04x add failed: 0x%x (ep%u)", attrs[i].id, err, ep_desc);
+        }
+    }
 
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
@@ -518,6 +517,38 @@ static void setup_reporting(void)
     battery_setup_reporting();
 }
 
+/* One-shot ReportAttributes of the board info to the coordinator. Sent on
+ * every (re)join so z2m gets the board variant without waiting for a poll:
+ * the coordinator-side read of the custom cluster is the less reliable path
+ * (see AGENTS.md). */
+static void report_board_info(void)
+{
+    const struct {
+        uint8_t  ep;
+        uint16_t attr;
+    } items[] = {
+        {VEDGA_EP_METER1, VEDGA_ATTR_BOARD_TYPE},
+        {VEDGA_EP_METER1, VEDGA_ATTR_PULSE_COUNT},
+    };
+
+    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+        ezb_zcl_cmd_ctrl_t ctrl = {
+            .dst_addr   = EZB_ADDRESS_SHORT(0x0000),
+            .dst_ep     = 1,
+            .src_ep     = items[i].ep,
+            .cluster_id = VEDGA_CLUSTER_ID_CUSTOM,
+            .manuf_code = VEDGA_MANUFACTURER_CODE,
+            .fc         = {.manuf_specific = 1, .direction = 1, .dis_default_rsp = 1},
+        };
+        ezb_zcl_report_attr_cmd_t req = {
+            .cmd_ctrl        = ctrl,
+            .payload.attr_id = items[i].attr,
+        };
+        ezb_err_t err = ezb_zcl_report_attr_cmd_req(&req);
+        ESP_LOGI(TAG, "board info report 0x%04x: 0x%x", items[i].attr, err);
+    }
+}
+
 static bool app_signal_handler(const ezb_app_signal_t *app_signal)
 {
     ezb_app_signal_type_t type = ezb_app_signal_get_type(app_signal);
@@ -541,6 +572,7 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
                 ESP_LOGI(TAG, "reboot, already joined");
                 status_led_set_mode(LED_MODE_JOINED);
                 setup_reporting();
+                report_board_info();
             }
         } else {
             ESP_LOGW(TAG, "start failed (0x%02x), retrying", status);
@@ -557,6 +589,7 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
                      ext_pan_id.u64, ezb_nwk_get_current_channel(), ezb_nwk_get_short_address());
             status_led_set_mode(LED_MODE_JOINED);
             setup_reporting();
+            report_board_info();
         } else {
             ESP_LOGW(TAG, "steering failed (0x%02x), retrying", status);
             status_led_set_mode(LED_MODE_STEERING);
