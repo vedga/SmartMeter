@@ -410,6 +410,10 @@ z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
 - **Вариант платы** определяется атрибутом `BoardType` (0xFC00/0x0007): конвертер
   маппит `1→devkitc1`, `2→supermini`. При появлении новых ревизий — добавить в
   `BOARD_NAMES` в конвертере.
+- configure (и чтение `board`) выполняется при подключении устройства; для
+  перечитывания на живом устройстве — MQTT
+  `bridge/request/device/configure` `{"id": "<ieee>"}`. В конвертере задан
+  `version`: при его повышении z2m сам пере-конфигурирует устройства.
 - **Кластер Metering `0x0702` в herdsman называется `seMetering`**, атрибуты:
   `currentSummDelivered` (сырые мл), `instantaneousDemand` (л/ч), `status`
   (bit0 — протечка). Не `msMetering`/`currentSummationDelivered`.

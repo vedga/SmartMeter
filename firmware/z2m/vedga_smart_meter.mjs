@@ -157,6 +157,9 @@ const definition = {
     vendor: 'Vedga',
     description: 'Two water meters: m³ totals, flow L/h, leak alarm, configurable base reading',
     ota: true,
+    /* Bump when configure() changes: z2m re-runs configure on all devices
+     * whose stored meta.configured differs from this version. */
+    version: '1',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
