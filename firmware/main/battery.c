@@ -104,6 +104,15 @@ static void battery_update(void)
 
     ESP_LOGI(TAG, "battery: %lu mV, %u%%", (unsigned long)pack_mv, percentage / 2);
     battery_publish(voltage, percentage);
+
+    /* Exact millivolts into the custom cluster (EP1/EP2 copies). */
+    uint16_t mv16 = (uint16_t)pack_mv;
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    for (uint8_t ep = VEDGA_EP_METER1; ep <= VEDGA_EP_METER2; ep++) {
+        ezb_zcl_set_attr_value(ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER, VEDGA_ATTR_BATTERY_MV,
+                               EZB_ZCL_STD_MANUF_CODE, &mv16, false);
+    }
+    esp_zigbee_lock_release();
 }
 
 static void battery_task(void *arg)

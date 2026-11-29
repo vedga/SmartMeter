@@ -359,6 +359,7 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     uint16_t flow_win   = meter_flow_window_s(index);
     uint64_t base_ml    = meter_base_ml(index);
     uint8_t  board_type = VEDGA_BOARD_TYPE; /* read-only board variant id */
+    uint16_t battery_mv = 0; /* updated by battery.c via ezb_zcl_set_attr_value */
 
     struct {
         uint16_t   id;
@@ -374,6 +375,7 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
         {VEDGA_ATTR_FLOW_WINDOW_S,      EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &flow_win},
         {VEDGA_ATTR_BASE_VOLUME_ML,     EZB_ZCL_ATTR_TYPE_UINT48, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &base_ml},
         {VEDGA_ATTR_BOARD_TYPE,         EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &board_type},
+        {VEDGA_ATTR_BATTERY_MV,         EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv},
     };
 
     for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {

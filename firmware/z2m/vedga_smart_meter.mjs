@@ -33,6 +33,7 @@ const ATTR = {
     flowWindowSeconds: 0x0005,
     baseVolumeMl: 0x0006,
     boardType: 0x0007,
+    batteryMv: 0x0009,
 };
 
 // Basic cluster HWVersion -> board variant (interview reads genBasic 0-7,
@@ -107,11 +108,12 @@ const fzVedgaCustom = {
     convert: (model, msg, publish, options, meta) => {
         const result = {};
         const ep = msg.endpoint.ID;
-        const data = msg.data;
-
         if (ep === 1 && data[ATTR.boardType] !== undefined) {
             const board = BOARD_NAMES[Number(data[ATTR.boardType])];
             result.board = board ?? Number(data[ATTR.boardType]);
+        }
+        if (ep === 1 && data[ATTR.batteryMv] !== undefined) {
+            result.battery_mv = Number(data[ATTR.batteryMv]);
         }
         if (data[ATTR.pulseCount] !== undefined) {
             result[`pulses_${ep}`] = Number(data[ATTR.pulseCount]);
@@ -195,6 +197,8 @@ const definition = {
         e.enum('leak_ack_2', ea.SET, ['ack']).withDescription('Acknowledge the meter 2 leak alarm'),
         e.enum('board', ea.STATE, ['devkitc1', 'supermini']).withCategory('diagnostic')
             .withDescription('Board variant (read-only)'),
+        e.numeric('battery_mv', ea.STATE).withUnit('mV').withCategory('diagnostic')
+            .withDescription('Battery voltage, exact (read-only)'),
         e.text('location_1', ea.ALL).withDescription('Meter 1 location'),
         e.text('location_2', ea.ALL).withDescription('Meter 2 location'),
     ],
@@ -213,7 +217,7 @@ const definition = {
         await ep2.read('genBasic', ['locationDesc']).catch(() => {});
 
         await ep1.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
-            ATTR.flowWindowSeconds, ATTR.baseVolumeMl, ATTR.boardType]).catch(() => {});
+            ATTR.flowWindowSeconds, ATTR.baseVolumeMl, ATTR.boardType, ATTR.batteryMv]).catch(() => {});
         await ep2.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
             ATTR.flowWindowSeconds, ATTR.baseVolumeMl]).catch(() => {});
 

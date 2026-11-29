@@ -674,6 +674,35 @@ void meter_force_report(void)
         };
         ezb_zcl_report_attr_cmd_req(&req);
     }
+
+    /* Fresh battery snapshot (voltage 0.1 V, percentage, exact mV from the
+     * custom cluster) — EP1 hosts the Power Config cluster. */
+    ezb_zcl_cmd_ctrl_t bat_ctrl = {
+        .dst_addr   = EZB_ADDRESS_SHORT(0x0000),
+        .dst_ep     = 1,
+        .src_ep     = VEDGA_EP_METER1,
+        .cluster_id = EZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+        .manuf_code = EZB_ZCL_STD_MANUF_CODE,
+        .fc         = {.direction = 1, .dis_default_rsp = 1},
+    };
+    ezb_zcl_report_attr_cmd_t volt_req = {
+        .cmd_ctrl        = bat_ctrl,
+        .payload.attr_id = EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
+    };
+    ezb_zcl_report_attr_cmd_req(&volt_req);
+    ezb_zcl_report_attr_cmd_t pct_req = {
+        .cmd_ctrl        = bat_ctrl,
+        .payload.attr_id = EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
+    };
+    ezb_zcl_report_attr_cmd_req(&pct_req);
+
+    ezb_zcl_cmd_ctrl_t mv_ctrl         = bat_ctrl;
+    mv_ctrl.cluster_id                 = VEDGA_CLUSTER_ID_CUSTOM;
+    ezb_zcl_report_attr_cmd_t mv_req   = {
+        .cmd_ctrl        = mv_ctrl,
+        .payload.attr_id = VEDGA_ATTR_BATTERY_MV,
+    };
+    ezb_zcl_report_attr_cmd_req(&mv_req);
 }
 
 void meter_erase_nvs(void)

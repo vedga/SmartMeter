@@ -96,6 +96,7 @@ enum {
     VEDGA_ATTR_FLOW_WINDOW_S      = 0x0005, /* uint16, read/write + persist, 10..3600 s */
     VEDGA_ATTR_BASE_VOLUME_ML     = 0x0006, /* uint48, read/write + persist, initial reading */
     VEDGA_ATTR_BOARD_TYPE         = 0x0007, /* uint8, read-only (reported on join): board variant */
+    VEDGA_ATTR_BATTERY_MV         = 0x0009, /* uint16, read-only (reported): pack voltage, mV */
 };
 
 /* ------------------------------------------------------------------------- */
