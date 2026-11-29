@@ -258,7 +258,7 @@ idf.py -p /dev/ttyACM0 erase-flash && idf.py -p /dev/ttyACM0 flash
 ```bash
 cd /workspace/firmware
 ./tools/build.sh supermini build
-./tools/make_ota_image.sh supermini   # → dist/1234-0002-0C000000-ota-file.zigbee + dist/index-supermini.json
+./tools/make_ota_image.sh supermini   # → dist/1234-0002-0C010000-ota-file.zigbee + dist/index-supermini.json
 ```
 
 Скрипт читает `manufacturer code` / `file version` из `main/app_config.h`, а
@@ -379,7 +379,7 @@ OTA Upgrade `0x0019` — **client** на EP1.
 | ModelIdentifier | `Vedga Smart Meter` |
 | DateCode | `20261126` |
 | PowerSource | Battery (`0x03`) |
-| SWBuildID | `0.12.0` (из `VEDGA_FW_VERSION`, версия релиза) |
+| SWBuildID | `0.12.1` (из `VEDGA_FW_VERSION`, версия релиза) |
 | LocationDescription | `0x0010`, строка ≤16 байт, read/write, persist в NVS (`m1_loc`/`m2_loc`) |
 
 > `ModelIdentifier` должен **точно** совпадать с `zigbeeModel` в конвертере z2m.
@@ -484,7 +484,7 @@ read-only, читаются конвертером при configure и репо�
 | Кластер | OTA Upgrade `0x0019`, client, EP1 |
 | Manufacturer code | `0x1234` (временно) |
 | Image type | DevKitC `0x0001` / **Super Mini `0x0002`** (per board, из `main/boards/`) |
-| File version | `0x0C000000` (текущая 0.12.0; повышать при каждом релизе, общий для плат) |
+| File version | `0x0C010000` (текущая 0.12.1; повышать при каждом релизе, общий для плат) |
 | Разделы | `factory`, `ota_0`, `ota_1` |
 | Block size (client max) | 223 байта (`ezb_zcl_ota_upgrade_set_download_block_size`) |
 | z2m block size | 50 байт (проверено; 100 байт приводят к abort) |
@@ -573,13 +573,12 @@ re-configure.
   вернулось на `ota_0` (v2). Для установки исправленной v3 — flash по USB +
   `erase_region 0xf000 0x2000` (otadata), чтобы загрузиться с `factory`;
   NVS/сеть при этом сохраняются.
-- Текущее состояние: в репозитории **0.12.0 (`0x0C000000`)**, сборки под обе
-  платы. **Super Mini**: 0.11.0 в `factory` (fallback), **0.12.0 в `ota_0`,
-  VALID, в сети** — OTA на 4-МБ раскладке проверена end-to-end (скачивание
-  ~26 мин при 50 Б/~50 мс → check → apply → перезагрузка → pending-verify →
-  mark-valid; настройки/счётчики пережили). **DevKitC** — 0.10.2 в `ota_0`
+ - Текущее состояние: в репозитории **0.12.1 (`0x0C010000`)**, сборки под обе
+   платы. **Super Mini**: 0.12.1 доставляется OTA (factory хранит 0.12.0 как
+   fallback) — заодно первый OTA-цикл в sleepy-режиме на 4-МБ раскладке.
+   **DevKitC** — 0.10.2 в `ota_0`
   (VALID, в сети; OTA end-to-end проверена ранее), в `factory` — 0.10.1
-  (fallback), в `ota_1` — мусор 0.9.3; при обновлении на 0.12.0 image type
+  (fallback), в `ota_1` — мусор 0.9.3; при обновлении на 0.12.1 image type
   `0x0001` сохраняется. OTA-клиент:
   `set_download_retry(ep, 60, 5000)` (до 5 минут без блоков, повтор запроса
   через 5 с).

@@ -17,10 +17,10 @@
 #define VEDGA_DATE_CODE         "\x08" "20261126"
 
 /* Plain firmware version string (for logs); keep in sync with the length prefix. */
-#define VEDGA_FW_VERSION  "0.12.0"
+#define VEDGA_FW_VERSION  "0.12.1"
 #define VEDGA_SW_BUILD_ID "\x06" VEDGA_FW_VERSION
 
-#define VEDGA_APP_VERSION 16
+#define VEDGA_APP_VERSION 17
 
 /* ------------------------------------------------------------------------- */
 /* Board selection (pins, LED layout, console, OTA image type)               */
@@ -72,9 +72,9 @@
 /* Temporary test code. Register a real code with the CSA before release. */
 #define VEDGA_MANUFACTURER_CODE 0x1234
 /* ZCL file version: [app release][app build][stack release][stack build].
- * 0.12.0 -> app 0.12 / build 0; stack 0.0 / build 0. Must increase monotonically.
+ * 0.12.1 -> app 0.12 / build 1; stack 0.0 / build 0. Must increase monotonically.
  * VEDGA_OTA_IMAGE_TYPE (per board) comes from the board header above. */
-#define VEDGA_OTA_FILE_VERSION  0x0C000000u
+#define VEDGA_OTA_FILE_VERSION  0x0C010000u
 
 /* ------------------------------------------------------------------------- */
 /* Endpoints                                                                 */
