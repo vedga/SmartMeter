@@ -318,6 +318,7 @@ OTA-клиент), расхождения исключены. Image type уни�
 | Отчёт | BatteryVoltage (0.1 В) + BatteryPercentageRemaining (0.5 %), delta 0.1 В / 1 %, min 60 с / max 3600 с |
 | Детектирование отсутствия батареи | при зарядке без батареи рельса уползает к ~4.2 В (регуляция TP4054) + transient-сброс; достоверно отличить от «полной батареи» по напряжению нельзя — в прошивке не детектируется |
 | Отладка | команда `bat` в LED-test консоли: 8 отсчётов АЦП, pin/pack мВ |
+| Обновление battery_mv в z2m | **по требованию**: BOOT (force report) или configure. Auto-reporting намеренно не настроен — экономия батареи (диагностический режим). Штатные voltage/battery репортятся сами: delta 0.1 В / 1 %, min 60 с / max 1 ч |
 | Статус | **включено на Super Mini** (`VEDGA_BATTERY_ADC_ENABLED 1` в `board_supermini.h`) |
 
 Пороги/кривая — Kconfig `VEDGA_POWER_SOURCE` (AA / Li-ion 1S), см.
