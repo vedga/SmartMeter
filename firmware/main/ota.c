@@ -2,6 +2,7 @@
 
 #include "app_config.h"
 #include "ota_file_parser.h"
+#include "sleep_mgr.h"
 #include "status_led.h"
 
 #include "esp_check.h"
@@ -65,6 +66,9 @@ static void ota_progress_handler(ezb_zcl_ota_upgrade_client_progress_message_t *
         ESP_GOTO_ON_FALSE(s_ota_file_parser, ESP_ERR_NO_MEM, exit, TAG, "Failed to create OTA parser");
         ret = esp_ota_begin(s_ota_partition, 0, &s_ota_handle);
         ESP_GOTO_ON_ERROR(ret, exit, TAG, "Failed to start OTA: %s", esp_err_to_name(ret));
+
+        /* Do not light-sleep during the download. */
+        sleep_mgr_ota_lock(true);
         break;
 
     case EZB_ZCL_OTA_UPGRADE_PROGRESS_RECEIVING: {
@@ -140,6 +144,7 @@ static void ota_progress_handler(ezb_zcl_ota_upgrade_client_progress_message_t *
     case EZB_ZCL_OTA_UPGRADE_PROGRESS_FINISH:
         ESP_LOGI(TAG, "finish, restarting in %lu s", (unsigned long)message->in.finish.count_down_delay);
         status_led_set_mode(LED_MODE_OTA_SUCCESS);
+        sleep_mgr_ota_lock(false);
         /* Show green for a moment, then reboot into the new image. */
         vTaskDelay(pdMS_TO_TICKS(2000));
         esp_restart();
@@ -149,6 +154,7 @@ static void ota_progress_handler(ezb_zcl_ota_upgrade_client_progress_message_t *
         ESP_LOGW(TAG, "aborted: status=0x%02x, cmd=0x%02x", message->info.status,
                  message->in.header ? message->in.header->cmd_id : 0xFF);
         status_led_set_mode(LED_MODE_OTA_ERROR);
+        sleep_mgr_ota_lock(false);
         if (s_ota_handle) {
             esp_ota_abort(s_ota_handle);
             s_ota_handle = 0;
@@ -174,6 +180,7 @@ exit:
             esp_zb_free_ota_file_parser(s_ota_file_parser);
             s_ota_file_parser = NULL;
         }
+        sleep_mgr_ota_lock(false);
         status_led_set_mode(LED_MODE_OTA_ERROR);
     }
     message->out.result = (ret == ESP_OK) ? EZB_ZCL_STATUS_SUCCESS : EZB_ZCL_STATUS_ABORT;

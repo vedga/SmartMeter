@@ -3,7 +3,10 @@
 #include "button.h"
 #include "meter.h"
 #include "ota.h"
+#include "sleep_mgr.h"
 #include "status_led.h"
+
+#include <stdio.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,7 +46,7 @@ static const char *TAG = "app";
         .install_code_policy = false,             \
         .zed_config          = {                  \
             .ed_timeout = EZB_NWK_ED_TIMEOUT_64MIN, \
-            .keep_alive = 4000,                   \
+            .keep_alive = VEDGA_POLL_INTERVAL_MS,   \
         },                                        \
     }
 
@@ -576,6 +579,7 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
                 status_led_set_mode(LED_MODE_JOINED);
                 setup_reporting();
                 report_board_info();
+                sleep_mgr_on_joined();
             }
         } else {
             ESP_LOGW(TAG, "start failed (0x%02x), retrying", status);
@@ -593,6 +597,7 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
             status_led_set_mode(LED_MODE_JOINED);
             setup_reporting();
             report_board_info();
+            sleep_mgr_on_joined();
         } else {
             ESP_LOGW(TAG, "steering failed (0x%02x), retrying", status);
             status_led_set_mode(LED_MODE_STEERING);
@@ -636,8 +641,9 @@ static esp_err_t setup_commissioning(void)
     /* Node descriptor manufacturer code (used for manufacturer-specific clusters). */
     ezb_af_node_desc_set_manuf_code(VEDGA_MANUFACTURER_CODE);
 
-    /* Stage 1: always-on end device (no polling/sleep). */
-    ezb_nwk_set_rx_on_when_idle(true);
+    /* Sleepy end device polls the parent (stage 2); stage 1 debug is
+     * always-on. */
+    ezb_nwk_set_rx_on_when_idle(!VEDGA_SLEEPY);
 
     return ESP_OK;
 }
@@ -663,6 +669,7 @@ static void zigbee_task(void *arg)
 
     ESP_ERROR_CHECK(meter_start());
     ESP_ERROR_CHECK(battery_start());
+    sleep_mgr_init();
 
     ESP_LOGD(TAG, "esp_zigbee_start");
     ESP_ERROR_CHECK(esp_zigbee_start(false));
@@ -694,6 +701,10 @@ static void zigbee_task(void *arg)
  *
  * On boards whose only console is the native USB Serial/JTAG, stdin is not
  * wired up, so the console talks through the usb_serial_jtag driver. */
+#if VEDGA_CONSOLE_USB
+static bool s_console_usj_ready;
+#endif
+
 static void console_init(void)
 {
 #if VEDGA_CONSOLE_USB
@@ -701,15 +712,24 @@ static void console_init(void)
         .rx_buffer_size = 1024,
         .tx_buffer_size = 1024,
     };
-    /* The console may already own the peripheral; ignore the result either
-     * way — usb_serial_jtag_write_bytes/read_bytes still work. */
-    usb_serial_jtag_driver_install(&cfg);
+    esp_err_t err = usb_serial_jtag_driver_install(&cfg);
+    if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+        /* ESP_OK: our driver; INVALID_STATE: the console already owns the
+         * peripheral — the same driver serves both paths. */
+        s_console_usj_ready = true;
+    } else {
+        printf("console: USJ driver install failed: %s\n", esp_err_to_name(err));
+    }
 #endif
 }
 
 static char *console_getline(char *buf, size_t len)
 {
 #if VEDGA_CONSOLE_USB
+    if (!s_console_usj_ready) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        return NULL;
+    }
     static size_t pos;
     char c;
     while (usb_serial_jtag_read_bytes(&c, 1, 0) == 1) {
@@ -769,8 +789,10 @@ static void led_test_task(void *arg)
     (void)arg;
     char line[64];
 
+    console_init();
     printf("\nLED test console:\n");
     printf("  led off|boot|steering|joined|receiving|verify|success|error\n");
+    printf("  bat\n");
 
     for (;;) {
         if (console_getline(line, sizeof(line)) == NULL) {
@@ -783,6 +805,8 @@ static void led_test_task(void *arg)
         }
         if (strncmp(line, "led ", 4) == 0) {
             led_apply_command(line);
+        } else if (strncmp(line, "bat", 3) == 0) {
+            battery_measure_print();
         } else {
             printf("? %s\n", line);
         }

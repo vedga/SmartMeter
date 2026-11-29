@@ -1,6 +1,9 @@
 # ESP32-C6 Super Mini: 4 MB flash, native USB Serial/JTAG console, 3x1.25 MB OTA slots.
 CONFIG_VEDGA_BOARD_SUPERMINI=y
 
+# Bench power: protected 18650 on the on-board charger.
+CONFIG_VEDGA_POWER_LIION_1S=y
+
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_4mb.csv"
 

@@ -1,5 +1,26 @@
 menu "Vedga board selection"
 
+    choice VEDGA_POWER_SOURCE
+        prompt "Power source (battery chemistry)"
+        default VEDGA_POWER_AA
+        help
+            Selects battery voltage thresholds and the state-of-charge curve.
+
+        config VEDGA_POWER_AA
+            bool "2x AA (2.0-3.2 V)"
+            help
+                Two alkaline cells in series. Linear percentage between
+                VEDGA_BATTERY_EMPTY_MV and VEDGA_BATTERY_FULL_MV.
+
+        config VEDGA_POWER_LIION_1S
+            bool "Li-ion 1S (3.4-4.2 V, e.g. 18650 on Super Mini)"
+            help
+                Single Li-ion cell with an on-board charger. Piecewise
+                state-of-charge curve; usable floor is ~3.4 V because the
+                board LDO drops out below that.
+
+    endchoice
+
     choice VEDGA_BOARD
         prompt "Target board variant"
         default VEDGA_BOARD_DEVKITC1

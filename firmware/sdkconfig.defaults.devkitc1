@@ -1,6 +1,9 @@
 # ESP32-C6-DevKitC-1-N8: 8 MB flash, CH343 UART console, 3x1.5 MB OTA slots.
 CONFIG_VEDGA_BOARD_DEVKITC1=y
 
+# Bench power for this board: 2x AA (no Li-ion charger on DevKitC).
+CONFIG_VEDGA_POWER_AA=y
+
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 

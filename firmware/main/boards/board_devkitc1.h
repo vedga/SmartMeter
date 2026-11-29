@@ -29,6 +29,10 @@
 
 #define VEDGA_BATTERY_ADC_GPIO 3
 
+/* No voltage divider wired on this board yet: keep the ADC off so a floating
+ * pin does not produce garbage readings. */
+#define VEDGA_BATTERY_ADC_ENABLED 0
+
 /* Zigbee OTA upgrade image type: must be unique per board variant so z2m
  * never delivers this image to another board. */
 #define VEDGA_OTA_IMAGE_TYPE 0x0001

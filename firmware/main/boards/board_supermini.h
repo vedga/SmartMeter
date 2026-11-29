@@ -32,6 +32,12 @@
 
 #define VEDGA_BATTERY_ADC_GPIO 3
 
+/* Voltage divider from BAT to GPIO3 is wired (2026-11): ratio calibrated
+ * against a multimeter (pack 3972.5 mV / pin 1571 mV -> 2.529). */
+#define VEDGA_BATTERY_ADC_ENABLED 1
+#define VEDGA_BATTERY_DIVIDER_NUM 253
+#define VEDGA_BATTERY_DIVIDER_DEN 100
+
 /* Zigbee OTA upgrade image type: must be unique per board variant so z2m
  * never delivers this image to another board. */
 #define VEDGA_OTA_IMAGE_TYPE 0x0002

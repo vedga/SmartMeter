@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include <stdio.h>
 
 #include "esp_zigbee.h"
 #include "ezbee/zcl/zcl_reporting.h"
@@ -19,6 +20,58 @@ static const char *TAG = "battery";
 #if VEDGA_BATTERY_ADC_ENABLED
 
 static adc_oneshot_unit_handle_t s_adc;
+
+/* State-of-charge from pack voltage.
+ *
+ * 2x AA: linear between EMPTY and FULL (alkaline sags under load, the meter
+ * reading is approximate anyway).
+ *
+ * Li-ion 1S: piecewise interpolation over a resting-voltage curve. Note that
+ * while the charger is attached the pack sits at 4.0-4.2 V regardless of the
+ * real state of charge, so percentage is only meaningful off the charger. */
+static uint8_t battery_percentage(uint32_t pack_mv)
+{
+#if CONFIG_VEDGA_POWER_LIION_1S
+    static const struct { uint16_t mv; uint8_t pct; } curve[] = {
+        {VEDGA_BATTERY_EMPTY_MV, 0},   /* 3400 */
+        {3500, 8},
+        {3600, 22},
+        {3700, 43},
+        {3750, 55},
+        {3800, 68},
+        {3850, 77},
+        {3900, 84},
+        {3950, 90},
+        {4000, 95},
+        {4050, 98},
+        {VEDGA_BATTERY_FULL_MV, 100},  /* 4200 */
+    };
+    const size_t points = sizeof(curve) / sizeof(curve[0]);
+
+    if (pack_mv <= curve[0].mv) {
+        return 0;
+    }
+    for (size_t i = 1; i < points; i++) {
+        if (pack_mv < curve[i].mv) {
+            uint32_t span_mv  = curve[i].mv - curve[i - 1].mv;
+            uint32_t span_pct = curve[i].pct - curve[i - 1].pct;
+            uint32_t pct = curve[i - 1].pct +
+                           (pack_mv - curve[i - 1].mv) * span_pct / span_mv;
+            return (uint8_t)(pct * 2u); /* ZCL: 0.5 % per unit, 0..200 */
+        }
+    }
+    return 200;
+#else
+    if (pack_mv >= VEDGA_BATTERY_FULL_MV) {
+        return 200;
+    }
+    if (pack_mv <= VEDGA_BATTERY_EMPTY_MV) {
+        return 0;
+    }
+    return (uint8_t)((pack_mv - VEDGA_BATTERY_EMPTY_MV) * 200u /
+                     (VEDGA_BATTERY_FULL_MV - VEDGA_BATTERY_EMPTY_MV));
+#endif
+}
 
 static void battery_publish(uint8_t voltage_100mv, uint8_t percentage)
 {
@@ -45,16 +98,7 @@ static void battery_update(void)
     uint32_t pack_mv = pin_mv * VEDGA_BATTERY_DIVIDER_NUM / VEDGA_BATTERY_DIVIDER_DEN;
 
     uint8_t voltage = (uint8_t)(pack_mv / 100u);
-
-    uint8_t percentage;
-    if (pack_mv >= VEDGA_BATTERY_FULL_MV) {
-        percentage = 200;
-    } else if (pack_mv <= VEDGA_BATTERY_EMPTY_MV) {
-        percentage = 0;
-    } else {
-        percentage = (uint8_t)((pack_mv - VEDGA_BATTERY_EMPTY_MV) * 200u /
-                               (VEDGA_BATTERY_FULL_MV - VEDGA_BATTERY_EMPTY_MV));
-    }
+    uint8_t percentage = battery_percentage(pack_mv);
 
     ESP_LOGI(TAG, "battery: %lu mV, %u%%", (unsigned long)pack_mv, percentage / 2);
     battery_publish(voltage, percentage);
@@ -94,6 +138,37 @@ esp_err_t battery_start(void)
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+/* Debug helper (LED test console, `bat` command): read the ADC right now and
+ * print per-sample and average values, both at the pin and converted through
+ * the divider. Not used by the production measurement path. */
+void battery_measure_print(void)
+{
+#if VEDGA_BATTERY_ADC_ENABLED
+    enum { SAMPLES = 8 };
+    int    raw    = 0;
+    uint32_t sum_mv = 0;
+
+    printf("bat ADC (GPIO%d), %d samples:\n", VEDGA_BATTERY_ADC_GPIO, SAMPLES);
+    for (int i = 0; i < SAMPLES; i++) {
+        if (adc_oneshot_read(s_adc, ADC_CHANNEL_3, &raw) != ESP_OK) {
+            printf("  [%d] read failed\n", i);
+            return;
+        }
+        uint32_t pin_mv = (uint32_t)raw * 3300u / 4095u;
+        uint32_t pack_mv = pin_mv * VEDGA_BATTERY_DIVIDER_NUM / VEDGA_BATTERY_DIVIDER_DEN;
+        sum_mv += pin_mv;
+        printf("  [%d] raw=%d pin=%lu mV pack=%lu mV\n", i, raw,
+               (unsigned long)pin_mv, (unsigned long)pack_mv);
+    }
+    uint32_t avg_pin = sum_mv / SAMPLES;
+    printf("bat avg pin=%lu mV, pack=%lu mV (divider %u/%u)\n", (unsigned long)avg_pin,
+           (unsigned long)(avg_pin * VEDGA_BATTERY_DIVIDER_NUM / VEDGA_BATTERY_DIVIDER_DEN),
+           VEDGA_BATTERY_DIVIDER_NUM, VEDGA_BATTERY_DIVIDER_DEN);
+#else
+    printf("bat: ADC disabled (VEDGA_BATTERY_ADC_ENABLED=0)\n");
+#endif
 }
 
 void battery_setup_reporting(void)

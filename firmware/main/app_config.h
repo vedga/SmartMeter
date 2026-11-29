@@ -50,6 +50,23 @@
 #endif
 
 /* ------------------------------------------------------------------------- */
+/* Sleepy end device (stage 2 power mode)                                    */
+/* ------------------------------------------------------------------------- */
+/* 1 = sleepy ZED: radio polls the parent, light sleep between polls.
+ * 0 = always-on receiver (stage 1 debug; USB console stays alive). */
+#ifndef VEDGA_SLEEPY
+#define VEDGA_SLEEPY 1
+#endif
+
+/* Keep-alive interval of the sleepy ZED, in milliseconds. Bounds the latency
+ * of z2m commands and buffered messages; larger values save power. Must be
+ * well below the ED timeout (EZB_NWK_ED_TIMEOUT_64MIN). */
+#define VEDGA_POLL_INTERVAL_MS 3000
+
+/* Fast poll interval used right after network activity, in milliseconds. */
+#define VEDGA_FAST_POLL_INTERVAL_MS 200
+
+/* ------------------------------------------------------------------------- */
 /* Manufacturer / OTA                                                        */
 /* ------------------------------------------------------------------------- */
 /* Temporary test code. Register a real code with the CSA before release. */
@@ -111,17 +128,17 @@ enum {
 #define VEDGA_DEMAND_REPORT_DELTA_LPH   5
 
 /* ------------------------------------------------------------------------- */
-/* Battery measurement (optional, hardware not finalised yet)                */
+/* Battery measurement (ADC on GPIO3 = ADC1_CH3)                             */
 /* ------------------------------------------------------------------------- */
-/* Set to 1 once the divider is wired. Pin from the board header (ADC1_CH3). */
-#ifndef VEDGA_BATTERY_ADC_ENABLED
-#define VEDGA_BATTERY_ADC_ENABLED 0
-#endif
-
-/* Measured voltage = ADC pin voltage * NUM / DEN. */
-#define VEDGA_BATTERY_DIVIDER_NUM 2
-#define VEDGA_BATTERY_DIVIDER_DEN 1
-
+/* VEDGA_BATTERY_ADC_ENABLED and the divider ratio NUM/DEN are per-board
+ * (board headers in main/boards). Thresholds and the state-of-charge curve
+ * follow the selected power source. */
+#if CONFIG_VEDGA_POWER_LIION_1S
+/* Li-ion 1S: usable floor ~3.4 V (board LDO dropout), full ~4.2 V. */
+#define VEDGA_BATTERY_FULL_MV  4200
+#define VEDGA_BATTERY_EMPTY_MV 3400
+#else /* 2x AA */
 /* 2xAA pack: 3.2 V full, 2.0 V empty. */
 #define VEDGA_BATTERY_FULL_MV  3200
 #define VEDGA_BATTERY_EMPTY_MV 2000
+#endif
