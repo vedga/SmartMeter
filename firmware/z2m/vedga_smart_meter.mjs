@@ -59,7 +59,7 @@ const fzVedgaBattery = {
             result.battery = Math.round(msg.data.batteryPercentageRemaining / 2); // 0.5 % units -> %
         }
         if (msg.data.batteryVoltage !== undefined && msg.data.batteryVoltage !== 0xff) {
-            result.voltage = msg.data.batteryVoltage * 100; // 0.1 V units -> mV
+            result.voltage = msg.data.batteryVoltage / 10; // 0.1 V units -> V
         }
         return result;
     },
@@ -166,8 +166,9 @@ const definition = {
     /* Bump when configure() changes: z2m re-runs configure on all devices
      * whose stored meta.configured differs from this version.
      * v2: custom cluster attrs re-registered without a manufacturer code.
-     * v3: fixed fromZigbee cluster match (64512, was typo '65024'). */
-    version: '3',
+     * v3: fixed fromZigbee cluster match (64512, was typo '65024').
+     * v4: battery reporting intervals 60 s / 1 h (was 1 h / 6 h). */
+    version: '4',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -217,8 +218,8 @@ const definition = {
             ATTR.flowWindowSeconds, ATTR.baseVolumeMl]).catch(() => {});
 
         await ep1.configureReporting('genPowerCfg', [
-            {attribute: 'batteryPercentageRemaining', minimumReportInterval: 3600, maximumReportInterval: 21600, reportableChange: 2},
-            {attribute: 'batteryVoltage', minimumReportInterval: 3600, maximumReportInterval: 21600, reportableChange: 1},
+            {attribute: 'batteryPercentageRemaining', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 2},
+            {attribute: 'batteryVoltage', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 1},
         ]).catch(() => {});
 
         for (const ep of [ep1, ep2]) {

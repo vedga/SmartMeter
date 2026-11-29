@@ -97,7 +97,9 @@ static void battery_update(void)
     uint32_t pin_mv = (uint32_t)raw * 3300u / 4095u;
     uint32_t pack_mv = pin_mv * VEDGA_BATTERY_DIVIDER_NUM / VEDGA_BATTERY_DIVIDER_DEN;
 
-    uint8_t voltage = (uint8_t)(pack_mv / 100u);
+    /* ZCL BatteryVoltage is u8 in 0.1 V steps: round to nearest instead of
+     * truncating (truncation skews the reported value down by up to 99 mV). */
+    uint8_t voltage = (uint8_t)((pack_mv + 50u) / 100u);
     uint8_t percentage = battery_percentage(pack_mv);
 
     ESP_LOGI(TAG, "battery: %lu mV, %u%%", (unsigned long)pack_mv, percentage / 2);
