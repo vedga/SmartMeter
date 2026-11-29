@@ -9,6 +9,11 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_4mb.csv"
 
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 
+# TEMPORARY diagnostics: ezbee internal traces (custom cluster attr 0x0009
+# not answered on read; remove once root-caused).
+CONFIG_ZB_DEBUG_MODE=y
+CONFIG_LOG_MAXIMUM_LEVEL_VERBOSE=y
+
 # The board has no UART bridge: the native USB Serial/JTAG is the console.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y

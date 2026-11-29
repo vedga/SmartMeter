@@ -107,7 +107,9 @@ const fzVedgaCustom = {
     type: ['attributeReport', 'readResponse'],
     convert: (model, msg, publish, options, meta) => {
         const result = {};
+        const data = msg.data;
         const ep = msg.endpoint.ID;
+
         if (ep === 1 && data[ATTR.boardType] !== undefined) {
             const board = BOARD_NAMES[Number(data[ATTR.boardType])];
             result.board = board ?? Number(data[ATTR.boardType]);

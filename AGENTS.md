@@ -410,13 +410,16 @@ z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
 | `0x0004` | LeakAck | uint16 | read/write (действие) | 0 |
 | `0x0005` | FlowWindowSeconds | uint16 | read/write + persist | 60 (10–3600) |
 | `0x0006` | BaseVolumeMl | uint48 | read/write + persist | 0 |
-| `0x0007` | BoardType | uint8 | read-only | 1 (DevKitC) / 2 (Super Mini) |
+| `0x0007` | BoardType | uint8 | read-only (report на join) | 1 (DevKitC) / 2 (Super Mini) |
+| `0x0009` | BatteryVoltageMv | uint16 | read + report | точное напряжение батареи, мВ; обновляется battery.c |
 
-Кластер manufacturer-specific; **все атрибуты добавлены с manufacturer code
-`0x1234`**, поэтому z2m читает/пишет их с `{manufacturerCode: 0x1234}`.
-Запись калибровок/базы/порогов сразу пересчитывает Metering и сохраняется в NVS.
-`LeakAck` (любое значение) снимает защёлкнутый bit0 в `Status`. `BoardType`
-читается конвертером при interview и публикуется как `board` (diagnostic).
+Кластер manufacturer-specific (ID 0xFC00); **атрибуты зарегистрированы БЕЗ
+manufacturer code** (std-паттерн из examples/customized_devices) — z2m читает/
+пишет их по числовым ID без `{manufacturerCode}`. Запись калибровок/базы/порогов
+сразу пересчитывает Metering и сохраняется в NVS. `LeakAck` (любое значение)
+снимает защёлкнутый bit0 в `Status`. `BoardType` и `BatteryVoltageMv` —
+read-only, читаются конвертером при configure и репортятся при подключении
+(join-report) и по BOOT.
 
 ---
 
@@ -434,8 +437,9 @@ z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
 - `zigbeeModel` = `Vedga Smart Meter`, `vendor` = `Vedga`, `ota: true`.
 - Показывает `water_1`/`water_2` (**м³, 3 знака**), `flow_1/2` (л/ч),
   `leak_1/2`, `leak_after_hours_1/2`, `flow_window_1/2`, `base_1/2`,
-  `pulses_1/2`, `location_1/2`, `board` (вариант платы, diagnostic) и батарею
-  (`battery`, `voltage`).
+  `pulses_1/2`, `location_1/2`, `board` (вариант платы), `battery_mv` (точное
+  напряжение батареи в мВ, diagnostic), `battery`/`voltage` (стандартные,
+  напряжение в вольтах).
 - **Вариант платы** определяется атрибутом `BoardType` (0xFC00/0x0007): конвертер
   маппит `1→devkitc1`, `2→supermini`. При появлении новых ревизий — добавить в
   `BOARD_NAMES` в конвертере.
@@ -462,9 +466,13 @@ z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
   Регистрация custom cluster в herdsman не нужна.
 - Диагностическая заметка: если значения кастомных атрибутов не обновляются —
   в первую очередь проверяйте совпадение `cluster` в fromZigbee (`'64512'`).
-  Ещё две «тихие» ловушки herdsman: записи readResponse со статусом ошибки
-  (UNSUPPORTED_ATTRIBUTE и т.п.) молча пропускаются (пустой `data`, без
-  ошибок в логе), а re-interview не запускает configure.
+  Ещё три «тихие» ловушки herdsman/z2m: записи readResponse со статусом ошибки
+  (UNSUPPORTED_ATTRIBUTE и т.п.) молча пропускаются; **исключение JS в
+  fromZigbee-конвертере** (например, `Exception while calling fromZigbee
+  converter: ... is not defined`) тоже не останавливает z2m — состояние просто
+  показывает устаревший кэш; re-interview не запускает configure. Первое, что
+  стоит делать при «значения не обновляются»: смотреть лог z2m на
+  `Exception while calling fromZigbee`.
 
 ---
 
@@ -760,7 +768,31 @@ stdin/vfs).
 
 ---
 
-## 13. Полезные ссылки
+## 13. Правило проверки правок
+
+Каждое изменение (прошивка, конвертер, конфигурация) считается завершённым
+только после подтверждения **ожидаемого результата** в живой системе, а не по
+факту «собралось без ошибок»:
+
+- **Прошивка**: ожидаемая строка в логе устройства / значение в z2m / поведение
+  светодиода. Пример: добавили атрибут — убедись, что он отвечает на чтение
+  (configure в z2m) и публикуется, а не только что «registration OK».
+- **Конвертер z2m**: после правки fromZigbee/toZigbee — смотреть лог z2m на
+  `Exception while calling fromZigbee converter` и проверить свежие значения в
+  состоянии устройства. Ошибка JS в конвертере не ломает z2m — значения просто
+  молча перестают обновляться, а в состоянии остаётся устаревший кэш.
+- Правка, сделанная «вслепую» (без проверки), должна быть помечена как
+  гипотеза и проверена первым же действием.
+
+Типовой контрпример (2026-11-29): правка конвертера случайно удалила
+`const data = msg.data;` — все сообщения кастомного кластера кидали исключение,
+в z2m не было видно ни ошибок, ни пропажи старых значений (кэш), и проблема
+выглядела как «устройство не отвечает». Найдена только по строке
+`Exception while calling fromZigbee converter` в логе z2m.
+
+---
+
+## 14. Полезные ссылки
 
 - ESP32-C6-DevKitC-1: https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32c6/esp32-c6-devkitc-1/
 - ESP32-C6 Datasheet: https://www.espressif.com/sites/default/files/documentation/esp32-c6_datasheet_en.pdf
@@ -770,7 +802,7 @@ stdin/vfs).
 
 ---
 
-## 14. Git и публикация
+## 15. Git и публикация
 
 - Основная ветка — `main`; история — **один коммит** (публикация без внутренней
   истории разработки).

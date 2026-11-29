@@ -7,8 +7,6 @@
 #include "status_led.h"
 
 #include <stdio.h>
-
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -672,6 +670,10 @@ static void zigbee_task(void *arg)
     ESP_ERROR_CHECK(meter_start());
     ESP_ERROR_CHECK(battery_start());
     sleep_mgr_init();
+#if CONFIG_ZB_DEBUG_MODE
+    /* TEMP diagnostics: surface ezbee internal traces (Verbose). */
+    esp_log_level_set("*", ESP_LOG_VERBOSE);
+#endif
 
     ESP_LOGD(TAG, "esp_zigbee_start");
     ESP_ERROR_CHECK(esp_zigbee_start(false));
