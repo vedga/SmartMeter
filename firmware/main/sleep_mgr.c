@@ -61,7 +61,17 @@ void sleep_mgr_on_joined(void)
      * is a data request to the parent that also fetches buffered messages. */
     ezb_nwk_set_keepalive_interval(VEDGA_POLL_INTERVAL_MS);
     ezb_nwk_set_fast_poll_interval(VEDGA_FAST_POLL_INTERVAL_MS);
-    ESP_LOGI(TAG, "joined: poll %u ms, fast poll %u ms", VEDGA_POLL_INTERVAL_MS, VEDGA_FAST_POLL_INTERVAL_MS);
+
+    /* Re-apply the sleepy flag AFTER the join: the NIB restored from NVS on
+     * start can still carry macRxOnWhenIdle=1 (saved by an earlier always-on
+     * build), which overrides the call made before esp_zigbee_start(). While
+     * it is 1 the IEEE 802.15.4 radio stays in RECEIVE, the stack keeps its
+     * ESP_PM_NO_LIGHT_SLEEP lock and the chip draws ~76 mA instead of ~1 mA
+     * (found 2026-12-02; see AGENTS.md "Энергопотребление"). */
+    ezb_nwk_set_rx_on_when_idle(!VEDGA_SLEEPY);
+
+    ESP_LOGI(TAG, "joined: poll %u ms, fast poll %u ms, rx_on_when_idle=%d",
+             VEDGA_POLL_INTERVAL_MS, VEDGA_FAST_POLL_INTERVAL_MS, VEDGA_SLEEPY ? 0 : 1);
 }
 
 void sleep_mgr_ota_lock(bool hold)
