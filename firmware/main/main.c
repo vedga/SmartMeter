@@ -818,6 +818,24 @@ static void led_test_task(void *arg)
 }
 #endif
 
+#if VEDGA_LED_STRESS
+/* Fires activity pulses right after light-sleep wakes: reproduces the
+ * refresh-after-wake pattern that wedged the LED task (see status_led.c).
+ * VEDGA_LED_STRESS is debug-only; keep 0 for production images. */
+static void led_stress_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(15000)); /* let commissioning settle first */
+    ESP_LOGW(TAG, "led stress: 300 pulses / 150 ms");
+    for (int i = 0; i < 300; i++) {
+        status_led_pulse(0, 48, 48, 100);
+        vTaskDelay(pdMS_TO_TICKS(150));
+    }
+    ESP_LOGW(TAG, "led stress done");
+    vTaskDelete(NULL);
+}
+#endif
+
 void app_main(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -861,6 +879,12 @@ void app_main(void)
         esp_restart();
     }
     ESP_ERROR_CHECK(button_init(button_event_handler));
+
+#if VEDGA_LED_STRESS
+    if (xTaskCreate(led_stress_task, "led_stress", 2048, NULL, 2, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create led_stress task");
+    }
+#endif
 
     if (xTaskCreate(zigbee_task, "zigbee", 8192, NULL, 5, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create zigbee task");

@@ -17,10 +17,10 @@
 #define VEDGA_DATE_CODE         "\x08" "20261126"
 
 /* Plain firmware version string (for logs); keep in sync with the length prefix. */
-#define VEDGA_FW_VERSION  "0.12.1"
+#define VEDGA_FW_VERSION  "0.12.2"
 #define VEDGA_SW_BUILD_ID "\x06" VEDGA_FW_VERSION
 
-#define VEDGA_APP_VERSION 17
+#define VEDGA_APP_VERSION 18
 
 /* ------------------------------------------------------------------------- */
 /* Board selection (pins, LED layout, console, OTA image type)               */
@@ -49,6 +49,14 @@
 #define VEDGA_OTA_SKIP_MARK_VALID 0
 #endif
 
+/* Debug-only: 1 = fire 300 activity pulses 15 s after boot, 150 ms apart.
+ * Reproduces the refresh-after-wake pattern that wedged the LED task on
+ * 2026-12-01; each pulse lands right after a light-sleep wake. Keep 0 for
+ * production. */
+#ifndef VEDGA_LED_STRESS
+#define VEDGA_LED_STRESS 0
+#endif
+
 /* ------------------------------------------------------------------------- */
 /* Sleepy end device (stage 2 power mode)                                    */
 /* ------------------------------------------------------------------------- */
@@ -72,9 +80,9 @@
 /* Temporary test code. Register a real code with the CSA before release. */
 #define VEDGA_MANUFACTURER_CODE 0x1234
 /* ZCL file version: [app release][app build][stack release][stack build].
- * 0.12.1 -> app 0.12 / build 1; stack 0.0 / build 0. Must increase monotonically.
+ * 0.12.2 -> app 0.12 / build 2; stack 0.0 / build 0. Must increase monotonically.
  * VEDGA_OTA_IMAGE_TYPE (per board) comes from the board header above. */
-#define VEDGA_OTA_FILE_VERSION  0x0C010000u
+#define VEDGA_OTA_FILE_VERSION  0x0C020000u
 
 /* ------------------------------------------------------------------------- */
 /* Endpoints                                                                 */

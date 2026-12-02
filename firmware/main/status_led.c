@@ -1,6 +1,7 @@
 #include "status_led.h"
 
 #include "esp_log.h"
+#include "esp_pm.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -23,6 +24,15 @@ static const char *TAG = "led";
 #define LED_OTA_STALL_MS        10000
 #define LED_OTA_BYTES_PER_BLINK 2500
 #define LED_OTA_FLASH_MS        150
+
+/* A frame should take well under 1 ms; warn above this. */
+#define LED_REFRESH_WARN_MS     20
+
+/* Watchdog: the LED task bumps a counter every tick; if it stops advancing,
+ * the strip keeps its last color forever (seen 2026-12-01: refresh wedged on
+ * the RMT done wait and the task never ran again). Log, then reboot. */
+#define LED_WD_PERIOD_S         10
+#define LED_WD_RESTART_PERIODS  6
 
 /* Low-brightness colors (8-bit per channel, ~20/255). */
 typedef struct {
@@ -59,6 +69,20 @@ static led_mode_t s_prev_network_mode  = LED_MODE_STEERING;
 static led_color_t s_pulse_color;
 static uint32_t    s_pulse_until_ms;
 
+#if CONFIG_PM_ENABLE
+/* Blocks light sleep while an RMT frame is on the wire: entering light sleep
+ * mid-frame loses the "transmit done" event and wedges led_strip_refresh(). */
+static esp_pm_lock_handle_t s_refresh_lock;
+static volatile bool s_refresh_in_progress; /* LED task between acquire/release */
+static volatile bool s_lock_orphaned;       /* watchdog force-released it */
+#endif
+
+/* Watchdog state; s_wd_last_sentinel never matches a real tick value. */
+static volatile uint32_t s_render_ticks;
+static esp_timer_handle_t s_watchdog;
+static uint32_t s_wd_last_seen    = UINT32_MAX;
+static uint32_t s_wd_stuck_periods;
+
 /* Volatile: written by the OTA client task, read by the LED task. */
 static volatile uint32_t s_ota_last_activity_ms; /* wall-clock of last block */
 static volatile uint32_t s_ota_last_offset;       /* file offset of last block */
@@ -85,7 +109,34 @@ static void set_color(led_color_t c)
     }
     s_last_color = c;
     led_strip_set_pixel(s_strip, 0, c.r, c.g, c.b);
-    led_strip_refresh(s_strip);
+
+#if CONFIG_PM_ENABLE
+    if (s_refresh_lock && !s_lock_orphaned) {
+        esp_pm_lock_acquire(s_refresh_lock);
+        s_refresh_in_progress = true;
+    }
+#endif
+    uint32_t t0  = now_ms();
+    esp_err_t err = led_strip_refresh(s_strip);
+    uint32_t dt   = now_ms() - t0;
+#if CONFIG_PM_ENABLE
+    if (s_refresh_in_progress) {
+        s_refresh_in_progress = false;
+        if (!s_lock_orphaned) {
+            esp_pm_lock_release(s_refresh_lock);
+        }
+    }
+#endif
+
+    /* Rate-limited so a persistent failure does not flood the log. */
+    if (err != ESP_OK || dt > LED_REFRESH_WARN_MS) {
+        static uint32_t s_last_warn_ms;
+        uint32_t now = now_ms();
+        if (now - s_last_warn_ms >= 10000) {
+            s_last_warn_ms = now;
+            ESP_LOGW(TAG, "refresh: err=%s, %lums", esp_err_to_name(err), (unsigned long)dt);
+        }
+    }
 }
 
 static void handle_mode(led_mode_t mode)
@@ -159,6 +210,39 @@ static led_color_t render_pattern(uint32_t now)
     }
 }
 
+static void led_watchdog_cb(void *arg)
+{
+    (void)arg;
+    uint32_t ticks = s_render_ticks;
+    if (ticks != s_wd_last_seen) {
+        if (s_wd_stuck_periods) {
+            ESP_LOGI(TAG, "watchdog: rendering resumed");
+        }
+        s_wd_last_seen     = ticks;
+        s_wd_stuck_periods = 0;
+        return;
+    }
+
+    s_wd_stuck_periods++;
+    ESP_LOGE(TAG, "led task stuck for ~%lus, no frame rendered",
+             (unsigned long)(s_wd_stuck_periods * LED_WD_PERIOD_S));
+    if (s_wd_stuck_periods == 1) {
+#if CONFIG_PM_ENABLE
+        /* The wedged task may be parked inside refresh() holding the light
+         * sleep lock; release it or the chip never sleeps again. */
+        if (s_refresh_in_progress && !s_lock_orphaned) {
+            s_lock_orphaned = true;
+            esp_pm_lock_release(s_refresh_lock);
+            ESP_LOGE(TAG, "released orphaned refresh lock");
+        }
+#endif
+    }
+    if (s_wd_stuck_periods >= LED_WD_RESTART_PERIODS) {
+        ESP_LOGE(TAG, "rebooting to recover the LED subsystem");
+        esp_restart();
+    }
+}
+
 static void led_task(void *arg)
 {
     (void)arg;
@@ -193,6 +277,7 @@ static void led_task(void *arg)
         }
 
         set_color(color);
+        s_render_ticks++;
         vTaskDelay(pdMS_TO_TICKS(LED_TICK_MS));
     }
 }
@@ -246,6 +331,26 @@ esp_err_t status_led_init(void)
     if (xTaskCreate(led_task, "status_led", 3072, NULL, 6, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
+
+#if CONFIG_PM_ENABLE
+    /* Soft failure is fine: without the lock the old (racy) behaviour returns. */
+    if (esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "led_tx", &s_refresh_lock) != ESP_OK) {
+        s_refresh_lock = NULL;
+        ESP_LOGW(TAG, "no PM lock, refresh runs unlocked");
+    }
+#endif
+
+    const esp_timer_create_args_t wd_args = {
+        .callback = led_watchdog_cb,
+        .arg      = NULL,
+        .name     = "led_wd",
+    };
+    esp_err_t wd_err = esp_timer_create(&wd_args, &s_watchdog);
+    if (wd_err != ESP_OK) {
+        return wd_err;
+    }
+    esp_timer_start_periodic(s_watchdog, (uint64_t)LED_WD_PERIOD_S * 1000000ULL);
+
     return ESP_OK;
 }
 
