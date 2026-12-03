@@ -239,8 +239,9 @@ const definition = {
      * v4: battery reporting intervals 60 s / 1 h (was 1 h / 6 h).
      * v5: radio_active_permille diagnostic (0xFC00/0x0008).
      * v6: pressure/temperature sensors (0x0403/0x0402 + calibration attrs).
-     * v7: split custom-cluster reads (one 15-attr read overflows the ZCL frame). */
-    version: '7',
+     * v7: split custom-cluster reads (one 15-attr read overflows the ZCL frame).
+     * v8: same split reads on EP2 (diag/cal groups were EP1-only). */
+    version: '8',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -331,10 +332,11 @@ const definition = {
             ATTR.pressureRaw, ATTR.tempRaw];
         const vedgaCal = [ATTR.pressureZeroRaw, ATTR.pressureRefRaw, ATTR.pressureRefMbar, ATTR.tempOffset];
 
-        await ep1.read(VEDGA_CLUSTER, vedgaCore).catch(() => {});
-        await ep1.read(VEDGA_CLUSTER, vedgaDiag).catch(() => {});
-        await ep1.read(VEDGA_CLUSTER, vedgaCal).catch(() => {});
-        await ep2.read(VEDGA_CLUSTER, vedgaCore).catch(() => {});
+        for (const ep of [ep1, ep2]) {
+            await ep.read(VEDGA_CLUSTER, vedgaCore).catch(() => {});
+            await ep.read(VEDGA_CLUSTER, vedgaDiag).catch(() => {});
+            await ep.read(VEDGA_CLUSTER, vedgaCal).catch(() => {});
+        }
 
         // Sensor clusters (0x0403 / 0x0402): initial values, 0x8000 = absent.
         await ep1.read('msPressureMeasurement', ['measuredValue']).catch(() => {});
