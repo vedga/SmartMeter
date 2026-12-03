@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "app_config.h"
+#include "pressure.h"
 
 #include "driver/gpio.h"
 #include "esp_check.h"
@@ -515,6 +516,11 @@ void meter_write_attr_cb(uint8_t ep_id, uint16_t attr_id, void *new_value, uint1
     (void)manuf_code;
 
     if (!new_value) {
+        return;
+    }
+
+    /* Pressure/temperature calibration belongs to pressure.c, not to a meter. */
+    if (pressure_write_attr(ep_id, attr_id, new_value)) {
         return;
     }
 

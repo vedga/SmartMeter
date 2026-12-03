@@ -17,10 +17,10 @@
 #define VEDGA_DATE_CODE         "\x08" "20261126"
 
 /* Plain firmware version string (for logs); keep in sync with the length prefix. */
-#define VEDGA_FW_VERSION  "0.12.4"
+#define VEDGA_FW_VERSION  "0.12.5"
 #define VEDGA_SW_BUILD_ID "\x06" VEDGA_FW_VERSION
 
-#define VEDGA_APP_VERSION 20
+#define VEDGA_APP_VERSION 21
 
 /* ------------------------------------------------------------------------- */
 /* Board selection (pins, LED layout, console, OTA image type)               */
@@ -89,9 +89,9 @@
 /* Temporary test code. Register a real code with the CSA before release. */
 #define VEDGA_MANUFACTURER_CODE 0x1234
 /* ZCL file version: [app release][app build][stack release][stack build].
- * 0.12.4 -> app 0.12 / build 4; stack 0.0 / build 0. Must increase monotonically.
+ * 0.12.5 -> app 0.12 / build 5; stack 0.0 / build 0. Must increase monotonically.
  * VEDGA_OTA_IMAGE_TYPE (per board) comes from the board header above. */
-#define VEDGA_OTA_FILE_VERSION  0x0C040000u
+#define VEDGA_OTA_FILE_VERSION  0x0C050000u
 
 /* ------------------------------------------------------------------------- */
 /* Endpoints                                                                 */
@@ -117,6 +117,14 @@ enum {
                                               * with the 802.15.4 radio actively RX/TX (0 = sleepy OK,
                                               * ~1000 = radio never sleeps, e.g. rx_on_when_idle=1) */
     VEDGA_ATTR_BATTERY_MV         = 0x0009, /* uint16, read-only (reported): pack voltage, mV */
+    /* Pressure/temperature sensors (JHM1200, one per pipe) */
+    VEDGA_ATTR_PRESSURE_RAW       = 0x000A, /* int32, read-only: raw 24-bit pressure from the sensor */
+    VEDGA_ATTR_TEMP_RAW           = 0x000B, /* int16, read-only: raw temperature from the sensor */
+    VEDGA_ATTR_PRESSURE_ZERO_RAW  = 0x000C, /* int32, read/write + persist: raw at 0 bar */
+    VEDGA_ATTR_PRESSURE_REF_RAW   = 0x000D, /* int32, read/write + persist: raw at the reference pressure */
+    VEDGA_ATTR_PRESSURE_REF_MBAR  = 0x000E, /* uint16, read/write + persist: reference pressure, mbar (0.001 bar) */
+    VEDGA_ATTR_TEMP_OFFSET        = 0x000F, /* int16, read/write + persist: temperature offset, 0.01 C */
+    VEDGA_ATTR_SENSOR_STATUS      = 0x0010, /* uint8, read + report: bit0 present, bit1 read error, bit2 bus error */
 };
 
 /* ------------------------------------------------------------------------- */

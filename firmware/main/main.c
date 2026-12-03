@@ -3,6 +3,7 @@
 #include "button.h"
 #include "meter.h"
 #include "ota.h"
+#include "pressure.h"
 #include "sleep_mgr.h"
 #include "status_led.h"
 
@@ -359,6 +360,13 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     uint8_t  board_type = VEDGA_BOARD_TYPE; /* read-only board variant id */
     uint16_t battery_mv = 0; /* updated by battery.c via ezb_zcl_set_attr_value */
     uint16_t radio_active = 0; /* permille, updated by battery.c from sleep_mgr */
+    int32_t  press_raw = 0;   /* updated by pressure.c */
+    int16_t  temp_raw = 0;
+    int32_t  press_zero = 0;   /* calibration, loaded from NVS by pressure.c */
+    int32_t  press_ref = 0;
+    uint16_t press_ref_mbar = 0;
+    int16_t  temp_offset = 0;
+    uint8_t  sensor_status = 0;
 
     struct {
         uint16_t   id;
@@ -376,6 +384,13 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
         {VEDGA_ATTR_BOARD_TYPE,         EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &board_type},
         {VEDGA_ATTR_RADIO_ACTIVE,       EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &radio_active},
         {VEDGA_ATTR_BATTERY_MV,         EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv},
+        {VEDGA_ATTR_PRESSURE_RAW,       EZB_ZCL_ATTR_TYPE_INT32,  EZB_ZCL_ATTR_ACCESS_READ,                               &press_raw},
+        {VEDGA_ATTR_TEMP_RAW,           EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_READ,                               &temp_raw},
+        {VEDGA_ATTR_PRESSURE_ZERO_RAW,  EZB_ZCL_ATTR_TYPE_INT32,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &press_zero},
+        {VEDGA_ATTR_PRESSURE_REF_RAW,   EZB_ZCL_ATTR_TYPE_INT32,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &press_ref},
+        {VEDGA_ATTR_PRESSURE_REF_MBAR,  EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &press_ref_mbar},
+        {VEDGA_ATTR_TEMP_OFFSET,        EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &temp_offset},
+        {VEDGA_ATTR_SENSOR_STATUS,      EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &sensor_status},
     };
 
     for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
@@ -421,6 +436,48 @@ static void add_power_config_cluster(ezb_af_ep_desc_t ep_desc)
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
 
+static void add_pressure_cluster(ezb_af_ep_desc_t ep_desc)
+{
+    ezb_zcl_cluster_desc_t desc = ezb_zcl_pressure_measurement_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_SERVER);
+
+    int16_t  measured  = INT16_MIN; /* 0x8000 = invalid until a sensor answers */
+    int16_t  min_value = 0;         /* 0 kPa */
+    int16_t  max_value = 10000;     /* 1000 kPa = 10 bar */
+    uint16_t tolerance = 10;        /* 1 kPa */
+
+    ezb_zcl_pressure_measurement_cluster_desc_add_attr(
+        desc, EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, &measured);
+    ezb_zcl_pressure_measurement_cluster_desc_add_attr(
+        desc, EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MIN_MEASURED_VALUE_ID, &min_value);
+    ezb_zcl_pressure_measurement_cluster_desc_add_attr(
+        desc, EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MAX_MEASURED_VALUE_ID, &max_value);
+    ezb_zcl_pressure_measurement_cluster_desc_add_attr(
+        desc, EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_TOLERANCE_ID, &tolerance);
+
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
+}
+
+static void add_temperature_cluster(ezb_af_ep_desc_t ep_desc)
+{
+    ezb_zcl_cluster_desc_t desc = ezb_zcl_temperature_measurement_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_SERVER);
+
+    int16_t  measured  = INT16_MIN;
+    int16_t  min_value = -4000; /* -40 C */
+    int16_t  max_value = 12500; /* +125 C */
+    uint16_t tolerance = 50;    /* 0.5 C */
+
+    ezb_zcl_temperature_measurement_cluster_desc_add_attr(
+        desc, EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &measured);
+    ezb_zcl_temperature_measurement_cluster_desc_add_attr(
+        desc, EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MIN_MEASURED_VALUE_ID, &min_value);
+    ezb_zcl_temperature_measurement_cluster_desc_add_attr(
+        desc, EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MAX_MEASURED_VALUE_ID, &max_value);
+    ezb_zcl_temperature_measurement_cluster_desc_add_attr(
+        desc, EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_TOLERANCE_ID, &tolerance);
+
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
+}
+
 static void add_ota_cluster(ezb_af_ep_desc_t ep_desc)
 {
     ezb_zcl_ota_upgrade_cluster_client_config_t cfg = {
@@ -460,6 +517,10 @@ static esp_err_t add_meter_endpoint(ezb_af_device_desc_t dev_desc, uint8_t ep_id
     add_metering_cluster(ep_desc, index);
     ESP_LOGD(TAG, "ep %u: custom", ep_id);
     add_custom_cluster(ep_desc, index);
+    ESP_LOGD(TAG, "ep %u: pressure", ep_id);
+    add_pressure_cluster(ep_desc);
+    ESP_LOGD(TAG, "ep %u: temperature", ep_id);
+    add_temperature_cluster(ep_desc);
 
     if (device_services) {
         ESP_LOGD(TAG, "ep %u: power config", ep_id);
@@ -523,6 +584,7 @@ static void setup_reporting(void)
 {
     meter_setup_reporting();
     battery_setup_reporting();
+    pressure_setup_reporting();
 }
 
 /* One-shot ReportAttributes of the board info to the coordinator. Sent on
@@ -678,6 +740,8 @@ static void zigbee_task(void *arg)
 
     ESP_ERROR_CHECK(meter_start());
     ESP_ERROR_CHECK(battery_start());
+    ESP_ERROR_CHECK(pressure_init());
+    ESP_ERROR_CHECK(pressure_start());
     sleep_mgr_init();
 #if CONFIG_ZB_DEBUG_MODE
     /* TEMP diagnostics: surface ezbee internal traces (Verbose). */

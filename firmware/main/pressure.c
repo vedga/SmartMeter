@@ -1,0 +1,418 @@
+#include "pressure.h"
+
+#include "app_config.h"
+
+#include "driver/i2c_master.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "nvs.h"
+#include "soc/clk_tree_defs.h"
+#include <stdio.h>
+
+#include "esp_zigbee.h"
+#include "ezbee/zcl/cluster/pressure_measurement_desc.h"
+#include "ezbee/zcl/cluster/temperature_measurement_desc.h"
+#include "ezbee/zcl/zcl_reporting.h"
+
+static const char *TAG = "pressure";
+
+/* JHM1200: same fixed address on both modules -> one bus per pipe. */
+#define SENSOR_I2C_ADDR      0x78
+#define SENSOR_READ_PERIOD   60  /* seconds */
+#define SENSOR_I2C_HZ        100000
+
+/* Command: start a conversion; the status byte's bit5 is "busy". */
+#define SENSOR_CMD_CONVERT   0xAC
+#define SENSOR_BUSY_BIT      0x20
+
+/* Default (uncalibrated) mapping: raw 0..0xFFFFFF -> 0..10 bar. Keeps the
+ * reported value in a plausible range until the two-point calibration is
+ * written on site. */
+#define CAL_REF_RAW_DEFAULT  0x00FFFFFF
+#define CAL_REF_MBAR_DEFAULT 10000 /* 0.001 bar units = 10 bar */
+
+typedef struct {
+    uint8_t ep;   /* Zigbee endpoint (1 = cold, 2 = hot) */
+    i2c_port_num_t port;
+    int         sda;
+    int         scl;
+    const char *name;
+    const char *bus_name;
+
+    i2c_master_bus_handle_t bus;
+    i2c_master_dev_handle_t dev;
+
+    bool    present;    /* sensor answered on the bus (dynamic, hot-plug) */
+    uint8_t status;     /* VEDGA_SENSOR_* bits */
+    uint8_t fail_count; /* consecutive read failures while present */
+
+    int32_t raw_p; /* last raw 24-bit pressure */
+    int16_t raw_t; /* last raw temperature */
+
+    /* Two-point calibration: mbar = (raw - zero) * ref_mbar / (ref - zero) */
+    int32_t  cal_zero;
+    int32_t  cal_ref;
+    uint16_t cal_ref_mbar;
+    int16_t  temp_offset; /* 0.01 C */
+
+    bool published_invalid;
+} sensor_t;
+
+/* Cold line: LP-I2C (the ONLY port whose pins are fixed in silicon: 6/7).
+ * Hot line: HP-I2C (any pins, via the GPIO matrix). */
+static sensor_t s_sensors[2] = {
+    {.ep = VEDGA_EP_METER1, .port = LP_I2C_NUM_0, .sda = 6,  .scl = 7,  .name = "cold", .bus_name = "LP-I2C"},
+    {.ep = VEDGA_EP_METER2, .port = I2C_NUM_0,    .sda = 18, .scl = 19, .name = "hot",  .bus_name = "HP-I2C"},
+};
+
+/* ------------------------------------------------------------------------- */
+/* Calibration (NVS)                                                          */
+/* ------------------------------------------------------------------------- */
+static const char *key_prefix(int index)
+{
+    return index == 0 ? "p1" : "p2";
+}
+
+static void cal_load(sensor_t *s, int index)
+{
+    s->cal_zero     = 0;
+    s->cal_ref      = CAL_REF_RAW_DEFAULT;
+    s->cal_ref_mbar = CAL_REF_MBAR_DEFAULT;
+    s->temp_offset  = 0;
+
+    nvs_handle_t handle;
+    if (nvs_open("vedga", NVS_READONLY, &handle) != ESP_OK) {
+        return;
+    }
+
+    char key[16];
+    const char *p = key_prefix(index);
+    int32_t i32 = 0;
+    uint16_t u16 = 0;
+    int16_t i16 = 0;
+
+    snprintf(key, sizeof(key), "%s_zero", p);
+    if (nvs_get_i32(handle, key, &i32) == ESP_OK) {
+        s->cal_zero = i32;
+    }
+    snprintf(key, sizeof(key), "%s_refraw", p);
+    if (nvs_get_i32(handle, key, &i32) == ESP_OK) {
+        s->cal_ref = i32;
+    }
+    snprintf(key, sizeof(key), "%s_refmbar", p);
+    if (nvs_get_u16(handle, key, &u16) == ESP_OK && u16 > 0) {
+        s->cal_ref_mbar = u16;
+    }
+    snprintf(key, sizeof(key), "%s_toff", p);
+    if (nvs_get_i16(handle, key, &i16) == ESP_OK) {
+        s->temp_offset = i16;
+    }
+    nvs_close(handle);
+}
+
+static void cal_store(sensor_t *s, int index)
+{
+    nvs_handle_t handle;
+    if (nvs_open("vedga", NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    char key[16];
+    const char *p = key_prefix(index);
+
+    snprintf(key, sizeof(key), "%s_zero", p);
+    nvs_set_i32(handle, key, s->cal_zero);
+    snprintf(key, sizeof(key), "%s_refraw", p);
+    nvs_set_i32(handle, key, s->cal_ref);
+    snprintf(key, sizeof(key), "%s_refmbar", p);
+    nvs_set_u16(handle, key, s->cal_ref_mbar);
+    snprintf(key, sizeof(key), "%s_toff", p);
+    nvs_set_i16(handle, key, s->temp_offset);
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Zigbee publishing                                                          */
+/* ------------------------------------------------------------------------- */
+static void publish_attr(uint8_t ep, uint16_t cluster, uint16_t attr, const void *value)
+{
+    ezb_zcl_set_attr_value(ep, cluster, EZB_ZCL_CLUSTER_SERVER, attr, EZB_ZCL_STD_MANUF_CODE, value, false);
+}
+
+static void publish_custom(uint8_t ep, uint16_t attr, const void *value)
+{
+    ezb_zcl_set_attr_value(ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER, attr, EZB_ZCL_STD_MANUF_CODE,
+                           value, false);
+}
+
+static void publish_calibration(sensor_t *s)
+{
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    publish_custom(s->ep, VEDGA_ATTR_PRESSURE_ZERO_RAW, &s->cal_zero);
+    publish_custom(s->ep, VEDGA_ATTR_PRESSURE_REF_RAW, &s->cal_ref);
+    publish_custom(s->ep, VEDGA_ATTR_PRESSURE_REF_MBAR, &s->cal_ref_mbar);
+    publish_custom(s->ep, VEDGA_ATTR_TEMP_OFFSET, &s->temp_offset);
+    esp_zigbee_lock_release();
+}
+
+/* Marks the sensor as invalid for the coordinator (ZCL "invalid value"). */
+static void publish_invalid(sensor_t *s)
+{
+    if (s->published_invalid) {
+        return;
+    }
+    int16_t invalid = INT16_MIN; /* 0x8000 per ZCL */
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
+                 EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, &invalid);
+    publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
+                 EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &invalid);
+    publish_custom(s->ep, VEDGA_ATTR_SENSOR_STATUS, &s->status);
+    esp_zigbee_lock_release();
+    s->published_invalid = true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Sensor protocol                                                            */
+/* ------------------------------------------------------------------------- */
+/* Reads 6 bytes: status, 24-bit pressure (MSB first), 16-bit temperature. */
+static esp_err_t sensor_read(sensor_t *s)
+{
+    if (!s->dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    uint8_t cmd = SENSOR_CMD_CONVERT;
+    esp_err_t err = i2c_master_transmit(s->dev, &cmd, 1, 50);
+    if (err != ESP_OK) {
+        return err; /* NACK -> sensor absent or unplugged */
+    }
+    vTaskDelay(pdMS_TO_TICKS(10)); /* conversion time */
+
+    uint8_t buf[6] = {0};
+    for (int attempt = 0; attempt < 6; attempt++) {
+        err = i2c_master_receive(s->dev, buf, sizeof(buf), 50);
+        if (err != ESP_OK) {
+            return err;
+        }
+        if ((buf[0] & SENSOR_BUSY_BIT) == 0) {
+            s->raw_p = ((int32_t)buf[1] << 16) | ((int32_t)buf[2] << 8) | (int32_t)buf[3];
+            s->raw_t = (int16_t)(((uint16_t)buf[4] << 8) | (uint16_t)buf[5]);
+            return ESP_OK;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return ESP_ERR_TIMEOUT;
+}
+
+static int16_t raw_to_pressure_mbar(const sensor_t *s)
+{
+    int32_t span = s->cal_ref - s->cal_zero;
+    if (span == 0) {
+        return 0;
+    }
+    int64_t mbar = ((int64_t)(s->raw_p - s->cal_zero) * (int64_t)s->cal_ref_mbar) / (int64_t)span;
+    if (mbar > INT16_MAX) {
+        mbar = INT16_MAX;
+    } else if (mbar < INT16_MIN) {
+        mbar = INT16_MIN;
+    }
+    return (int16_t)mbar;
+}
+
+static bool sensor_probe(sensor_t *s)
+{
+    return s->bus && (i2c_master_probe(s->bus, SENSOR_I2C_ADDR, 50) == ESP_OK);
+}
+
+static void sensor_poll(sensor_t *s)
+{
+    /* Presence is checked every cycle: sensors may be connected or removed
+     * while the device is running (no pin is latched at boot). */
+    if (!s->present) {
+        if (!sensor_probe(s)) {
+            publish_invalid(s);
+            return;
+        }
+        s->present = true;
+        ESP_LOGI(TAG, "%s sensor (EP%d) connected", s->name, s->ep);
+    }
+
+    esp_err_t err = sensor_read(s);
+    if (err != ESP_OK) {
+        s->status |= VEDGA_SENSOR_READ_ERR;
+        ESP_LOGW(TAG, "%s sensor read failed: %s", s->name, esp_err_to_name(err));
+        publish_invalid(s);
+        /* Three failures in a row = the sensor was removed (or the wiring
+         * broke); the periodic probe above then takes over. */
+        if (++s->fail_count >= 3) {
+            s->present    = false;
+            s->fail_count = 0;
+            s->status     = VEDGA_SENSOR_READ_ERR;
+            ESP_LOGW(TAG, "%s sensor (EP%d) disconnected", s->name, s->ep);
+        }
+        return;
+    }
+
+    s->present           = true;
+    s->fail_count        = 0;
+    s->status            = VEDGA_SENSOR_PRESENT;
+    s->published_invalid = false;
+
+    int16_t mbar = raw_to_pressure_mbar(s);
+    int16_t temp = (int16_t)(s->raw_t + s->temp_offset);
+
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
+                 EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, &mbar);
+    publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
+                 EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &temp);
+    publish_custom(s->ep, VEDGA_ATTR_PRESSURE_RAW, &s->raw_p);
+    publish_custom(s->ep, VEDGA_ATTR_TEMP_RAW, &s->raw_t);
+    publish_custom(s->ep, VEDGA_ATTR_SENSOR_STATUS, &s->status);
+    esp_zigbee_lock_release();
+}
+
+static void pressure_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(8000)); /* let the network settle first */
+
+    for (int i = 0; i < 2; i++) {
+        publish_calibration(&s_sensors[i]);
+    }
+
+    for (;;) {
+        for (int i = 0; i < 2; i++) {
+            sensor_poll(&s_sensors[i]);
+        }
+        vTaskDelay(pdMS_TO_TICKS(SENSOR_READ_PERIOD * 1000));
+    }
+}
+
+/* Creates one master bus. The LP-I2C pins are fixed in hardware (6/7). */
+static esp_err_t bus_create(sensor_t *s)
+{
+    i2c_master_bus_config_t bus_cfg = {
+        .i2c_port          = s->port,
+        .sda_io_num        = s->sda,
+        .scl_io_num        = s->scl,
+        .clk_source        = (s->port == LP_I2C_NUM_0) ? (i2c_clock_source_t)LP_I2C_SCLK_DEFAULT
+                                                       : I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+
+    esp_err_t err = i2c_new_master_bus(&bus_cfg, &s->bus);
+    if (err != ESP_OK) {
+        s->bus = NULL;
+        ESP_LOGE(TAG, "%s sensor: %s bus init failed (%s) - sensor disabled", s->name, s->bus_name,
+                 esp_err_to_name(err));
+        return err;
+    }
+    ESP_LOGI(TAG, "%s sensor: %s bus ready (SDA %d / SCL %d, %d Hz)", s->name, s->bus_name, s->sda, s->scl,
+             SENSOR_I2C_HZ);
+
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address  = SENSOR_I2C_ADDR,
+        .scl_speed_hz    = SENSOR_I2C_HZ,
+    };
+    err = i2c_master_bus_add_device(s->bus, &dev_cfg, &s->dev);
+    if (err != ESP_OK) {
+        s->dev = NULL;
+        ESP_LOGE(TAG, "%s sensor: add_device failed (%s)", s->name, esp_err_to_name(err));
+        return err;
+    }
+    return ESP_OK;
+}
+
+esp_err_t pressure_init(void)
+{
+    for (int i = 0; i < 2; i++) {
+        sensor_t *s = &s_sensors[i];
+        cal_load(s, i);
+
+        if (bus_create(s) != ESP_OK) {
+            s->present = false;
+            s->status  = 0;
+            continue;
+        }
+
+        /* Presence is dynamic; probe once here only to log the initial state. */
+        s->present = sensor_probe(s);
+        s->status  = s->present ? VEDGA_SENSOR_PRESENT : 0;
+        ESP_LOGI(TAG, "%s sensor at 0x%02x: %s", s->name, SENSOR_I2C_ADDR,
+                 s->present ? "connected" : "not connected (monitoring)");
+    }
+    return ESP_OK;
+}
+
+esp_err_t pressure_start(void)
+{
+    if (xTaskCreate(pressure_task, "pressure", 3072, NULL, 3, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+void pressure_setup_reporting(void)
+{
+    for (int i = 0; i < 2; i++) {
+        const sensor_t *s = &s_sensors[i];
+
+        ezb_zcl_reporting_info_t info = ezb_zcl_reporting_info_find(
+            s->ep, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT, EZB_ZCL_CLUSTER_SERVER,
+            EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, EZB_ZCL_STD_MANUF_CODE);
+        if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
+            ezb_zcl_attr_variable_t delta = {.u16 = 10}; /* 1 kPa */
+            ezb_zcl_reporting_info_update(info, 60, 3600, &delta);
+            ezb_zcl_reporting_start_attr_report(info);
+        }
+
+        info = ezb_zcl_reporting_info_find(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
+                                           EZB_ZCL_CLUSTER_SERVER,
+                                           EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID,
+                                           EZB_ZCL_STD_MANUF_CODE);
+        if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
+            ezb_zcl_attr_variable_t delta = {.u16 = 50}; /* 0.5 C */
+            ezb_zcl_reporting_info_update(info, 60, 3600, &delta);
+            ezb_zcl_reporting_start_attr_report(info);
+        }
+    }
+}
+
+bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
+{
+    for (int i = 0; i < 2; i++) {
+        sensor_t *s = &s_sensors[i];
+        if (s->ep != ep_id) {
+            continue;
+        }
+
+        switch (attr_id) {
+        case VEDGA_ATTR_PRESSURE_ZERO_RAW:
+            s->cal_zero = *(int32_t *)new_value;
+            break;
+        case VEDGA_ATTR_PRESSURE_REF_RAW:
+            s->cal_ref = *(int32_t *)new_value;
+            break;
+        case VEDGA_ATTR_PRESSURE_REF_MBAR:
+            s->cal_ref_mbar = *(uint16_t *)new_value;
+            break;
+        case VEDGA_ATTR_TEMP_OFFSET:
+            s->temp_offset = *(int16_t *)new_value;
+            break;
+        default:
+            return false;
+        }
+
+        cal_store(s, i);
+        publish_calibration(s);
+        ESP_LOGI(TAG, "%s sensor: calibration zero=%ld ref=%ld refmbar=%u toff=%d", s->name,
+                 (long)s->cal_zero, (long)s->cal_ref, s->cal_ref_mbar, s->temp_offset);
+        return true;
+    }
+    return false;
+}
