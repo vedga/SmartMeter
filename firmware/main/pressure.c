@@ -283,9 +283,14 @@ static void pressure_task(void *arg)
         publish_calibration(&s_sensors[i]);
     }
 
+    uint32_t cycles = 0;
     for (;;) {
         for (int i = 0; i < 2; i++) {
             sensor_poll(&s_sensors[i]);
+        }
+        /* Diagnostic: free stack of this task (words -> bytes). */
+        if (++cycles <= 3) { /* bench diagnostic only */
+            ESP_LOGI(TAG, "stack free: %u bytes", (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
         }
         vTaskDelay(pdMS_TO_TICKS(SENSOR_READ_PERIOD * 1000));
     }
@@ -351,7 +356,7 @@ esp_err_t pressure_init(void)
 
 esp_err_t pressure_start(void)
 {
-    if (xTaskCreate(pressure_task, "pressure", 4096, NULL, 3, NULL) != pdPASS) {
+    if (xTaskCreate(pressure_task, "pressure", 3072, NULL, 3, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
