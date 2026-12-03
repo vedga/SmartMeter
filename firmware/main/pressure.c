@@ -7,6 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
+#include "storage.h"
 #include "soc/clk_tree_defs.h"
 #include <stdio.h>
 
@@ -61,6 +62,11 @@ typedef struct {
 
 /* Cold line: LP-I2C (the ONLY port whose pins are fixed in silicon: 6/7).
  * Hot line: HP-I2C (any pins, via the GPIO matrix). */
+/* Calibration writes arrive in the Zigbee callback: only mark them here, the
+ * NVS write is done by our own task (never in the callback). */
+static TaskHandle_t     s_task;
+static volatile bool    s_cal_dirty[2];
+
 static sensor_t s_sensors[2] = {
     {.ep = VEDGA_EP_METER1, .port = LP_I2C_NUM_0, .sda = 6,  .scl = 7,  .name = "cold", .bus_name = "LP-I2C"},
     {.ep = VEDGA_EP_METER2, .port = I2C_NUM_0,    .sda = 18, .scl = 19, .name = "hot",  .bus_name = "HP-I2C"},
@@ -130,6 +136,25 @@ static void cal_store(sensor_t *s, int index)
     nvs_set_i16(handle, key, s->temp_offset);
     nvs_commit(handle);
     nvs_close(handle);
+}
+
+/* Persists calibration changes requested from the Zigbee callback. Runs in the
+ * pressure task context only. */
+static void pressure_persist_dirty(void)
+{
+    if (storage_is_paused()) {
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!s_cal_dirty[i]) {
+            continue;
+        }
+        s_cal_dirty[i] = false;
+        sensor_t *s = &s_sensors[i];
+        cal_store(s, i);
+        ESP_LOGI(TAG, "%s sensor: calibration saved zero=%ld ref=%ld refmbar=%u toff=%d", s->name,
+                 (long)s->cal_zero, (long)s->cal_ref, s->cal_ref_mbar, s->temp_offset);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -288,11 +313,13 @@ static void pressure_task(void *arg)
         for (int i = 0; i < 2; i++) {
             sensor_poll(&s_sensors[i]);
         }
+        pressure_persist_dirty();
         /* Diagnostic: free stack of this task (words -> bytes). */
         if (++cycles <= 3) { /* bench diagnostic only */
             ESP_LOGI(TAG, "stack free: %u bytes", (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
         }
-        vTaskDelay(pdMS_TO_TICKS(SENSOR_READ_PERIOD * 1000));
+        /* Wake on the 60 s period or immediately when calibration is written. */
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(SENSOR_READ_PERIOD * 1000));
     }
 }
 
@@ -356,7 +383,7 @@ esp_err_t pressure_init(void)
 
 esp_err_t pressure_start(void)
 {
-    if (xTaskCreate(pressure_task, "pressure", 3072, NULL, 3, NULL) != pdPASS) {
+    if (xTaskCreate(pressure_task, "pressure", 3072, NULL, 3, &s_task) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -423,13 +450,13 @@ bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
             return false;
         }
 
-        cal_store(s, i);
-        /* NOTE: do NOT publish attributes here. This runs inside the ZCL
-         * write callback (Zigbee context): publishing re-enters the write
-         * handler and takes the Zigbee lock (recursion + lock in a callback).
-         * The attribute value in the stack is already updated by the write. */
-        ESP_LOGI(TAG, "%s sensor: calibration zero=%ld ref=%ld refmbar=%u toff=%d", s->name,
-                 (long)s->cal_zero, (long)s->cal_ref, s->cal_ref_mbar, s->temp_offset);
+        /* Zigbee callback context: no NVS, no ezb_* publishing here (both
+         * would run flash I/O / re-enter the write handler). Just flag it and
+         * let the pressure task persist. */
+        s_cal_dirty[i] = true;
+        if (s_task) {
+            xTaskNotifyGive(s_task);
+        }
         return true;
     }
     return false;

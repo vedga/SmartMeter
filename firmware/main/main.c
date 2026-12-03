@@ -5,6 +5,7 @@
 #include "ota.h"
 #include "pressure.h"
 #include "sleep_mgr.h"
+#include "storage.h"
 #include "status_led.h"
 
 #include <stdio.h>
@@ -65,6 +66,20 @@ static const char *TAG = "app";
 
 static uint8_t           s_retry_mode;
 static esp_timer_handle_t s_retry_timer;
+
+/* ------------------------------------------------------------------------- */
+/* Button / device control                                                   */
+/* ------------------------------------------------------------------------- */
+typedef enum {
+    CTRL_REPORT,
+    CTRL_NET_RESET,
+    CTRL_FACTORY_RESET,
+    CTRL_SAVE_LOCATION, /* persist LocationDescription (never in the Zigbee cb) */
+} ctrl_cmd_t;
+
+static QueueHandle_t s_ctrl_queue;
+static volatile bool s_factory_reset;
+
 
 /* ------------------------------------------------------------------------- */
 /* Basic cluster LocationDescription (persisted per meter)                   */
@@ -142,13 +157,29 @@ static void location_save(uint8_t ep, const void *value, uint16_t size)
     memcpy(text, &zcl_str[1], len);
     location_set(index, text, len);
 
+    /* Runs in the Zigbee callback: no flash I/O here. Ask the ctrl task to
+     * persist (NVS writes stay in a single task). */
+    if (s_ctrl_queue) {
+        ctrl_cmd_t cmd = CTRL_SAVE_LOCATION;
+        xQueueSend(s_ctrl_queue, &cmd, 0);
+    }
+}
+
+/* NVS write of both locations; called from the ctrl task only. */
+static void location_persist(void)
+{
+    if (storage_is_paused()) {
+        return;
+    }
     nvs_handle_t handle;
     if (nvs_open("vedga", NVS_READWRITE, &handle) != ESP_OK) {
         return;
     }
-    char key[16];
-    snprintf(key, sizeof(key), "m%d_loc", index + 1);
-    nvs_set_str(handle, key, text);
+    for (int i = 0; i < 2; i++) {
+        char key[16];
+        snprintf(key, sizeof(key), "m%d_loc", i + 1);
+        nvs_set_str(handle, key, s_location[i]);
+    }
     nvs_commit(handle);
     nvs_close(handle);
 }
@@ -180,18 +211,6 @@ static void schedule_commissioning(uint8_t mode)
     esp_timer_start_once(s_retry_timer, 1000 * 1000);
 }
 
-/* ------------------------------------------------------------------------- */
-/* Button / device control                                                   */
-/* ------------------------------------------------------------------------- */
-typedef enum {
-    CTRL_REPORT,
-    CTRL_NET_RESET,
-    CTRL_FACTORY_RESET,
-} ctrl_cmd_t;
-
-static QueueHandle_t s_ctrl_queue;
-static volatile bool s_factory_reset;
-
 static void device_annce_cb(const ezb_zdo_device_annce_req_result_t *result, void *user_ctx)
 {
     (void)result;
@@ -221,6 +240,7 @@ static void do_net_reset(void)
 static void do_factory_reset(void)
 {
     s_factory_reset = true;
+    storage_pause(); /* no persistence between erase and restart */
     meter_erase_nvs();
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
@@ -272,6 +292,9 @@ static void control_task(void *arg)
                 break;
             case CTRL_FACTORY_RESET:
                 do_factory_reset();
+                break;
+            case CTRL_SAVE_LOCATION:
+                location_persist();
                 break;
             }
         }

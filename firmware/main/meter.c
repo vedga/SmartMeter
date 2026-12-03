@@ -5,6 +5,7 @@
 
 #include "app_config.h"
 #include "pressure.h"
+#include "storage.h"
 
 #include "driver/gpio.h"
 #include "esp_check.h"
@@ -193,6 +194,11 @@ uint8_t meter_status_bits(uint8_t index)
 /* ------------------------------------------------------------------------- */
 static void meter_persist_locked(void)
 {
+    /* Factory reset is erasing NVS: do not re-create keys after the erase. */
+    if (storage_is_paused()) {
+        return;
+    }
+
     nvs_handle_t handle;
     if (nvs_open("vedga", NVS_READWRITE, &handle) != ESP_OK) {
         return;
