@@ -36,6 +36,7 @@ extern "C" {
 /** Diagnostic bit mask reported in VEDGA_ATTR_SENSOR_STATUS. */
 #define VEDGA_SENSOR_PRESENT  0x01 /* sensor ACKed on the bus */
 #define VEDGA_SENSOR_READ_ERR 0x02 /* last read failed */
+#define VEDGA_SENSOR_BUS_ERR  0x04 /* the I2C bus could not be created */
 
 /** Configure both bit-banged buses. Never fails because of a missing sensor. */
 esp_err_t pressure_init(void);

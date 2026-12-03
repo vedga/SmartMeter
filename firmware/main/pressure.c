@@ -272,9 +272,10 @@ static void sensor_poll(sensor_t *s)
         /* Three failures in a row = the sensor was removed (or the wiring
          * broke); the periodic probe above then takes over. */
         if (++s->fail_count >= 3) {
-            s->present    = false;
-            s->fail_count = 0;
-            s->status     = VEDGA_SENSOR_READ_ERR;
+            s->present           = false;
+            s->fail_count        = 0;
+            s->status            = VEDGA_SENSOR_READ_ERR;
+            s->published_invalid = false; /* republish the updated status */
             ESP_LOGW(TAG, "%s sensor (EP%d) disconnected", s->name, s->ep);
         }
         return;
@@ -368,7 +369,7 @@ esp_err_t pressure_init(void)
 
         if (bus_create(s) != ESP_OK) {
             s->present = false;
-            s->status  = 0;
+            s->status  = VEDGA_SENSOR_BUS_ERR; /* I2C bus itself failed */
             continue;
         }
 

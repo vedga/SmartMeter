@@ -178,7 +178,8 @@ static void location_persist(void)
     for (int i = 0; i < 2; i++) {
         char key[16];
         snprintf(key, sizeof(key), "m%d_loc", i + 1);
-        nvs_set_str(handle, key, s_location[i]);
+        /* s_location is a ZCL string ([len][text...]): store the text only. */
+        nvs_set_str(handle, key, &s_location[i][1]);
     }
     nvs_commit(handle);
     nvs_close(handle);
