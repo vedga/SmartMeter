@@ -35,6 +35,13 @@ const ATTR = {
     boardType: 0x0007,
     radioActive: 0x0008,
     batteryMv: 0x0009,
+    pressureRaw: 0x000a,
+    tempRaw: 0x000b,
+    pressureZeroRaw: 0x000c,
+    pressureRefRaw: 0x000d,
+    pressureRefMbar: 0x000e,
+    tempOffset: 0x000f,
+    sensorStatus: 0x0010,
 };
 
 // Basic cluster HWVersion -> board variant (interview reads genBasic 0-7,
@@ -102,6 +109,28 @@ const fzVedgaMeter = {
     },
 };
 
+// Standard Pressure/Temperature Measurement clusters (0x0403 / 0x0402).
+// 0x8000 (INT16_MIN) means "invalid" per ZCL: publish null (sensor absent).
+const fzVedgaPressure = {
+    cluster: 'msPressureMeasurement',
+    type: ['attributeReport', 'readResponse'],
+    convert: (model, msg, publish, options, meta) => {
+        if (msg.data.measuredValue === undefined) return {};
+        const raw = Number(msg.data.measuredValue);
+        return {[`pressure_${msg.endpoint.ID}`]: raw === -32768 ? null : Math.round(raw) / 10};
+    },
+};
+
+const fzVedgaTemperature = {
+    cluster: 'msTemperatureMeasurement',
+    type: ['attributeReport', 'readResponse'],
+    convert: (model, msg, publish, options, meta) => {
+        if (msg.data.measuredValue === undefined) return {};
+        const raw = Number(msg.data.measuredValue);
+        return {[`temperature_${msg.endpoint.ID}`]: raw === -32768 ? null : Math.round(raw) / 100};
+    },
+};
+
 const fzVedgaCustom = {
     // herdsman reports unknown numeric clusters under their decimal ID as a string.
     cluster: VEDGA_CLUSTER_NAME,
@@ -121,6 +150,29 @@ const fzVedgaCustom = {
         if (ep === 1 && data[ATTR.radioActive] !== undefined) {
             result.radio_active_permille = Number(data[ATTR.radioActive]);
         }
+        if (data[ATTR.sensorStatus] !== undefined) {
+            const st = Number(data[ATTR.sensorStatus]);
+            result[`sensor_status_${ep}`] = st;
+            result[`sensor_present_${ep}`] = (st & 0x01) !== 0;
+        }
+        if (data[ATTR.pressureRaw] !== undefined) {
+            result[`pressure_raw_${ep}`] = Number(data[ATTR.pressureRaw]);
+        }
+        if (data[ATTR.tempRaw] !== undefined) {
+            result[`temp_raw_${ep}`] = Number(data[ATTR.tempRaw]);
+        }
+        if (data[ATTR.pressureZeroRaw] !== undefined) {
+            result[`pressure_zero_raw_${ep}`] = Number(data[ATTR.pressureZeroRaw]);
+        }
+        if (data[ATTR.pressureRefRaw] !== undefined) {
+            result[`pressure_ref_raw_${ep}`] = Number(data[ATTR.pressureRefRaw]);
+        }
+        if (data[ATTR.pressureRefMbar] !== undefined) {
+            result[`pressure_ref_mbar_${ep}`] = Number(data[ATTR.pressureRefMbar]);
+        }
+        if (data[ATTR.tempOffset] !== undefined) {
+            result[`temp_offset_${ep}`] = Number(data[ATTR.tempOffset]) / 100;
+        }
         if (data[ATTR.pulseCount] !== undefined) {
             result[`pulses_${ep}`] = Number(data[ATTR.pulseCount]);
         }
@@ -138,7 +190,8 @@ const fzVedgaCustom = {
 };
 
 const tzVedgaCustom = {
-    key: ['leak_after_hours', 'flow_window', 'base', 'leak_ack'],
+    key: ['leak_after_hours', 'flow_window', 'base', 'leak_ack',
+          'pressure_zero_raw', 'pressure_ref_raw', 'pressure_ref_mbar', 'temp_offset'],
     convertSet: async (entity, key, value, meta) => {
         if (key.startsWith('leak_after_hours')) {
             const minutes = Math.max(0, Math.round(Number(value) * 60));
@@ -151,6 +204,14 @@ const tzVedgaCustom = {
             await writeCustom(entity, ATTR.baseVolumeMl, ml, Zcl.DataType.UINT48);
         } else if (key.startsWith('leak_ack')) {
             await writeCustom(entity, ATTR.leakAck, 1, Zcl.DataType.UINT16);
+        } else if (key.startsWith('pressure_zero_raw')) {
+            await writeCustom(entity, ATTR.pressureZeroRaw, Math.round(Number(value)), Zcl.DataType.INT32);
+        } else if (key.startsWith('pressure_ref_raw')) {
+            await writeCustom(entity, ATTR.pressureRefRaw, Math.round(Number(value)), Zcl.DataType.INT32);
+        } else if (key.startsWith('pressure_ref_mbar')) {
+            await writeCustom(entity, ATTR.pressureRefMbar, Math.round(Number(value)), Zcl.DataType.UINT16);
+        } else if (key.startsWith('temp_offset')) {
+            await writeCustom(entity, ATTR.tempOffset, Math.round(Number(value) * 100), Zcl.DataType.INT16);
         }
         return {state: {[key]: value}};
     },
@@ -176,12 +237,14 @@ const definition = {
      * v2: custom cluster attrs re-registered without a manufacturer code.
      * v3: fixed fromZigbee cluster match (64512, was typo '65024').
      * v4: battery reporting intervals 60 s / 1 h (was 1 h / 6 h).
-     * v5: radio_active_permille diagnostic (0xFC00/0x0008). */
-    version: '5',
+     * v5: radio_active_permille diagnostic (0xFC00/0x0008).
+     * v6: pressure/temperature sensors (0x0403/0x0402 + calibration attrs). */
+    version: '6',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
-    fromZigbee: [fzVedgaBattery, fzVedgaBasic, fzVedgaMeter, fzVedgaCustom],
+    fromZigbee: [fzVedgaBattery, fzVedgaBasic, fzVedgaMeter, fzVedgaCustom,
+                 fzVedgaPressure, fzVedgaTemperature],
     toZigbee: [tzVedgaCustom, tzVedgaLocation],
     exposes: [
         e.battery(),
@@ -189,6 +252,38 @@ const definition = {
         e.numeric('water_1', ea.STATE).withUnit('m³').withValueStep(0.001).withDescription('Meter 1 total volume'),
         e.numeric('water_2', ea.STATE).withUnit('m³').withValueStep(0.001).withDescription('Meter 2 total volume'),
         e.numeric('flow_1', ea.STATE).withUnit('L/h').withDescription('Meter 1 instantaneous flow'),
+        e.numeric('pressure_1', ea.STATE).withUnit('kPa').withDescription('Cold water pressure (sensor EP1)'),
+        e.numeric('temperature_1', ea.STATE).withUnit('°C').withDescription('Cold water temperature (sensor EP1)'),
+        e.numeric('pressure_2', ea.STATE).withUnit('kPa').withDescription('Hot water pressure (sensor EP2)'),
+        e.numeric('temperature_2', ea.STATE).withUnit('°C').withDescription('Hot water temperature (sensor EP2)'),
+        e.binary('sensor_present_1', ea.STATE, true, false).withCategory('diagnostic')
+            .withDescription('Sensor 1 detected on the bus'),
+        e.binary('sensor_present_2', ea.STATE, true, false).withCategory('diagnostic')
+            .withDescription('Sensor 2 detected on the bus'),
+        e.numeric('sensor_status_1', ea.STATE).withCategory('diagnostic')
+            .withDescription('Sensor 1 status bits (1 present, 2 read error)'),
+        e.numeric('sensor_status_2', ea.STATE).withCategory('diagnostic')
+            .withDescription('Sensor 2 status bits (1 present, 2 read error)'),
+        e.numeric('pressure_raw_1', ea.STATE).withCategory('diagnostic').withDescription('Sensor 1 raw pressure'),
+        e.numeric('pressure_raw_2', ea.STATE).withCategory('diagnostic').withDescription('Sensor 2 raw pressure'),
+        e.numeric('temp_raw_1', ea.STATE).withCategory('diagnostic').withDescription('Sensor 1 raw temperature'),
+        e.numeric('temp_raw_2', ea.STATE).withCategory('diagnostic').withDescription('Sensor 2 raw temperature'),
+        e.numeric('pressure_zero_raw_1', ea.ALL).withCategory('config')
+            .withDescription('Sensor 1: raw value at 0 bar (calibration)'),
+        e.numeric('pressure_zero_raw_2', ea.ALL).withCategory('config')
+            .withDescription('Sensor 2: raw value at 0 bar (calibration)'),
+        e.numeric('pressure_ref_raw_1', ea.ALL).withCategory('config')
+            .withDescription('Sensor 1: raw value at the reference pressure'),
+        e.numeric('pressure_ref_raw_2', ea.ALL).withCategory('config')
+            .withDescription('Sensor 2: raw value at the reference pressure'),
+        e.numeric('pressure_ref_mbar_1', ea.ALL).withCategory('config')
+            .withDescription('Sensor 1: reference pressure, mbar'),
+        e.numeric('pressure_ref_mbar_2', ea.ALL).withCategory('config')
+            .withDescription('Sensor 2: reference pressure, mbar'),
+        e.numeric('temp_offset_1', ea.ALL).withCategory('config').withUnit('°C')
+            .withDescription('Sensor 1: temperature offset'),
+        e.numeric('temp_offset_2', ea.ALL).withCategory('config').withUnit('°C')
+            .withDescription('Sensor 2: temperature offset'),
         e.numeric('flow_2', ea.STATE).withUnit('L/h').withDescription('Meter 2 instantaneous flow'),
         e.binary('leak_1', ea.STATE, true, false).withDescription('Meter 1 continuous-flow (leak) alarm'),
         e.binary('leak_2', ea.STATE, true, false).withDescription('Meter 2 continuous-flow (leak) alarm'),
@@ -227,7 +322,9 @@ const definition = {
         await ep2.read('genBasic', ['locationDesc']).catch(() => {});
 
         await ep1.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
-            ATTR.flowWindowSeconds, ATTR.baseVolumeMl, ATTR.boardType, ATTR.radioActive, ATTR.batteryMv]).catch(() => {});
+            ATTR.flowWindowSeconds, ATTR.baseVolumeMl, ATTR.boardType, ATTR.radioActive, ATTR.batteryMv,
+            ATTR.sensorStatus, ATTR.pressureRaw, ATTR.tempRaw,
+            ATTR.pressureZeroRaw, ATTR.pressureRefRaw, ATTR.pressureRefMbar, ATTR.tempOffset]).catch(() => {});
         await ep2.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
             ATTR.flowWindowSeconds, ATTR.baseVolumeMl]).catch(() => {});
 
