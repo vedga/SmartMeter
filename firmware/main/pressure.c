@@ -351,7 +351,7 @@ esp_err_t pressure_init(void)
 
 esp_err_t pressure_start(void)
 {
-    if (xTaskCreate(pressure_task, "pressure", 3072, NULL, 3, NULL) != pdPASS) {
+    if (xTaskCreate(pressure_task, "pressure", 4096, NULL, 3, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -391,25 +391,38 @@ bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
             continue;
         }
 
+        /* ezb_zcl_set_attr_value() also dispatches to this callback, so a
+         * publish of an unchanged value must not touch NVS (flash wear). */
         switch (attr_id) {
-        case VEDGA_ATTR_PRESSURE_ZERO_RAW:
-            s->cal_zero = *(int32_t *)new_value;
-            break;
-        case VEDGA_ATTR_PRESSURE_REF_RAW:
-            s->cal_ref = *(int32_t *)new_value;
-            break;
-        case VEDGA_ATTR_PRESSURE_REF_MBAR:
-            s->cal_ref_mbar = *(uint16_t *)new_value;
-            break;
-        case VEDGA_ATTR_TEMP_OFFSET:
-            s->temp_offset = *(int16_t *)new_value;
-            break;
+        case VEDGA_ATTR_PRESSURE_ZERO_RAW: {
+            int32_t v = *(int32_t *)new_value;
+            if (v == s->cal_zero) return true;
+            s->cal_zero = v;
+        } break;
+        case VEDGA_ATTR_PRESSURE_REF_RAW: {
+            int32_t v = *(int32_t *)new_value;
+            if (v == s->cal_ref) return true;
+            s->cal_ref = v;
+        } break;
+        case VEDGA_ATTR_PRESSURE_REF_MBAR: {
+            uint16_t v = *(uint16_t *)new_value;
+            if (v == s->cal_ref_mbar) return true;
+            s->cal_ref_mbar = v;
+        } break;
+        case VEDGA_ATTR_TEMP_OFFSET: {
+            int16_t v = *(int16_t *)new_value;
+            if (v == s->temp_offset) return true;
+            s->temp_offset = v;
+        } break;
         default:
             return false;
         }
 
         cal_store(s, i);
-        publish_calibration(s);
+        /* NOTE: do NOT publish attributes here. This runs inside the ZCL
+         * write callback (Zigbee context): publishing re-enters the write
+         * handler and takes the Zigbee lock (recursion + lock in a callback).
+         * The attribute value in the stack is already updated by the write. */
         ESP_LOGI(TAG, "%s sensor: calibration zero=%ld ref=%ld refmbar=%u toff=%d", s->name,
                  (long)s->cal_zero, (long)s->cal_ref, s->cal_ref_mbar, s->temp_offset);
         return true;

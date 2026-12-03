@@ -19,6 +19,7 @@
 #if VEDGA_SLEEPY
 
 #include "driver/gpio.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_ieee802154.h"
 #include "esp_pm.h"
 #include "esp_sleep.h"
@@ -29,6 +30,42 @@ static const char *TAG = "sleep_mgr";
 static esp_pm_lock_handle_t s_ota_lock;
 static bool                 s_ota_locked;
 
+/* While a USB host is attached we must NOT light-sleep: the USB-Serial/JTAG
+ * peripheral loses its clock in light sleep, the host sees a disconnect and
+ * ttyACM/openocd/esptool flap. Battery operation (no USB) is unaffected. */
+static esp_pm_lock_handle_t s_usb_lock;
+static bool                 s_usb_locked;
+static esp_timer_handle_t   s_usb_settle_timer;
+
+static void usb_host_awake_update(void)
+{
+#if VEDGA_CONSOLE_USB
+    if (!s_usb_lock) {
+        return;
+    }
+    bool connected = usb_serial_jtag_is_connected();
+    if (connected && !s_usb_locked) {
+        esp_pm_lock_acquire(s_usb_lock);
+        s_usb_locked = true;
+        ESP_LOGI(TAG, "USB host attached: staying awake (no light sleep)");
+    } else if (!connected && s_usb_locked) {
+        esp_pm_lock_release(s_usb_lock);
+        s_usb_locked = false;
+        ESP_LOGI(TAG, "USB host detached: light sleep resumed");
+    }
+#endif
+}
+
+/* The host needs a moment to enumerate us: hold the lock unconditionally for
+ * a few seconds after boot, then decide by the real connection state. */
+#define USB_SETTLE_MS 10000
+
+static void usb_settle_cb(void *arg)
+{
+    (void)arg;
+    usb_host_awake_update();
+}
+
 /* Sleep-quality probe: once a minute check whether the radio is actually
  * sleeping between polls. See sleep_mgr_radio_active_permille(). */
 static esp_timer_handle_t s_probe_timer;
@@ -38,6 +75,7 @@ static volatile uint32_t  s_probe_active;
 static void sleep_probe_cb(void *arg)
 {
     (void)arg;
+    usb_host_awake_update();
     esp_ieee802154_state_t st = esp_ieee802154_get_state();
     s_probe_samples++;
     if (st == ESP_IEEE802154_RADIO_RECEIVE || st == ESP_IEEE802154_RADIO_TRANSMIT) {
@@ -79,6 +117,9 @@ void sleep_mgr_init(void)
     };
     ESP_ERROR_CHECK(esp_pm_configure(&pm_cfg));
     ESP_ERROR_CHECK(esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "ota_dl", &s_ota_lock));
+    if (esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "usb_host", &s_usb_lock) != ESP_OK) {
+        s_usb_lock = NULL;
+    }
 
     /* Sleep-quality probe (diagnostic, 1 sample/min: ~0 µA). */
     const esp_timer_create_args_t probe_args = {
@@ -89,6 +130,21 @@ void sleep_mgr_init(void)
     if (esp_timer_create(&probe_args, &s_probe_timer) == ESP_OK) {
         esp_timer_start_periodic(s_probe_timer, 60ULL * 1000 * 1000);
     }
+
+#if VEDGA_CONSOLE_USB
+    if (s_usb_lock) {
+        esp_pm_lock_acquire(s_usb_lock);
+        s_usb_locked = true;
+        const esp_timer_create_args_t settle_args = {
+            .callback = usb_settle_cb,
+            .arg      = NULL,
+            .name     = "usb_settle",
+        };
+        if (esp_timer_create(&settle_args, &s_usb_settle_timer) == ESP_OK) {
+            esp_timer_start_once(s_usb_settle_timer, USB_SETTLE_MS * 1000ULL);
+        }
+    }
+#endif
 
     ESP_LOGI(TAG, "sleepy mode: poll %u ms, fast poll %u ms, wake on GPIO%d/GPIO%d",
              VEDGA_POLL_INTERVAL_MS, VEDGA_FAST_POLL_INTERVAL_MS, VEDGA_GPIO_METER1, VEDGA_GPIO_METER2);
