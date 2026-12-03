@@ -5,6 +5,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -20,6 +21,12 @@ void sleep_mgr_on_joined(void);
 
 /** Suppress light sleep while an OTA download is running. */
 void sleep_mgr_ota_lock(bool hold);
+
+/** Sleep quality diagnostic: permille of 1/min probe samples taken since boot
+ *  in which the IEEE 802.15.4 radio was actively RX/TX. 0 = the radio sleeps
+ *  between polls (healthy); ~1000 = radio never sleeps (rx_on_when_idle=1 or
+ *  a held PM lock) - the ~76 mA failure mode found 2026-12-02. */
+uint16_t sleep_mgr_radio_active_permille(void);
 
 #ifdef __cplusplus
 }

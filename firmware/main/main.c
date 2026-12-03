@@ -358,6 +358,7 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     uint64_t base_ml    = meter_base_ml(index);
     uint8_t  board_type = VEDGA_BOARD_TYPE; /* read-only board variant id */
     uint16_t battery_mv = 0; /* updated by battery.c via ezb_zcl_set_attr_value */
+    uint16_t radio_active = 0; /* permille, updated by battery.c from sleep_mgr */
 
     struct {
         uint16_t   id;
@@ -373,6 +374,7 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
         {VEDGA_ATTR_FLOW_WINDOW_S,      EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &flow_win},
         {VEDGA_ATTR_BASE_VOLUME_ML,     EZB_ZCL_ATTR_TYPE_UINT48, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &base_ml},
         {VEDGA_ATTR_BOARD_TYPE,         EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &board_type},
+        {VEDGA_ATTR_RADIO_ACTIVE,       EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &radio_active},
         {VEDGA_ATTR_BATTERY_MV,         EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv},
     };
 
@@ -563,6 +565,13 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
     case EZB_ZDO_SIGNAL_SKIP_STARTUP:
         ESP_LOGI(TAG, "initialising Zigbee stack");
         status_led_set_mode(LED_MODE_STEERING);
+        /* Apply the sleepy flag BEFORE the stack initialises/re-joins: the NIB
+         * restored from NVS carries macRxOnWhenIdle=1, and the MAC capability
+         * sent in the association must say "receiver off when idle". If it says
+         * "always on", the parent never buffers frames for us and every
+         * downstream command (bind/configure/read) times out
+         * ("Delivery failed"), while our own reports still get through. */
+        ezb_nwk_set_rx_on_when_idle(!VEDGA_SLEEPY);
         ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_INITIALIZATION);
         break;
 

@@ -33,6 +33,7 @@ const ATTR = {
     flowWindowSeconds: 0x0005,
     baseVolumeMl: 0x0006,
     boardType: 0x0007,
+    radioActive: 0x0008,
     batteryMv: 0x0009,
 };
 
@@ -117,6 +118,9 @@ const fzVedgaCustom = {
         if (ep === 1 && data[ATTR.batteryMv] !== undefined) {
             result.battery_mv = Number(data[ATTR.batteryMv]);
         }
+        if (ep === 1 && data[ATTR.radioActive] !== undefined) {
+            result.radio_active_permille = Number(data[ATTR.radioActive]);
+        }
         if (data[ATTR.pulseCount] !== undefined) {
             result[`pulses_${ep}`] = Number(data[ATTR.pulseCount]);
         }
@@ -171,8 +175,9 @@ const definition = {
      * whose stored meta.configured differs from this version.
      * v2: custom cluster attrs re-registered without a manufacturer code.
      * v3: fixed fromZigbee cluster match (64512, was typo '65024').
-     * v4: battery reporting intervals 60 s / 1 h (was 1 h / 6 h). */
-    version: '4',
+     * v4: battery reporting intervals 60 s / 1 h (was 1 h / 6 h).
+     * v5: radio_active_permille diagnostic (0xFC00/0x0008). */
+    version: '5',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -201,6 +206,9 @@ const definition = {
             .withDescription('Board variant (read-only)'),
         e.numeric('battery_mv', ea.STATE).withUnit('mV').withCategory('diagnostic')
             .withDescription('Battery voltage, exact (read-only)'),
+        e.numeric('radio_active_permille', ea.STATE).withUnit('‰').withCategory('diagnostic')
+            .withDescription('Diagnostic: per-mille of 1/min radio probes with the radio actively RX/TX ' +
+                             '(0 = sleeps between polls, ~1000 = radio never sleeps)'),
         e.text('location_1', ea.ALL).withDescription('Meter 1 location'),
         e.text('location_2', ea.ALL).withDescription('Meter 2 location'),
     ],
@@ -219,7 +227,7 @@ const definition = {
         await ep2.read('genBasic', ['locationDesc']).catch(() => {});
 
         await ep1.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
-            ATTR.flowWindowSeconds, ATTR.baseVolumeMl, ATTR.boardType, ATTR.batteryMv]).catch(() => {});
+            ATTR.flowWindowSeconds, ATTR.baseVolumeMl, ATTR.boardType, ATTR.radioActive, ATTR.batteryMv]).catch(() => {});
         await ep2.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
             ATTR.flowWindowSeconds, ATTR.baseVolumeMl]).catch(() => {});
 

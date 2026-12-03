@@ -14,10 +14,12 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #if VEDGA_SLEEPY
 
 #include "driver/gpio.h"
+#include "esp_ieee802154.h"
 #include "esp_pm.h"
 #include "esp_sleep.h"
 #include "ezbee/nwk.h"
@@ -26,6 +28,33 @@ static const char *TAG = "sleep_mgr";
 
 static esp_pm_lock_handle_t s_ota_lock;
 static bool                 s_ota_locked;
+
+/* Sleep-quality probe: once a minute check whether the radio is actually
+ * sleeping between polls. See sleep_mgr_radio_active_permille(). */
+static esp_timer_handle_t s_probe_timer;
+static volatile uint32_t  s_probe_samples;
+static volatile uint32_t  s_probe_active;
+
+static void sleep_probe_cb(void *arg)
+{
+    (void)arg;
+    esp_ieee802154_state_t st = esp_ieee802154_get_state();
+    s_probe_samples++;
+    if (st == ESP_IEEE802154_RADIO_RECEIVE || st == ESP_IEEE802154_RADIO_TRANSMIT) {
+        s_probe_active++;
+    }
+}
+
+uint16_t sleep_mgr_radio_active_permille(void)
+{
+    uint32_t samples = s_probe_samples;
+    if (samples == 0) {
+        return 0;
+    }
+    uint32_t active = s_probe_active;
+    uint32_t permille = active * 1000u / samples;
+    return (uint16_t)(permille > 1000u ? 1000u : permille);
+}
 
 void sleep_mgr_init(void)
 {
@@ -50,6 +79,16 @@ void sleep_mgr_init(void)
     };
     ESP_ERROR_CHECK(esp_pm_configure(&pm_cfg));
     ESP_ERROR_CHECK(esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "ota_dl", &s_ota_lock));
+
+    /* Sleep-quality probe (diagnostic, 1 sample/min: ~0 µA). */
+    const esp_timer_create_args_t probe_args = {
+        .callback = sleep_probe_cb,
+        .arg      = NULL,
+        .name     = "sleep_probe",
+    };
+    if (esp_timer_create(&probe_args, &s_probe_timer) == ESP_OK) {
+        esp_timer_start_periodic(s_probe_timer, 60ULL * 1000 * 1000);
+    }
 
     ESP_LOGI(TAG, "sleepy mode: poll %u ms, fast poll %u ms, wake on GPIO%d/GPIO%d",
              VEDGA_POLL_INTERVAL_MS, VEDGA_FAST_POLL_INTERVAL_MS, VEDGA_GPIO_METER1, VEDGA_GPIO_METER2);
@@ -104,6 +143,12 @@ void sleep_mgr_on_joined(void)
 void sleep_mgr_ota_lock(bool hold)
 {
     (void)hold;
+}
+
+uint16_t sleep_mgr_radio_active_permille(void)
+{
+    /* Always-on build: the radio really is on all the time. */
+    return 1000;
 }
 
 #endif /* VEDGA_SLEEPY */

@@ -17,10 +17,10 @@
 #define VEDGA_DATE_CODE         "\x08" "20261126"
 
 /* Plain firmware version string (for logs); keep in sync with the length prefix. */
-#define VEDGA_FW_VERSION  "0.12.3"
+#define VEDGA_FW_VERSION  "0.12.4"
 #define VEDGA_SW_BUILD_ID "\x06" VEDGA_FW_VERSION
 
-#define VEDGA_APP_VERSION 19
+#define VEDGA_APP_VERSION 20
 
 /* ------------------------------------------------------------------------- */
 /* Board selection (pins, LED layout, console, OTA image type)               */
@@ -74,15 +74,24 @@
 /* Fast poll interval used right after network activity, in milliseconds. */
 #define VEDGA_FAST_POLL_INTERVAL_MS 200
 
+/* Measurement instrumentation for the discharge test: periodic report of
+ * BatteryVoltageMv (0xFC00/0x0009). 0 = on-demand only (production: saves
+ * battery, the value is read on configure/BOOT). 900 = every 15 min, one
+ * small packet - negligible cost, gives a voltage curve in the z2m history.
+ * Set back to 0 for release builds. */
+#ifndef VEDGA_BATTERY_MV_REPORT_MAX_S
+#define VEDGA_BATTERY_MV_REPORT_MAX_S 900
+#endif
+
 /* ------------------------------------------------------------------------- */
 /* Manufacturer / OTA                                                        */
 /* ------------------------------------------------------------------------- */
 /* Temporary test code. Register a real code with the CSA before release. */
 #define VEDGA_MANUFACTURER_CODE 0x1234
 /* ZCL file version: [app release][app build][stack release][stack build].
- * 0.12.3 -> app 0.12 / build 3; stack 0.0 / build 0. Must increase monotonically.
+ * 0.12.4 -> app 0.12 / build 4; stack 0.0 / build 0. Must increase monotonically.
  * VEDGA_OTA_IMAGE_TYPE (per board) comes from the board header above. */
-#define VEDGA_OTA_FILE_VERSION  0x0C030000u
+#define VEDGA_OTA_FILE_VERSION  0x0C040000u
 
 /* ------------------------------------------------------------------------- */
 /* Endpoints                                                                 */
@@ -104,6 +113,9 @@ enum {
     VEDGA_ATTR_FLOW_WINDOW_S      = 0x0005, /* uint16, read/write + persist, 10..3600 s */
     VEDGA_ATTR_BASE_VOLUME_ML     = 0x0006, /* uint48, read/write + persist, initial reading */
     VEDGA_ATTR_BOARD_TYPE         = 0x0007, /* uint8, read-only (reported on join): board variant */
+    VEDGA_ATTR_RADIO_ACTIVE       = 0x0008, /* uint16, read-only + report: permille of probe samples
+                                              * with the 802.15.4 radio actively RX/TX (0 = sleepy OK,
+                                              * ~1000 = radio never sleeps, e.g. rx_on_when_idle=1) */
     VEDGA_ATTR_BATTERY_MV         = 0x0009, /* uint16, read-only (reported): pack voltage, mV */
 };
 
