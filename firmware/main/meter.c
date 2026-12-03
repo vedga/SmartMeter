@@ -41,6 +41,7 @@ typedef struct {
     uint64_t    base_ml;
     uint16_t    pulses_per_liter;
     uint16_t    debounce_ms;
+    volatile int64_t pending_edge_us; /* edge seen in the ISR, verified in the task */
     uint16_t    leak_after_min;
     uint16_t    flow_window_s;
     int64_t     last_edge_us;
@@ -301,6 +302,7 @@ static void IRAM_ATTR meter_gpio_isr(void *arg)
     }
     m->last_edge_us = now;
 
+    /* Counting happens in the task, after the level has been verified. */
     BaseType_t higher_priority_task_woken = pdFALSE;
     xQueueSendFromISR(s_queue, &index, &higher_priority_task_woken);
     if (higher_priority_task_woken) {
@@ -317,6 +319,26 @@ static void meter_publish_values(const meter_state_t *m, uint64_t total_ml, uint
     ezb_zcl_set_attr_value(m->ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER, VEDGA_ATTR_PULSE_COUNT,
                            EZB_ZCL_STD_MANUF_CODE, &pulses, false);
     esp_zigbee_lock_release();
+}
+
+static void meter_on_pulse(uint32_t index);
+
+/* A pulse only counts if the contact is still closed after debounce_ms: a
+ * single EMI glitch on an unconnected input must not add a litre. */
+static void meter_check_pending(void)
+{
+    int64_t now = esp_timer_get_time();
+    for (int i = 0; i < METER_COUNT; i++) {
+        meter_state_t *m    = &s_meters[i];
+        int64_t        edge = m->pending_edge_us;
+        if (edge == 0 || now - edge < (int64_t)m->debounce_ms * 1000) {
+            continue;
+        }
+        m->pending_edge_us = 0;
+        if (gpio_get_level(m->gpio) == 0) {
+            meter_on_pulse((uint32_t)i);
+        }
+    }
 }
 
 static void meter_on_pulse(uint32_t index)
@@ -434,8 +456,11 @@ static void meter_task(void *arg)
     for (;;) {
         uint32_t index;
         if (xQueueReceive(s_queue, &index, pdMS_TO_TICKS(100)) == pdTRUE) {
-            meter_on_pulse(index);
+            if (index < METER_COUNT) {
+                s_meters[index].pending_edge_us = esp_timer_get_time();
+            }
         }
+        meter_check_pending();
 
         int64_t now = esp_timer_get_time();
         if (now - last_tick >= (int64_t)METER_TICK_MS * 1000) {

@@ -238,8 +238,9 @@ const definition = {
      * v3: fixed fromZigbee cluster match (64512, was typo '65024').
      * v4: battery reporting intervals 60 s / 1 h (was 1 h / 6 h).
      * v5: radio_active_permille diagnostic (0xFC00/0x0008).
-     * v6: pressure/temperature sensors (0x0403/0x0402 + calibration attrs). */
-    version: '6',
+     * v6: pressure/temperature sensors (0x0403/0x0402 + calibration attrs).
+     * v7: split custom-cluster reads (one 15-attr read overflows the ZCL frame). */
+    version: '7',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -321,12 +322,25 @@ const definition = {
         await ep1.read('genBasic', ['locationDesc']).catch(() => {});
         await ep2.read('genBasic', ['locationDesc']).catch(() => {});
 
-        await ep1.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
-            ATTR.flowWindowSeconds, ATTR.baseVolumeMl, ATTR.boardType, ATTR.radioActive, ATTR.batteryMv,
-            ATTR.sensorStatus, ATTR.pressureRaw, ATTR.tempRaw,
-            ATTR.pressureZeroRaw, ATTR.pressureRefRaw, ATTR.pressureRefMbar, ATTR.tempOffset]).catch(() => {});
-        await ep2.read(VEDGA_CLUSTER, [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes,
-            ATTR.flowWindowSeconds, ATTR.baseVolumeMl]).catch(() => {});
+        // The custom-cluster read must be split: one Read Attributes with all
+        // 15 attributes overflows a single ZCL frame (~80 bytes) and the whole
+        // response is lost (values stay N/A in the frontend).
+        const vedgaCore = [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes, ATTR.flowWindowSeconds,
+            ATTR.baseVolumeMl];
+        const vedgaDiag = [ATTR.boardType, ATTR.radioActive, ATTR.batteryMv, ATTR.sensorStatus,
+            ATTR.pressureRaw, ATTR.tempRaw];
+        const vedgaCal = [ATTR.pressureZeroRaw, ATTR.pressureRefRaw, ATTR.pressureRefMbar, ATTR.tempOffset];
+
+        await ep1.read(VEDGA_CLUSTER, vedgaCore).catch(() => {});
+        await ep1.read(VEDGA_CLUSTER, vedgaDiag).catch(() => {});
+        await ep1.read(VEDGA_CLUSTER, vedgaCal).catch(() => {});
+        await ep2.read(VEDGA_CLUSTER, vedgaCore).catch(() => {});
+
+        // Sensor clusters (0x0403 / 0x0402): initial values, 0x8000 = absent.
+        await ep1.read('msPressureMeasurement', ['measuredValue']).catch(() => {});
+        await ep1.read('msTemperatureMeasurement', ['measuredValue']).catch(() => {});
+        await ep2.read('msPressureMeasurement', ['measuredValue']).catch(() => {});
+        await ep2.read('msTemperatureMeasurement', ['measuredValue']).catch(() => {});
 
         await ep1.configureReporting('genPowerCfg', [
             {attribute: 'batteryPercentageRemaining', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 2},
