@@ -248,8 +248,10 @@ const definition = {
      * v7: split custom-cluster reads (one 15-attr read overflows the ZCL frame).
      * v8: same split reads on EP2 (diag/cal groups were EP1-only).
      * v9: temp_scale attribute (0xFC00/0x0011) for the temperature calibration.
-     * v10: configure reporting for msPressureMeasurement/msTemperatureMeasurement. */
-    version: '10',
+     * v10: configure reporting for msPressureMeasurement/msTemperatureMeasurement.
+     * v11: configure reporting for the custom battery_mv/radio_active/sensor_status
+     *      (device-side reporting_info_find+update is not authoritative). */
+    version: '11',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -357,6 +359,13 @@ const definition = {
         await ep2.read('msPressureMeasurement', ['measuredValue']).catch(() => {});
         await ep2.read('msTemperatureMeasurement', ['measuredValue']).catch(() => {});
 
+        // battery_mv is a custom-cluster attribute: configure its reporting too,
+        // otherwise the device only sends it on demand (BOOT/configure).
+        await ep1.configureReporting(VEDGA_CLUSTER, [
+            {attribute: {ID: ATTR.batteryMv, type: Zcl.DataType.UINT16}, minimumReportInterval: 60, maximumReportInterval: 900, reportableChange: 5},
+            {attribute: {ID: ATTR.radioActive, type: Zcl.DataType.UINT16}, minimumReportInterval: 300, maximumReportInterval: 3600, reportableChange: 10},
+        ]).catch(() => {});
+
         await ep1.configureReporting('genPowerCfg', [
             {attribute: 'batteryPercentageRemaining', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 2},
             {attribute: 'batteryVoltage', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 1},
@@ -380,6 +389,7 @@ const definition = {
 
             await ep.configureReporting(VEDGA_CLUSTER, [
                 {attribute: {ID: ATTR.pulseCount, type: Zcl.DataType.UINT32}, minimumReportInterval: 1, maximumReportInterval: 3600, reportableChange: 1},
+                {attribute: {ID: ATTR.sensorStatus, type: Zcl.DataType.UINT8}, minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 1},
             ]).catch(() => {});
         }
     },

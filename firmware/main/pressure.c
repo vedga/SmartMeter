@@ -359,6 +359,8 @@ static void sensor_poll(sensor_t *s)
     esp_zigbee_lock_release();
 }
 
+static void reporting_probe(uint8_t ep, const uint16_t cluster, uint16_t attr, const char *what);
+
 static void pressure_task(void *arg)
 {
     (void)arg;
@@ -367,6 +369,15 @@ static void pressure_task(void *arg)
     for (int i = 0; i < 2; i++) {
         publish_calibration(&s_sensors[i]);
     }
+
+    /* TEMP DIAGNOSTIC (remove once the reporting mechanism is fixed): which
+     * manufacturer code owns the reporting info of these attributes? */
+    reporting_probe(VEDGA_EP_METER1, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
+                    EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, "pressure");
+    reporting_probe(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_SENSOR_STATUS, "sensor_status");
+    reporting_probe(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_BATTERY_MV, "battery_mv");
+    reporting_probe(VEDGA_EP_METER1, EZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+                    EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, "battery_voltage");
 
     uint32_t cycles = 0;
     for (;;) {
@@ -465,11 +476,6 @@ static void reporting_probe(uint8_t ep, uint16_t cluster, uint16_t attr, const c
 
 void pressure_setup_reporting(void)
 {
-    reporting_probe(VEDGA_EP_METER1, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
-                    EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, "pressure");
-    reporting_probe(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_SENSOR_STATUS, "sensor_status");
-    reporting_probe(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_BATTERY_MV, "battery_mv");
-
     for (int i = 0; i < 2; i++) {
         const sensor_t *s = &s_sensors[i];
 
