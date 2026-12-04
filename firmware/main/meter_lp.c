@@ -53,27 +53,21 @@ esp_err_t meter_lp_init(uint16_t debounce_ms)
      * core re-enables it for its own context at startup.
      */
     for (int i = 0; i < 2; i++) {
+        /*
+         * Release any latched RTC IO hold BEFORE touching the pad.
+         * rtc_gpio_hold_en() latches the pad configuration in the RTC domain,
+         * which survives CPU and JTAG resets: after a crash or an older
+         * firmware the reed pin can come up frozen with a stale (e.g. with no
+         * pull-up) configuration, and every later init silently has no effect
+         * (bench symptom: no bias on GPIO0/1, reeds dead, multimeter shows
+         * floating input). hold_dis is the paired release call - always run it.
+         */
+        ESP_RETURN_ON_ERROR(rtc_gpio_hold_dis(pins[i]), TAG, "hold_dis(%d)", pins[i]);
         ESP_RETURN_ON_ERROR(rtc_gpio_init(pins[i]), TAG, "rtc_gpio_init(%d)", pins[i]);
         ESP_RETURN_ON_ERROR(rtc_gpio_set_direction(pins[i], RTC_GPIO_MODE_INPUT_ONLY), TAG, "direction(%d)", pins[i]);
         ESP_RETURN_ON_ERROR(rtc_gpio_pulldown_dis(pins[i]), TAG, "pulldown(%d)", pins[i]);
         ESP_RETURN_ON_ERROR(rtc_gpio_pullup_en(pins[i]), TAG, "pullup(%d)", pins[i]);
 
-        /*
-         * CRITICAL: keep the reed pads biased during HP light sleep.
-         * esp_sleep_config_gpio_isolate() (armed by CONFIG_PM_SLP_DISABLE_GPIO
-         * / CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND) isolates ALL pads from
-         * GPIO_NUM_0 up, including these LP pins: in the sleep state the pads
-         * have no pull-up, so the reed lines floated while the HP core slept
-         * and the LP core counted hundreds of phantom litres from noise (each
-         * noise edge woke it, and a floating line stays "low" across the whole
-         * debounce window). Overriding the sleep configuration for exactly
-         * these two pins restores the bias - then the HP core sleeps and the
-         * counting stays exact.
-         */
-        ESP_RETURN_ON_ERROR(gpio_sleep_set_direction(pins[i], GPIO_MODE_INPUT), TAG,
-                            "sleep direction(%d)", pins[i]);
-        ESP_RETURN_ON_ERROR(gpio_sleep_set_pull_mode(pins[i], GPIO_PULLUP_ONLY), TAG,
-                            "sleep pullup(%d)", pins[i]);
     }
 
     ESP_RETURN_ON_ERROR(ulp_lp_core_load_binary(ulp_meter_bin_start,
@@ -126,6 +120,14 @@ esp_err_t meter_lp_init(uint16_t debounce_ms)
 
     ESP_LOGI(TAG, "LP core pulse counter started (debounce %u ms)", (unsigned)debounce_ms);
     return ESP_OK;
+}
+
+void meter_lp_diag(void)
+{
+    ESP_LOGI(TAG, "lp: boot=0x%lx wakes=%lu pulses=%lu/%lu state=%lu/%lu",
+             (unsigned long)ulp_boot_flag, (unsigned long)ulp_wake_count,
+             (unsigned long)ulp_pulse0, (unsigned long)ulp_pulse1,
+             (unsigned long)ulp_state0, (unsigned long)ulp_state1);
 }
 
 void meter_lp_poll(uint32_t delta[2])

@@ -637,6 +637,10 @@ static void meter_task(void *arg)
          * pulses here and turn each one into a litre + ZCL update. Deltas
          * are read every 100 ms; the LP counters keep growing meanwhile, so
          * no pulse is lost, only the z2m latency is up to one poll. */
+        static int lp_diag_ticks;
+        if (++lp_diag_ticks % 600 == 0) {
+            meter_lp_diag(); /* LP liveness diagnostic: once a minute */
+        }
         uint32_t delta[METER_COUNT];
         meter_lp_poll(delta);
         for (int i = 0; i < METER_COUNT; i++) {
@@ -702,6 +706,17 @@ esp_err_t meter_init(void)
     ESP_RETURN_ON_FALSE(s_lock, ESP_ERR_NO_MEM, TAG, "Failed to create mutex");
 
     meter_load();
+
+    /*
+     * Start the LP-core pulse counter: configure the reed pads for RTC use,
+     * load the embedded LP binary and start the LP core with its wake sources.
+     * This call was accidentally dropped by the "LP is the only backend"
+     * refactor (commit 390e54c): the counter kept working for a while only
+     * because the LP core was still running the binary loaded by an older
+     * firmware - it survives HP resets, until the first event that resets the
+     * LP domain. Never remove it.
+     */
+    ESP_RETURN_ON_ERROR(meter_lp_init(s_meters[0].debounce_ms), TAG, "LP pulse counter init");
 
     return ESP_OK;
 }

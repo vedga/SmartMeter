@@ -46,6 +46,9 @@ esp_err_t meter_lp_init(uint16_t debounce_ms);
  */
 void meter_lp_poll(uint32_t delta[2]);
 
+/** Log the LP core liveness counters (once a minute from the meter task). */
+void meter_lp_diag(void);
+
 #ifdef __cplusplus
 }
 #endif
