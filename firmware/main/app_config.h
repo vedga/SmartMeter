@@ -119,12 +119,13 @@ enum {
     VEDGA_ATTR_BATTERY_MV         = 0x0009, /* uint16, read-only (reported): pack voltage, mV */
     /* Pressure/temperature sensors (JHM1200, one per pipe) */
     VEDGA_ATTR_PRESSURE_RAW       = 0x000A, /* int32, read-only: raw 24-bit pressure from the sensor */
-    VEDGA_ATTR_TEMP_RAW           = 0x000B, /* int16, read-only: raw temperature from the sensor */
+    VEDGA_ATTR_TEMP_RAW           = 0x000B, /* uint16, read-only: raw temperature from the sensor */
     VEDGA_ATTR_PRESSURE_ZERO_RAW  = 0x000C, /* int32, read/write + persist: raw at 0 bar */
     VEDGA_ATTR_PRESSURE_REF_RAW   = 0x000D, /* int32, read/write + persist: raw at the reference pressure */
     VEDGA_ATTR_PRESSURE_REF_MBAR  = 0x000E, /* uint16, read/write + persist: reference pressure, mbar (0.001 bar) */
     VEDGA_ATTR_TEMP_OFFSET        = 0x000F, /* int16, read/write + persist: temperature offset, 0.01 C */
     VEDGA_ATTR_SENSOR_STATUS      = 0x0010, /* uint8, read + report: bit0 present, bit1 read error, bit2 bus error */
+    VEDGA_ATTR_TEMP_SCALE         = 0x0011, /* int16, read/write + persist: temperature scale, per-mille */
 };
 
 /* ------------------------------------------------------------------------- */

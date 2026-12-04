@@ -27,11 +27,22 @@ static const char *TAG = "pressure";
 #define SENSOR_CMD_CONVERT   0xAC
 #define SENSOR_BUSY_BIT      0x20
 
-/* Default (uncalibrated) mapping: raw 0..0xFFFFFF -> 0..10 bar. Keeps the
- * reported value in a plausible range until the two-point calibration is
- * written on site. */
+/* Default mapping from the manufacturer's example for the 0..1 MPa (10 bar)
+ * module: pressure_Pa = raw/2^24 * (CAL_H - CAL_L) + CAL_L with
+ * CAL_L = -125000 Pa, CAL_H = 1125000 Pa. Expressed as our two-point form:
+ *   raw 0x199999 (10% of scale) = 0 bar, raw 0xFFFFFF = 11.25 bar.
+ * Replaced by the on-site two-point calibration. */
+#define CAL_ZERO_RAW_DEFAULT 0x00199999
 #define CAL_REF_RAW_DEFAULT  0x00FFFFFF
-#define CAL_REF_MBAR_DEFAULT 10000 /* 0.001 bar units = 10 bar */
+#define CAL_REF_MBAR_DEFAULT 11250 /* 0.001 bar units = 11.25 bar */
+
+/* Temperature: the factory formula T = raw/2^16 * 190 - 40 gives ~77 C at room
+ * temperature on these modules, so it needs a linear correction. Defaults are
+ * an empirical fit for the KY-3V3/JHM1200 family (raw/2^16 * -226.8 + 157.8),
+ * expressed as scale/offset on the factory formula. Verify with a reference
+ * thermometer and adjust TempScale/TempOffset over Zigbee. */
+#define TEMP_SCALE_DEFAULT  (-1194) /* per-mille */
+#define TEMP_OFFSET_DEFAULT 11006   /* 0.01 C */
 
 typedef struct {
     uint8_t ep;   /* Zigbee endpoint (1 = cold, 2 = hot) */
@@ -49,15 +60,17 @@ typedef struct {
     uint8_t fail_count; /* consecutive read failures while present */
 
     int32_t raw_p; /* last raw 24-bit pressure */
-    int16_t raw_t; /* last raw temperature */
+    uint16_t raw_t; /* last raw temperature (unsigned per datasheet) */
 
     /* Two-point calibration: mbar = (raw - zero) * ref_mbar / (ref - zero) */
     int32_t  cal_zero;
     int32_t  cal_ref;
     uint16_t cal_ref_mbar;
     int16_t  temp_offset; /* 0.01 C */
+    int16_t  temp_scale;  /* per-mille, applied to the base conversion */
 
     bool published_invalid;
+    bool logged_raw; /* one-time dump of the first frame (bench diagnostics) */
 } sensor_t;
 
 /* Cold line: LP-I2C (the ONLY port whose pins are fixed in silicon: 6/7).
@@ -82,10 +95,11 @@ static const char *key_prefix(int index)
 
 static void cal_load(sensor_t *s, int index)
 {
-    s->cal_zero     = 0;
+    s->cal_zero     = CAL_ZERO_RAW_DEFAULT;
     s->cal_ref      = CAL_REF_RAW_DEFAULT;
     s->cal_ref_mbar = CAL_REF_MBAR_DEFAULT;
-    s->temp_offset  = 0;
+    s->temp_offset  = TEMP_OFFSET_DEFAULT;
+    s->temp_scale   = TEMP_SCALE_DEFAULT;
 
     nvs_handle_t handle;
     if (nvs_open("vedga", NVS_READONLY, &handle) != ESP_OK) {
@@ -114,6 +128,10 @@ static void cal_load(sensor_t *s, int index)
     if (nvs_get_i16(handle, key, &i16) == ESP_OK) {
         s->temp_offset = i16;
     }
+    snprintf(key, sizeof(key), "%s_tscl", p);
+    if (nvs_get_i16(handle, key, &i16) == ESP_OK && i16 != 0) {
+        s->temp_scale = i16;
+    }
     nvs_close(handle);
 }
 
@@ -134,6 +152,8 @@ static void cal_store(sensor_t *s, int index)
     nvs_set_u16(handle, key, s->cal_ref_mbar);
     snprintf(key, sizeof(key), "%s_toff", p);
     nvs_set_i16(handle, key, s->temp_offset);
+    snprintf(key, sizeof(key), "%s_tscl", p);
+    nvs_set_i16(handle, key, s->temp_scale);
     nvs_commit(handle);
     nvs_close(handle);
 }
@@ -178,6 +198,7 @@ static void publish_calibration(sensor_t *s)
     publish_custom(s->ep, VEDGA_ATTR_PRESSURE_REF_RAW, &s->cal_ref);
     publish_custom(s->ep, VEDGA_ATTR_PRESSURE_REF_MBAR, &s->cal_ref_mbar);
     publish_custom(s->ep, VEDGA_ATTR_TEMP_OFFSET, &s->temp_offset);
+    publish_custom(s->ep, VEDGA_ATTR_TEMP_SCALE, &s->temp_scale);
     esp_zigbee_lock_release();
 }
 
@@ -213,22 +234,53 @@ static esp_err_t sensor_read(sensor_t *s)
     if (err != ESP_OK) {
         return err; /* NACK -> sensor absent or unplugged */
     }
-    vTaskDelay(pdMS_TO_TICKS(10)); /* conversion time */
+    vTaskDelay(pdMS_TO_TICKS(8)); /* conversion time (datasheet: >= 8 ms) */
 
-    uint8_t buf[6] = {0};
-    for (int attempt = 0; attempt < 6; attempt++) {
-        err = i2c_master_receive(s->dev, buf, sizeof(buf), 50);
+    /* Poll the BUSY bit by reading ONE status byte: while the conversion runs
+     * the sensor does not serve the 6-byte payload (reading it times out). */
+    uint8_t status = 0;
+    uint8_t seen[6] = {0};
+    int     nseen   = 0;
+    bool    ready   = false;
+    for (int attempt = 0; attempt < 100; attempt++) {
+        err = i2c_master_receive(s->dev, &status, 1, 50);
         if (err != ESP_OK) {
+            ESP_LOGW(TAG, "%s status read failed: %s", s->name, esp_err_to_name(err));
             return err;
         }
-        if ((buf[0] & SENSOR_BUSY_BIT) == 0) {
-            s->raw_p = ((int32_t)buf[1] << 16) | ((int32_t)buf[2] << 8) | (int32_t)buf[3];
-            s->raw_t = (int16_t)(((uint16_t)buf[4] << 8) | (uint16_t)buf[5]);
-            return ESP_OK;
+        if (nseen < (int)sizeof(seen)) {
+            seen[nseen++] = status;
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        if ((status & SENSOR_BUSY_BIT) == 0) {
+            ready = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
-    return ESP_ERR_TIMEOUT;
+    if (!ready) {
+        ESP_LOGW(TAG, "%s busy poll: %02x %02x %02x %02x %02x %02x", s->name,
+                 seen[0], seen[1], seen[2], seen[3], seen[4], seen[5]);
+        /* Diagnostic: try the payload anyway to see what the device serves. */
+        uint8_t frame[6] = {0};
+        esp_err_t ferr   = i2c_master_receive(s->dev, frame, sizeof(frame), 50);
+        ESP_LOGW(TAG, "%s payload probe: err=%s bytes=%02x %02x %02x %02x %02x %02x", s->name,
+                 esp_err_to_name(ferr), frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    uint8_t buf[6] = {0};
+    err = i2c_master_receive(s->dev, buf, sizeof(buf), 50);
+    if (err != ESP_OK) {
+        return err;
+    }
+    s->raw_p = ((int32_t)buf[1] << 16) | ((int32_t)buf[2] << 8) | (int32_t)buf[3];
+    s->raw_t = (uint16_t)(((uint16_t)buf[4] << 8) | (uint16_t)buf[5]);
+    if (!s->logged_raw) {
+        s->logged_raw = true;
+        ESP_LOGI(TAG, "%s sensor first frame: %02x %02x %02x %02x %02x %02x -> raw_p=%ld raw_t=%u", s->name,
+                 buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], (long)s->raw_p, (unsigned)s->raw_t);
+    }
+    return ESP_OK;
 }
 
 static int16_t raw_to_pressure_mbar(const sensor_t *s)
@@ -287,7 +339,14 @@ static void sensor_poll(sensor_t *s)
     s->published_invalid = false;
 
     int16_t mbar = raw_to_pressure_mbar(s);
-    int16_t temp = (int16_t)(s->raw_t + s->temp_offset);
+    /* Factory formula (0.01 C) followed by the linear calibration. */
+    int32_t temp = ((int32_t)s->raw_t * 19000) / 65536 - 4000;
+    temp = (temp * s->temp_scale) / 1000 + s->temp_offset;
+    if (temp > INT16_MAX) {
+        temp = INT16_MAX;
+    } else if (temp < INT16_MIN) {
+        temp = INT16_MIN;
+    }
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
     publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
@@ -446,6 +505,12 @@ bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
             int16_t v = *(int16_t *)new_value;
             if (v == s->temp_offset) return true;
             s->temp_offset = v;
+        } break;
+        case VEDGA_ATTR_TEMP_SCALE: {
+            int16_t v = *(int16_t *)new_value;
+            if (v == s->temp_scale) return true;
+            if (v == 0) return true; /* never a valid scale */
+            s->temp_scale = v;
         } break;
         default:
             return false;

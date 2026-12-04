@@ -385,11 +385,12 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     uint16_t battery_mv = 0; /* updated by battery.c via ezb_zcl_set_attr_value */
     uint16_t radio_active = 0; /* permille, updated by battery.c from sleep_mgr */
     int32_t  press_raw = 0;   /* updated by pressure.c */
-    int16_t  temp_raw = 0;
+    uint16_t temp_raw = 0;
     int32_t  press_zero = 0;   /* calibration, loaded from NVS by pressure.c */
     int32_t  press_ref = 0;
     uint16_t press_ref_mbar = 0;
     int16_t  temp_offset = 0;
+    int16_t  temp_scale = 1000; /* per-mille */
     uint8_t  sensor_status = 0;
 
     struct {
@@ -409,12 +410,13 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
         {VEDGA_ATTR_RADIO_ACTIVE,       EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &radio_active},
         {VEDGA_ATTR_BATTERY_MV,         EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv},
         {VEDGA_ATTR_PRESSURE_RAW,       EZB_ZCL_ATTR_TYPE_INT32,  EZB_ZCL_ATTR_ACCESS_READ,                               &press_raw},
-        {VEDGA_ATTR_TEMP_RAW,           EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_READ,                               &temp_raw},
+        {VEDGA_ATTR_TEMP_RAW,           EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ,                               &temp_raw},
         {VEDGA_ATTR_PRESSURE_ZERO_RAW,  EZB_ZCL_ATTR_TYPE_INT32,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &press_zero},
         {VEDGA_ATTR_PRESSURE_REF_RAW,   EZB_ZCL_ATTR_TYPE_INT32,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &press_ref},
         {VEDGA_ATTR_PRESSURE_REF_MBAR,  EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &press_ref_mbar},
         {VEDGA_ATTR_TEMP_OFFSET,        EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &temp_offset},
         {VEDGA_ATTR_SENSOR_STATUS,      EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &sensor_status},
+        {VEDGA_ATTR_TEMP_SCALE,         EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &temp_scale},
     };
 
     for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {

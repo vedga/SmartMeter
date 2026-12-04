@@ -42,6 +42,7 @@ const ATTR = {
     pressureRefMbar: 0x000e,
     tempOffset: 0x000f,
     sensorStatus: 0x0010,
+    tempScale: 0x0011,
 };
 
 // Basic cluster HWVersion -> board variant (interview reads genBasic 0-7,
@@ -173,6 +174,9 @@ const fzVedgaCustom = {
         if (data[ATTR.tempOffset] !== undefined) {
             result[`temp_offset_${ep}`] = Number(data[ATTR.tempOffset]) / 100;
         }
+        if (data[ATTR.tempScale] !== undefined) {
+            result[`temp_scale_${ep}`] = Number(data[ATTR.tempScale]);
+        }
         if (data[ATTR.pulseCount] !== undefined) {
             result[`pulses_${ep}`] = Number(data[ATTR.pulseCount]);
         }
@@ -191,7 +195,7 @@ const fzVedgaCustom = {
 
 const tzVedgaCustom = {
     key: ['leak_after_hours', 'flow_window', 'base', 'leak_ack',
-          'pressure_zero_raw', 'pressure_ref_raw', 'pressure_ref_mbar', 'temp_offset'],
+          'pressure_zero_raw', 'pressure_ref_raw', 'pressure_ref_mbar', 'temp_offset', 'temp_scale'],
     convertSet: async (entity, key, value, meta) => {
         if (key.startsWith('leak_after_hours')) {
             const minutes = Math.max(0, Math.round(Number(value) * 60));
@@ -212,6 +216,8 @@ const tzVedgaCustom = {
             await writeCustom(entity, ATTR.pressureRefMbar, Math.round(Number(value)), Zcl.DataType.UINT16);
         } else if (key.startsWith('temp_offset')) {
             await writeCustom(entity, ATTR.tempOffset, Math.round(Number(value) * 100), Zcl.DataType.INT16);
+        } else if (key.startsWith('temp_scale')) {
+            await writeCustom(entity, ATTR.tempScale, Math.round(Number(value)), Zcl.DataType.INT16);
         }
         return {state: {[key]: value}};
     },
@@ -240,8 +246,9 @@ const definition = {
      * v5: radio_active_permille diagnostic (0xFC00/0x0008).
      * v6: pressure/temperature sensors (0x0403/0x0402 + calibration attrs).
      * v7: split custom-cluster reads (one 15-attr read overflows the ZCL frame).
-     * v8: same split reads on EP2 (diag/cal groups were EP1-only). */
-    version: '8',
+     * v8: same split reads on EP2 (diag/cal groups were EP1-only).
+     * v9: temp_scale attribute (0xFC00/0x0011) for the temperature calibration. */
+    version: '9',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -286,6 +293,10 @@ const definition = {
             .withDescription('Sensor 1: temperature offset'),
         e.numeric('temp_offset_2', ea.ALL).withCategory('config').withUnit('°C')
             .withDescription('Sensor 2: temperature offset'),
+        e.numeric('temp_scale_1', ea.ALL).withCategory('config')
+            .withDescription('Sensor 1: temperature scale, per-mille (1000 = 1.000)'),
+        e.numeric('temp_scale_2', ea.ALL).withCategory('config')
+            .withDescription('Sensor 2: temperature scale, per-mille (1000 = 1.000)'),
         e.numeric('flow_2', ea.STATE).withUnit('L/h').withDescription('Meter 2 instantaneous flow'),
         e.binary('leak_1', ea.STATE, true, false).withDescription('Meter 1 continuous-flow (leak) alarm'),
         e.binary('leak_2', ea.STATE, true, false).withDescription('Meter 2 continuous-flow (leak) alarm'),
@@ -330,7 +341,8 @@ const definition = {
             ATTR.baseVolumeMl];
         const vedgaDiag = [ATTR.boardType, ATTR.radioActive, ATTR.batteryMv, ATTR.sensorStatus,
             ATTR.pressureRaw, ATTR.tempRaw];
-        const vedgaCal = [ATTR.pressureZeroRaw, ATTR.pressureRefRaw, ATTR.pressureRefMbar, ATTR.tempOffset];
+        const vedgaCal = [ATTR.pressureZeroRaw, ATTR.pressureRefRaw, ATTR.pressureRefMbar, ATTR.tempOffset,
+            ATTR.tempScale];
 
         for (const ep of [ep1, ep2]) {
             await ep.read(VEDGA_CLUSTER, vedgaCore).catch(() => {});
