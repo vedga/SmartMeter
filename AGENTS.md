@@ -568,7 +568,7 @@ OTA Upgrade `0x0019` — **client** на EP1.
 | ModelIdentifier | `Vedga Smart Meter` |
 | DateCode | `20261126` |
 | PowerSource | Battery (`0x03`) |
-| SWBuildID | `0.12.5` (из `VEDGA_FW_VERSION`, версия релиза) |
+| SWBuildID | `0.13.0` (из `VEDGA_FW_VERSION`, версия релиза) |
 | LocationDescription | `0x0010`, строка ≤16 байт, read/write, persist в NVS (`m1_loc`/`m2_loc`) |
 
 > `ModelIdentifier` должен **точно** совпадать с `zigbeeModel` в конвертере z2m.
@@ -673,7 +673,7 @@ read-only, читаются конвертером при configure и репо�
 | Кластер | OTA Upgrade `0x0019`, client, EP1 |
 | Manufacturer code | `0x1234` (временно) |
 | Image type | DevKitC `0x0001` / **Super Mini `0x0002`** (per board, из `main/boards/`) |
-| File version | `0x0C050000` (текущая 0.12.5; повышать при каждом релизе, общий для плат) |
+| File version | `0x0D000000` (текущая 0.13.0; повышать при каждом релизе, общий для плат) |
 | Разделы | `factory`, `ota_0`, `ota_1` |
 | Block size (client max) | 223 байта (`ezb_zcl_ota_upgrade_set_download_block_size`) |
 | z2m block size | 50 байт (проверено; 100 байт приводят к abort) |
@@ -762,15 +762,15 @@ re-configure.
   вернулось на `ota_0` (v2). Для установки исправленной v3 — flash по USB +
   `erase_region 0xf000 0x2000` (otadata), чтобы загрузиться с `factory`;
   NVS/сеть при этом сохраняются.
- - Текущее состояние: в репозитории **0.12.5 (`0x0C050000`)**, сборки под обе
-   платы. **Super Mini**: 0.12.5 прошита по JTAG в `factory` (otadata стёрт,
-   работает из factory; в `ota_0` — 0.12.1 как fallback).
-   **DevKitC** — 0.10.2 в `ota_0`
-  (VALID, в сети; OTA end-to-end проверена ранее), в `factory` — 0.10.1
-  (fallback), в `ota_1` — мусор 0.9.3; при обновлении на 0.12.2 image type
-  `0x0001` сохраняется. OTA-клиент:
-  `set_download_retry(ep, 60, 5000)` (до 5 минут без блоков, повтор запроса
-  через 5 с).
+ - Текущее состояние: в репозитории **0.13.0 (`0x0D000000`)**, сборки под обе
+   платы, счётчик импульсов — на LP-ядре (см. раздел 6.1).
+   **Релиз 0.13.0 идёт на объект с периодом опроса датчиков 2 с** (на объекте
+   есть внешнее питание); следующим OTA-обновлением (`0.13.1`,
+   `0x0D010000`) период возвращается к 60 с — по плану через несколько дней
+   после установки (это же будет живая проверка OTA на новой прошивке).
+   Период задаётся `VEDGA_PRESSURE_PERIOD_S` в `main/app_config.h`.
+   OTA-клиент: `set_download_retry(ep, 60, 5000)` (до 5 минут без блоков,
+   повтор запроса через 5 с).
 - Наблюдение по сети: во время OTA поток блоков периодически пропадает на
   минуты (z2m затем пишет `timeout after 150000ms`). Поднимайте
   `image_block_request_timeout` до 600000 и оставляйте 50 байт / 50 мс.
