@@ -1243,7 +1243,6 @@ Namespace `vedga` — только счётчики и настройки. По�
 |---|---|---|---|
 | `meter.c` `meter_persist_locked` | `m{1,2}_cnt/base/ppl/deb/leak/win/lflag` | `meter` | дебаунс: 5 с после импульса / 60 с при потоке; leak-latch — сразу |
 | `main.c` `location_persist` | `m{1,2}_loc` | `ctrl` (через `CTRL_SAVE_LOCATION`) | запись LocationDescription из z2m |
-
 | `pressure.c` `pressure_persist_dirty` | `p{1,2}_zero/refraw/refmbar/toff` | `pressure` (task notification) | запись калибровки из z2m |
 | `meter.c` `meter_erase_nvs` | `erase_all` | `ctrl` | factory reset |
 
