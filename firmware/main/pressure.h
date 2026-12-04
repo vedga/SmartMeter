@@ -38,8 +38,31 @@ extern "C" {
 #define VEDGA_SENSOR_READ_ERR 0x02 /* last read failed */
 #define VEDGA_SENSOR_BUS_ERR  0x04 /* the I2C bus could not be created */
 
-/** Configure both bit-banged buses. Never fails because of a missing sensor. */
-esp_err_t pressure_init(void);
+/** Values of one sensor, seeded into the ZCL attribute table at cluster
+ *  creation (so the coordinator sees real data on its very first read). */
+typedef struct {
+    bool     present;
+    uint8_t  status;
+    int32_t  raw_p;
+    uint16_t raw_t;
+    int16_t  mbar;
+    int16_t  temp;  /* 0.01 C */
+    /* calibration */
+    int32_t  cal_zero;
+    int32_t  cal_ref;
+    uint16_t cal_ref_mbar;
+    int16_t  temp_offset;
+    int16_t  temp_scale;
+} pressure_values_t;
+
+/** Create the I2C buses, load the calibration from NVS and take a first
+ *  reading. MUST be called before the ZCL clusters are created, so their
+ *  initial attribute values are the real ones. Never fails because of a
+ *  missing sensor. */
+esp_err_t pressure_preload(void);
+
+/** Snapshot of one sensor (index 0 = cold/EP1, 1 = hot/EP2). */
+const pressure_values_t *pressure_values(uint8_t index);
 
 /** Load calibration from NVS and start the sampling task. */
 esp_err_t pressure_start(void);

@@ -71,7 +71,13 @@ typedef struct {
 
     bool published_invalid;
     bool logged_raw; /* one-time dump of the first frame (bench diagnostics) */
+
+    pressure_values_t snap; /* public snapshot (seeded into the clusters) */
 } sensor_t;
+
+/* Factory formula (0.01 C) + linear calibration (scale in per-mille). */
+static int16_t temp_from_raw(const sensor_t *s);
+static void    snapshot_update(sensor_t *s, bool present);
 
 /* Cold line: LP-I2C (the ONLY port whose pins are fixed in silicon: 6/7).
  * Hot line: HP-I2C (any pins, via the GPIO matrix). */
@@ -191,17 +197,6 @@ static void publish_custom(uint8_t ep, uint16_t attr, const void *value)
                            value, false);
 }
 
-static void publish_calibration(sensor_t *s)
-{
-    esp_zigbee_lock_acquire(portMAX_DELAY);
-    publish_custom(s->ep, VEDGA_ATTR_PRESSURE_ZERO_RAW, &s->cal_zero);
-    publish_custom(s->ep, VEDGA_ATTR_PRESSURE_REF_RAW, &s->cal_ref);
-    publish_custom(s->ep, VEDGA_ATTR_PRESSURE_REF_MBAR, &s->cal_ref_mbar);
-    publish_custom(s->ep, VEDGA_ATTR_TEMP_OFFSET, &s->temp_offset);
-    publish_custom(s->ep, VEDGA_ATTR_TEMP_SCALE, &s->temp_scale);
-    esp_zigbee_lock_release();
-}
-
 /* Marks the sensor as invalid for the coordinator (ZCL "invalid value"). */
 static void publish_invalid(sensor_t *s)
 {
@@ -303,6 +298,18 @@ static bool sensor_probe(sensor_t *s)
     return s->bus && (i2c_master_probe(s->bus, SENSOR_I2C_ADDR, 50) == ESP_OK);
 }
 
+static int16_t temp_from_raw(const sensor_t *s)
+{
+    int32_t temp = ((int32_t)s->raw_t * 19000) / 65536 - 4000;
+    temp = (temp * s->temp_scale) / 1000 + s->temp_offset;
+    if (temp > INT16_MAX) {
+        temp = INT16_MAX;
+    } else if (temp < INT16_MIN) {
+        temp = INT16_MIN;
+    }
+    return (int16_t)temp;
+}
+
 static void sensor_poll(sensor_t *s)
 {
     /* Presence is checked every cycle: sensors may be connected or removed
@@ -339,14 +346,8 @@ static void sensor_poll(sensor_t *s)
     s->published_invalid = false;
 
     int16_t mbar = raw_to_pressure_mbar(s);
-    /* Factory formula (0.01 C) followed by the linear calibration. */
-    int32_t temp = ((int32_t)s->raw_t * 19000) / 65536 - 4000;
-    temp = (temp * s->temp_scale) / 1000 + s->temp_offset;
-    if (temp > INT16_MAX) {
-        temp = INT16_MAX;
-    } else if (temp < INT16_MIN) {
-        temp = INT16_MIN;
-    }
+    int16_t temp = temp_from_raw(s);
+    snapshot_update(s, true);
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
     publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
@@ -365,10 +366,6 @@ static void pressure_task(void *arg)
 {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(8000)); /* let the network settle first */
-
-    for (int i = 0; i < 2; i++) {
-        publish_calibration(&s_sensors[i]);
-    }
 
     /* TEMP DIAGNOSTIC (remove once the reporting mechanism is fixed): which
      * manufacturer code owns the reporting info of these attributes? */
@@ -431,7 +428,7 @@ static esp_err_t bus_create(sensor_t *s)
     return ESP_OK;
 }
 
-esp_err_t pressure_init(void)
+esp_err_t pressure_preload(void)
 {
     for (int i = 0; i < 2; i++) {
         sensor_t *s = &s_sensors[i];
@@ -446,10 +443,50 @@ esp_err_t pressure_init(void)
         /* Presence is dynamic; probe once here only to log the initial state. */
         s->present = sensor_probe(s);
         s->status  = s->present ? VEDGA_SENSOR_PRESENT : 0;
+        if (s->present && sensor_read(s) == ESP_OK) {
+            s->snap.mbar = raw_to_pressure_mbar(s);
+            s->snap.temp = temp_from_raw(s);
+        } else if (s->present) {
+            s->status |= VEDGA_SENSOR_READ_ERR;
+        }
         ESP_LOGI(TAG, "%s sensor at 0x%02x: %s", s->name, SENSOR_I2C_ADDR,
                  s->present ? "connected" : "not connected (monitoring)");
     }
+
+    for (int i = 0; i < 2; i++) {
+        sensor_t *s = &s_sensors[i];
+        s->snap.present     = s->present;
+        s->snap.status      = s->status;
+        s->snap.raw_p       = s->raw_p;
+        s->snap.raw_t       = s->raw_t;
+        s->snap.cal_zero    = s->cal_zero;
+        s->snap.cal_ref     = s->cal_ref;
+        s->snap.cal_ref_mbar = s->cal_ref_mbar;
+        s->snap.temp_offset = s->temp_offset;
+        s->snap.temp_scale  = s->temp_scale;
+    }
     return ESP_OK;
+}
+
+const pressure_values_t *pressure_values(uint8_t index)
+{
+    return index < 2 ? &s_sensors[index].snap : NULL;
+}
+
+/* Snapshot kept in sync for the attribute table / diagnostics. */
+static void snapshot_update(sensor_t *s, bool present)
+{
+    s->snap.present      = present;
+    s->snap.status       = s->status;
+    s->snap.raw_p        = s->raw_p;
+    s->snap.raw_t        = s->raw_t;
+    s->snap.mbar         = present ? raw_to_pressure_mbar(s) : 0;
+    s->snap.temp         = present ? temp_from_raw(s) : 0;
+    s->snap.cal_zero     = s->cal_zero;
+    s->snap.cal_ref      = s->cal_ref;
+    s->snap.cal_ref_mbar = s->cal_ref_mbar;
+    s->snap.temp_offset  = s->temp_offset;
+    s->snap.temp_scale   = s->temp_scale;
 }
 
 esp_err_t pressure_start(void)
@@ -544,6 +581,7 @@ bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
         /* Zigbee callback context: no NVS, no ezb_* publishing here (both
          * would run flash I/O / re-enter the write handler). Just flag it and
          * let the pressure task persist. */
+        snapshot_update(s, s->present);
         s_cal_dirty[i] = true;
         if (s_task) {
             xTaskNotifyGive(s_task);

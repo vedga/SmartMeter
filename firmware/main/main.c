@@ -462,11 +462,12 @@ static void add_power_config_cluster(ezb_af_ep_desc_t ep_desc)
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
 
-static void add_pressure_cluster(ezb_af_ep_desc_t ep_desc)
+static void add_pressure_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
 {
     ezb_zcl_cluster_desc_t desc = ezb_zcl_pressure_measurement_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_SERVER);
 
-    int16_t  measured  = INT16_MIN; /* 0x8000 = invalid until a sensor answers */
+    const pressure_values_t *pv = pressure_values(index);
+    int16_t measured = (pv && pv->present) ? pv->mbar : INT16_MIN; /* 0x8000 = invalid */
     int16_t  min_value = 0;         /* 0 kPa */
     int16_t  max_value = 10000;     /* 1000 kPa = 10 bar */
     uint16_t tolerance = 10;        /* 1 kPa */
@@ -483,11 +484,12 @@ static void add_pressure_cluster(ezb_af_ep_desc_t ep_desc)
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
 
-static void add_temperature_cluster(ezb_af_ep_desc_t ep_desc)
+static void add_temperature_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
 {
     ezb_zcl_cluster_desc_t desc = ezb_zcl_temperature_measurement_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_SERVER);
 
-    int16_t  measured  = INT16_MIN;
+    const pressure_values_t *pv = pressure_values(index);
+    int16_t measured = (pv && pv->present) ? pv->temp : INT16_MIN;
     int16_t  min_value = -4000; /* -40 C */
     int16_t  max_value = 12500; /* +125 C */
     uint16_t tolerance = 50;    /* 0.5 C */
@@ -544,9 +546,9 @@ static esp_err_t add_meter_endpoint(ezb_af_device_desc_t dev_desc, uint8_t ep_id
     ESP_LOGD(TAG, "ep %u: custom", ep_id);
     add_custom_cluster(ep_desc, index);
     ESP_LOGD(TAG, "ep %u: pressure", ep_id);
-    add_pressure_cluster(ep_desc);
+    add_pressure_cluster(ep_desc, index);
     ESP_LOGD(TAG, "ep %u: temperature", ep_id);
-    add_temperature_cluster(ep_desc);
+    add_temperature_cluster(ep_desc, index);
 
     if (device_services) {
         ESP_LOGD(TAG, "ep %u: power config", ep_id);
@@ -758,6 +760,10 @@ static void zigbee_task(void *arg)
     ESP_ERROR_CHECK(esp_zigbee_init(&config));
     ESP_LOGD(TAG, "setup_commissioning");
     ESP_ERROR_CHECK(setup_commissioning());
+    /* Read the sensors and load the calibration BEFORE the clusters are
+     * created: their initial attribute values are then the real ones, so the
+     * coordinator sees correct data on its very first read. */
+    ESP_ERROR_CHECK(pressure_preload());
     ESP_LOGD(TAG, "create_device");
     ESP_ERROR_CHECK(create_device());
     ESP_LOGI(TAG, "device created");
@@ -766,7 +772,6 @@ static void zigbee_task(void *arg)
 
     ESP_ERROR_CHECK(meter_start());
     ESP_ERROR_CHECK(battery_start());
-    ESP_ERROR_CHECK(pressure_init());
     ESP_ERROR_CHECK(pressure_start());
     sleep_mgr_init();
 #if CONFIG_ZB_DEBUG_MODE
