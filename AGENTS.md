@@ -460,9 +460,10 @@ GPIO4/ADC1_CH4 + делитель (TODO, раздел 12), софтово это
 > импульсы от болтающегося провода (10/с) и шторм прерываний (WDT на 6 с). Заменён
 > на уровневый FSM.
 
-**LP-бэкенд (экспериментальный, `VEDGA_METER_SOURCE_LP_CORE`).** Счётчик перенесён
-на LP-ядро (ULP RISC-V): LP считает импульсы независимо от HP (не теряет их при
-флеш-записях HP и в deep sleep), HP только персистит и отчитывается.
+**Счётчик импульсов — на LP-ядре (ULP RISC-V), единственная реализация.**
+LP считает импульсы независимо от HP (не теряет их при флеш-записях HP, переживёт
+deep sleep), HP только персистит и отчитывается. HP-FSM (уровневое прерывание +
+esp_timer) удалена.
 
 - Автомат — **гибридный halt-модель** (главный файл `main/ulp/main.c`): простой —
   оба пина NEGEDGE, LP halted (~0 мкА); LP_IO wake (спад) → кандидат; LP-таймер
@@ -474,11 +475,12 @@ GPIO4/ADC1_CH4 + делитель (TODO, раздел 12), софтово это
   `ulp_lp_core_run` с `wakeup_source = HP_CPU|LP_IO|LP_TIMER`,
   `esp_sleep_enable_ulp_wakeup()`); задача `meter` раз в 100 мс забирает дельту
   `ulp_pulse*` и инкрементит счётчики — NVS/отчёты остаются на HP.
-- **Сборка LP-варианта**: нужен `sdkconfig.defaults.lp_core`
-  (`VEDGA_METER_SOURCE_LP_CORE=y`, `ULP_COPROC_ENABLED`, `ULP_COPROC_TYPE_LP_CORE`,
-  `ULP_COPROC_RESERVE_MEM=8128`) и **двухпроходный** configure (первый генерирует
-  неполный `config/sdkconfig.cmake` — ULP-проект падает на `ulp_lp_core.h`):
-  `idf.py -B build-supermini-lp -D SDKCONFIG=... -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.supermini;sdkconfig.defaults.lp_core" reconfigure build`.
+- **Сборка**: ULP-конфиг теперь в `sdkconfig.defaults` (`ULP_COPROC_ENABLED`,
+  `ULP_COPROC_TYPE_LP_CORE`, `ULP_COPROC_RESERVE_MEM=8128`), обычный
+  `tools/build.sh <board> build` строит LP-прошивку.
+  Эта проблема была, когда ULP-компонент подключался условно (первый configure
+  генерировал `config/sdkconfig.cmake` без ULP-символов); после переноса ULP-конфига
+  в `sdkconfig.defaults` чистая сборка проходит с первого раза.
 - Грабли: `ulp` и `esp_driver_uart` — безусловные `REQUIRES` (в early-expansion
   проходе конфиг ещё не применён, условный REQUIRES теряется); official-пример
   `gpio_intr_pulse_counter` в IDF 5.5.6 не собирается под esp32 по умолчанию

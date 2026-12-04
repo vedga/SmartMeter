@@ -1,23 +1,16 @@
 #include "meter.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "app_config.h"
 #include "pressure.h"
 #include "storage.h"
 
-#if CONFIG_VEDGA_METER_SOURCE_LP_CORE
 #include "meter_lp.h"
-#endif
 
-#include "driver/gpio.h"
-#include "hal/gpio_ll.h"
-#include "soc/gpio_struct.h"
 #include "esp_check.h"
 #include "esp_log.h"
-#include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -36,7 +29,6 @@
 static const char *TAG = "meter";
 
 #define METER_COUNT        2
-#define METER_QUEUE_LEN    32
 #define METER_PERSIST_MS   (60 * 1000)
 #define METER_IDLE_FLUSH_MS 5000
 #define METER_TICK_MS      1000
@@ -49,12 +41,6 @@ typedef struct {
     uint64_t    base_ml;
     uint16_t    pulses_per_liter;
     uint16_t    debounce_ms;
-    /* Light-sleep pulse state machine (meter_gpio_isr / meter_debounce_cb):
-     * stable is the last confirmed level, the one-shot re-checks the line
-     * after debounce_ms before a pulse is accepted. */
-    volatile bool      stable;
-    esp_timer_handle_t deb_timer;
-    volatile bool      timer_armed;
     uint16_t    leak_after_min;
     uint16_t    flow_window_s;
     int64_t     last_edge_us;
@@ -97,7 +83,6 @@ static meter_state_t s_meters[METER_COUNT] = {
     },
 };
 
-static QueueHandle_t     s_queue;
 static SemaphoreHandle_t s_lock;
 
 /* ------------------------------------------------------------------------- */
@@ -311,60 +296,6 @@ static void meter_load(void)
 /* ------------------------------------------------------------------------- */
 /* Pulse handling                                                            */
 /* ------------------------------------------------------------------------- */
-#if CONFIG_VEDGA_METER_SOURCE_HP_FSM
-
-static void meter_debounce_cb(void *arg);
-
-/* Level interrupt: fires when the pin reaches its configured level. The pin is
- * masked here (a level interrupt would re-fire while the line stays active) and
- * the wakeup is re-pointed at the opposite level, so a bounce that returns the
- * line to its old state wakes us out of the debounce sleep instead of costing a
- * busy wait. The one-shot then verifies the settled level in task context. */
-static void IRAM_ATTR meter_gpio_isr(void *arg)
-{
-    uint32_t       index = (uint32_t)arg;
-    meter_state_t *m     = &s_meters[index];
-
-    gpio_ll_intr_disable(&GPIO, m->gpio);
-    int level = gpio_ll_get_level(&GPIO, m->gpio);
-    /* On this target the sleep wakeup level is taken from int_type. */
-    gpio_ll_set_intr_type(&GPIO, m->gpio, level ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
-
-    if (!m->timer_armed) {
-        m->timer_armed = true;
-        esp_timer_start_once(m->deb_timer, (uint64_t)m->debounce_ms * 1000);
-    }
-}
-
-/* Runs in the esp_timer task after the debounce window: only verifies the
- * level and re-arms the pin. Counting/NVS/Zigbee stay in the meter task. */
-static void meter_debounce_cb(void *arg)
-{
-    uint32_t       index = (uint32_t)(uintptr_t)arg;
-    meter_state_t *m     = &s_meters[index];
-
-    m->timer_armed = false;
-
-    int level = gpio_get_level(m->gpio);
-    if (level != (int)m->stable) {
-        m->stable = level != 0;
-        if (level == 0) {
-            /* Confirmed close (1 -> 0): one litre. */
-            uint32_t idx = index;
-            xQueueSend(s_queue, &idx, 0);
-        }
-    }
-
-    /* Interrupt and wakeup always point at the NEXT transition, so a still
-     * closed contact does not keep waking us until it opens. */
-    gpio_int_type_t next = m->stable ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL;
-    gpio_set_intr_type(m->gpio, next);
-    gpio_wakeup_enable(m->gpio, next);
-    gpio_intr_enable(m->gpio);
-}
-
-#endif /* CONFIG_VEDGA_METER_SOURCE_HP_FSM */
-
 static void meter_publish_values(const meter_state_t *m, uint64_t total_ml, uint32_t pulses)
 {
     esp_zigbee_lock_acquire(portMAX_DELAY);
@@ -542,7 +473,6 @@ static void meter_task(void *arg)
     int64_t last_persist = last_tick;
 
     for (;;) {
-#if CONFIG_VEDGA_METER_SOURCE_LP_CORE
         /* The LP core owns the counting; drain the new pulses here. */
         uint32_t delta[METER_COUNT];
         meter_lp_poll(delta);
@@ -552,13 +482,6 @@ static void meter_task(void *arg)
             }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
-#else
-        /* The debounce callback queues an index only for a confirmed close. */
-        uint32_t index;
-        if (xQueueReceive(s_queue, &index, pdMS_TO_TICKS(100)) == pdTRUE && index < METER_COUNT) {
-            meter_on_pulse(index);
-        }
-#endif
 
         int64_t now = esp_timer_get_time();
         if (now - last_tick >= (int64_t)METER_TICK_MS * 1000) {
@@ -603,52 +526,6 @@ esp_err_t meter_init(void)
 
     meter_load();
 
-    s_queue = xQueueCreate(METER_QUEUE_LEN, sizeof(uint32_t));
-    ESP_RETURN_ON_FALSE(s_queue, ESP_ERR_NO_MEM, TAG, "Failed to create queue");
-
-#if CONFIG_VEDGA_METER_SOURCE_HP_FSM
-    gpio_config_t io = {
-        .pin_bit_mask = (1ULL << VEDGA_GPIO_METER1) | (1ULL << VEDGA_GPIO_METER2),
-        .mode         = GPIO_MODE_INPUT,
-        .pull_up_en   = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type    = GPIO_INTR_LOW_LEVEL, /* reed closes to GND */
-    };
-    ESP_RETURN_ON_ERROR(gpio_config(&io), TAG, "Failed to configure pulse GPIOs");
-
-    esp_err_t err = gpio_install_isr_service(0);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_RETURN_ON_ERROR(err, TAG, "Failed to install GPIO ISR service");
-    }
-
-    for (uint32_t i = 0; i < METER_COUNT; i++) {
-        meter_state_t *m = &s_meters[i];
-        m->stable        = gpio_get_level(m->gpio) != 0;
-
-        const esp_timer_create_args_t targs = {
-            .callback = meter_debounce_cb,
-            .arg      = (void *)(uintptr_t)i,
-            .name     = "meter_deb",
-        };
-        ESP_RETURN_ON_ERROR(esp_timer_create(&targs, &m->deb_timer), TAG, "Failed to create debounce timer");
-
-        /* Wait for the next transition: open -> falling (close), closed ->
-         * rising (release). */
-        gpio_int_type_t next = m->stable ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL;
-        gpio_set_intr_type(m->gpio, next);
-        ESP_RETURN_ON_ERROR(gpio_wakeup_enable(m->gpio, next), TAG, "Failed to enable GPIO wakeup");
-        ESP_RETURN_ON_ERROR(gpio_isr_handler_add(m->gpio, meter_gpio_isr, (void *)(uintptr_t)i), TAG,
-                            "Failed to add ISR handler for GPIO%d", m->gpio);
-    }
-    ESP_RETURN_ON_ERROR(esp_sleep_enable_gpio_wakeup(), TAG, "Failed to enable GPIO sleep wakeup");
-
-    ESP_LOGI(TAG, "Pulse source: HP FSM, GPIO%d/%d, debounce %u ms", VEDGA_GPIO_METER1,
-             VEDGA_GPIO_METER2, (unsigned)s_meters[0].debounce_ms);
-#else
-    ESP_RETURN_ON_ERROR(meter_lp_init(s_meters[0].debounce_ms), TAG, "LP pulse counter init");
-    ESP_LOGI(TAG, "Pulse source: LP core, GPIO%d/%d, debounce %u ms", VEDGA_GPIO_METER1,
-             VEDGA_GPIO_METER2, (unsigned)s_meters[0].debounce_ms);
-#endif
     return ESP_OK;
 }
 

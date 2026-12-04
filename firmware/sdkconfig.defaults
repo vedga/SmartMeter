@@ -33,3 +33,8 @@ CONFIG_ESP_SLEEP_POWER_DOWN_FLASH=y
 # with the peripheral domain powered down, GPIO wakeup is unavailable and reed
 # pulses would be missed in light sleep (idf warning "GPIO wakeup source is
 # not available...").
+
+# LP-core pulse counter (the meter counts pulses on the ULP RISC-V core).
+CONFIG_ULP_COPROC_ENABLED=y
+CONFIG_ULP_COPROC_TYPE_LP_CORE=y
+CONFIG_ULP_COPROC_RESERVE_MEM=8128

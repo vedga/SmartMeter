@@ -45,26 +45,4 @@ menu "Vedga board selection"
 
     endchoice
 
-    choice VEDGA_METER_SOURCE
-        prompt "Pulse counting source"
-        default VEDGA_METER_SOURCE_HP_FSM
-        help
-            Where the reed pulses are counted. HP FSM uses a level interrupt
-            plus a debounce timer on the HP core. LP core runs the counter on
-            the low-power coprocessor, independently of the HP core (it keeps
-            counting during flash writes and deep sleep).
-
-        config VEDGA_METER_SOURCE_HP_FSM
-            bool "HP core (level FSM + esp_timer)"
-            help
-                Level interrupt on GPIO0/1, one-shot debounce timer, counting in
-                the meter task. Verified on the bench and in light sleep.
-
-        config VEDGA_METER_SOURCE_LP_CORE
-            bool "LP core (ULP RISC-V)"
-            help
-                The LP core polls GPIO0/1 and counts pulses in shared memory;
-                the HP core only persists and reports. Experimental.
-    endchoice
-
 endmenu
