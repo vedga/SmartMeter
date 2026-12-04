@@ -96,19 +96,6 @@ uint16_t sleep_mgr_radio_active_permille(void)
 
 void sleep_mgr_init(void)
 {
-    const gpio_num_t wake_pins[] = {
-        (gpio_num_t)VEDGA_GPIO_METER1,
-        (gpio_num_t)VEDGA_GPIO_METER2,
-    };
-
-    /* Reed inputs must keep their pull-up and stay inputs while the
-     * peripherals are powered down in light sleep. The per-pin wakeup LEVEL is
-     * owned by the meter pulse state machine (it flips to the next transition),
-     * so only the sleep pin configuration is done here. */
-    for (size_t i = 0; i < sizeof(wake_pins) / sizeof(wake_pins[0]); i++) {
-        ESP_ERROR_CHECK(gpio_sleep_set_direction(wake_pins[i], GPIO_MODE_INPUT));
-        ESP_ERROR_CHECK(gpio_sleep_set_pull_mode(wake_pins[i], GPIO_PULLUP_ONLY));
-    }
 
     esp_pm_config_t pm_cfg = {
         .max_freq_mhz       = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,

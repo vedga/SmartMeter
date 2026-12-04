@@ -1,19 +1,33 @@
+/*
+ * Water meter: two reed-switch channels (GPIO0 / GPIO1), one litre per pulse.
+ *
+ * Division of labour:
+ *   - The LP core (ulp/main.c) counts pulses: it wakes on the reed edges and
+ *     increments its counters in LP RAM, independent of the HP core state.
+ *   - This module owns everything else: it drains the LP counters, keeps the
+ *     authoritative NVS-backed counters, computes the volume/flow/leak state
+ *     and updates/reports the Zigbee Metering cluster (0x0702).
+ *
+ * Threading: the meter task is the ONLY writer of the counters and of NVS
+ * (the Zigbee write callback only mutates settings and asks for a persist).
+ * NVS writes are deferred to 5 s after the last pulse (and at most every 60 s
+ * during a continuous flow) - a flash erase/write masks CPU interrupts for
+ * tens of milliseconds, and a pulse arriving inside that window would be
+ * lost; writing only after the water stopped makes that window harmless.
+ */
 #include "meter.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "app_config.h"
 #include "pressure.h"
 #include "storage.h"
 
-#include "driver/gpio.h"
-#include "hal/gpio_ll.h"
-#include "soc/gpio_struct.h"
+#include "meter_lp.h"
+
 #include "esp_check.h"
 #include "esp_log.h"
-#include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -32,32 +46,30 @@
 static const char *TAG = "meter";
 
 #define METER_COUNT        2
-#define METER_QUEUE_LEN    32
+/* NVS write policy: never during the flow (a flash write masks interrupts for
+ * 30-60 ms and a pulse inside that window would be lost), only 5 s after the
+ * last pulse, or at least every 60 s during a continuous flow. */
 #define METER_PERSIST_MS   (60 * 1000)
 #define METER_IDLE_FLUSH_MS 5000
+/* Flow/leak calculation period (sliding window advance). */
 #define METER_TICK_MS      1000
 #define FLOW_RING_MAX_S    VEDGA_FLOW_WINDOW_S_MAX
 
+/* One reed-switch channel: counters, calibration and reporting state. */
 typedef struct {
-    uint8_t     ep;
-    gpio_num_t  gpio;
-    uint32_t    pulse_count;
-    uint64_t    base_ml;
+    uint8_t     ep;               /* Zigbee endpoint carrying this meter.   */
+    gpio_num_t  gpio;             /* Reed input pad (informational now: the */
+                                  /* pulses come from the LP core).         */
+    uint32_t    pulse_count;      /* Confirmed pulses, persisted in NVS.    */
+    uint64_t    base_ml;          /* Initial reading in ml (z2m-writeable). */
     uint16_t    pulses_per_liter;
-    uint16_t    debounce_ms;
-    /* Light-sleep pulse state machine (meter_gpio_isr / meter_debounce_cb):
-     * stable is the last confirmed level, the one-shot re-checks the line
-     * after debounce_ms before a pulse is accepted. */
-    volatile bool      stable;
-    esp_timer_handle_t deb_timer;
-    volatile bool      timer_armed;
-    uint16_t    leak_after_min;
-    uint16_t    flow_window_s;
-    int64_t     last_edge_us;
-    bool        dirty;
-    bool        leak_latched;
+    uint16_t    debounce_ms;      /* Reed debounce window, ms (z2m-writeable). */
+    uint16_t    leak_after_min;   /* Flow duration that latches the leak flag. */
+    uint16_t    flow_window_s;    /* Instantaneous-demand averaging window.    */
+    bool        dirty;            /* Counters/settings changed since the last persist. */
+    bool        leak_latched;     /* Latched leak alarm (cleared by LeakAck).  */
 
-    /* Sliding window: one pulse counter per second. */
+    /* Sliding window: one pulse counter per second (instantaneous demand). */
     uint16_t    flow_ring[FLOW_RING_MAX_S];
     uint16_t    flow_head;
     uint16_t    flow_accum;
@@ -74,6 +86,8 @@ typedef struct {
     int64_t     rep_lph_us;
 } meter_state_t;
 
+/* Channel 1 = EP1/GPIO0, channel 2 = EP2/GPIO1. Counters come from NVS in
+ * meter_load(); the values here are the factory defaults. */
 static meter_state_t s_meters[METER_COUNT] = {
     {
         .ep               = VEDGA_EP_METER1,
@@ -93,12 +107,20 @@ static meter_state_t s_meters[METER_COUNT] = {
     },
 };
 
-static QueueHandle_t     s_queue;
 static SemaphoreHandle_t s_lock;
 
 /* ------------------------------------------------------------------------- */
 /* Helpers                                                                   */
 /* ------------------------------------------------------------------------- */
+/**
+ * Compute the total registered volume in millilitres.
+ *
+ * total_ml = base_ml + pulse_count * 1000 / pulses_per_liter
+ *
+ * @param[in] m Channel state (read-only, must hold the current counters).
+ * @return Total volume in ml; base_ml is the operator-entered initial
+ *         reading, so the value tracks the physical meter dial.
+ */
 static inline uint64_t meter_calc_total_ml(const meter_state_t *m)
 {
     uint64_t ml = m->base_ml;
@@ -108,11 +130,23 @@ static inline uint64_t meter_calc_total_ml(const meter_state_t *m)
     return ml;
 }
 
+/**
+ * Build the Metering Status attribute (bitmap8): bit0 = latched leak alarm.
+ *
+ * @param[in] m Channel state.
+ * @return The status byte published in cluster 0x0702.
+ */
 static inline uint8_t meter_calc_status(const meter_state_t *m)
 {
     return m->leak_latched ? 0x01 : 0x00;
 }
 
+/**
+ * Clamp a user-provided flow window to the supported range (10..3600 s).
+ *
+ * @param[in] seconds Requested window.
+ * @return Clamped window value.
+ */
 static inline uint16_t meter_clamp_window(uint16_t seconds)
 {
     if (seconds < VEDGA_FLOW_WINDOW_S_MIN) {
@@ -124,6 +158,13 @@ static inline uint16_t meter_clamp_window(uint16_t seconds)
     return seconds;
 }
 
+/**
+ * Compute the instantaneous demand from the sliding per-second pulse window.
+ *
+ * @param[in] m Channel state; flow_ring[] holds one pulse counter per second.
+ * @return Demand in litres per hour, rounded down, 0 when the meter is idle
+ *         or pulses_per_liter is 0.
+ */
 static uint32_t meter_calc_flow_lph(const meter_state_t *m)
 {
     uint32_t window = meter_clamp_window(m->flow_window_s);
@@ -143,6 +184,14 @@ static uint32_t meter_calc_flow_lph(const meter_state_t *m)
     return (lph > UINT32_MAX) ? UINT32_MAX : (uint32_t)lph;
 }
 
+/**
+ * Age the sliding flow window by `seconds` seconds: shift the ring forward
+ * and close the current second's accumulator into it.
+ *
+ * @param[in,out] m       Channel state.
+ * @param[in]     seconds How many 1-second slots to advance (clamped by the
+ *                        caller to FLOW_RING_MAX_S).
+ */
 static void meter_advance_flow(meter_state_t *m, uint32_t seconds)
 {
     if (seconds == 0) {
@@ -166,6 +215,9 @@ static void meter_advance_flow(meter_state_t *m, uint32_t seconds)
 /* ------------------------------------------------------------------------- */
 /* Accessors                                                                 */
 /* ------------------------------------------------------------------------- */
+/* Read-only getters used by main.c while building the ZCL data model and by
+ * the write callback to re-publish derived values. Each one bounds-checks the
+ * channel index and returns the factory default for an invalid index. */
 uint32_t meter_pulse_count(uint8_t index)
 {
     return index < METER_COUNT ? s_meters[index].pulse_count : 0;
@@ -209,6 +261,21 @@ uint8_t meter_status_bits(uint8_t index)
 /* ------------------------------------------------------------------------- */
 /* Persistence                                                               */
 /* ------------------------------------------------------------------------- */
+/**
+ * Write dirty channels to NVS (namespace "vedga", keys m{1,2}_*).
+ *
+ * The caller must hold s_lock. This is the only writer of those keys.
+ *
+ * Two guards matter here:
+ *  - storage_is_paused(): a factory reset has already erased the namespace;
+ *    writing dirty counters back would resurrect the erased values.
+ *  - The write happens only 5 s after the last pulse (or at most once a
+ *    minute during a continuous flow, see the task loop): a flash write masks
+ *    CPU interrupts for tens of milliseconds and a reed pulse inside that
+ *    window would be lost.
+ *
+ * Failures keep the dirty flag set so the next pass retries.
+ */
 static void meter_persist_locked(void)
 {
     /* Factory reset is erasing NVS: do not re-create keys after the erase. */
@@ -255,6 +322,10 @@ static void meter_persist_locked(void)
     nvs_close(handle);
 }
 
+/**
+ * Persist dirty channels (locking wrapper around meter_persist_locked()).
+ * Callable from any task context; blocks until the meter mutex is free.
+ */
 static void meter_persist(void)
 {
     if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) {
@@ -263,6 +334,16 @@ static void meter_persist(void)
     }
 }
 
+/**
+ * Load counters and settings from NVS into the channel states.
+ *
+ * Missing keys silently keep the defaults; nonsensical persisted values
+ * (pulses_per_liter == 0 would divide by zero, debounce_ms == 0 would accept
+ * every bounce) are replaced by the defaults.
+ *
+ * Called once from meter_init(), before the Zigbee device is created, so the
+ * attribute table is seeded with the restored values.
+ */
 static void meter_load(void)
 {
     nvs_handle_t handle;
@@ -307,56 +388,19 @@ static void meter_load(void)
 /* ------------------------------------------------------------------------- */
 /* Pulse handling                                                            */
 /* ------------------------------------------------------------------------- */
-static void meter_debounce_cb(void *arg);
-
-/* Level interrupt: fires when the pin reaches its configured level. The pin is
- * masked here (a level interrupt would re-fire while the line stays active) and
- * the wakeup is re-pointed at the opposite level, so a bounce that returns the
- * line to its old state wakes us out of the debounce sleep instead of costing a
- * busy wait. The one-shot then verifies the settled level in task context. */
-static void IRAM_ATTR meter_gpio_isr(void *arg)
-{
-    uint32_t       index = (uint32_t)arg;
-    meter_state_t *m     = &s_meters[index];
-
-    gpio_ll_intr_disable(&GPIO, m->gpio);
-    int level = gpio_ll_get_level(&GPIO, m->gpio);
-    /* On this target the sleep wakeup level is taken from int_type. */
-    gpio_ll_set_intr_type(&GPIO, m->gpio, level ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
-
-    if (!m->timer_armed) {
-        m->timer_armed = true;
-        esp_timer_start_once(m->deb_timer, (uint64_t)m->debounce_ms * 1000);
-    }
-}
-
-/* Runs in the esp_timer task after the debounce window: only verifies the
- * level and re-arms the pin. Counting/NVS/Zigbee stay in the meter task. */
-static void meter_debounce_cb(void *arg)
-{
-    uint32_t       index = (uint32_t)(uintptr_t)arg;
-    meter_state_t *m     = &s_meters[index];
-
-    m->timer_armed = false;
-
-    int level = gpio_get_level(m->gpio);
-    if (level != (int)m->stable) {
-        m->stable = level != 0;
-        if (level == 0) {
-            /* Confirmed close (1 -> 0): one litre. */
-            uint32_t idx = index;
-            xQueueSend(s_queue, &idx, 0);
-        }
-    }
-
-    /* Interrupt and wakeup always point at the NEXT transition, so a still
-     * closed contact does not keep waking us until it opens. */
-    gpio_int_type_t next = m->stable ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL;
-    gpio_set_intr_type(m->gpio, next);
-    gpio_wakeup_enable(m->gpio, next);
-    gpio_intr_enable(m->gpio);
-}
-
+/**
+ * Push the current volume and pulse count into the ZCL attribute table.
+ *
+ * Updates both the standard Metering attribute (CurrentSummationDelivered)
+ * and the custom-cluster PulseCount. ezb_zcl_set_attr_value() itself triggers
+ * the stack's reporting engine, so a coordinator-configured report goes out
+ * from here as well; the explicit Report Attributes in meter_tick() is the
+ * backup path that works even without a coordinator configuration.
+ *
+ * @param[in] m         Channel state (only m->ep is used).
+ * @param[in] total_ml  Total volume in ml (CurrentSummationDelivered).
+ * @param[in] pulses    Raw pulse count (custom cluster 0xFC00/0x0000).
+ */
 static void meter_publish_values(const meter_state_t *m, uint64_t total_ml, uint32_t pulses)
 {
     esp_zigbee_lock_acquire(portMAX_DELAY);
@@ -371,6 +415,22 @@ static void meter_publish_values(const meter_state_t *m, uint64_t total_ml, uint
 /* Device-initiated Report Attributes. The reporting table entry the coordinator
  * creates via Configure Reporting has no destination after a reboot and drops
  * frames silently, so the meter (like the pressure sensors) reports on its own. */
+/**
+ * Send an explicit ZCL Report Attributes command to the coordinator.
+ *
+ * Device-initiated reporting: it works right after a reboot, while the
+ * reporting entry the coordinator creates via Configure Reporting has no
+ * destination after a reboot and silently drops frames (root-caused when
+ * water_N froze in z2m).
+ *
+ * @param[in] ep     Source endpoint (our meter endpoint).
+ * @param[in] cluster Cluster the attribute belongs to (0x0702 or 0xFC00).
+ * @param[in] attr   Attribute ID to report; the value is taken from the
+ *                   attribute table (already updated by the caller).
+ *
+ * Silently does nothing when the device is not joined - the reported values
+ * are not marked as sent, so the next tick retries.
+ */
 static void meter_send_report(uint8_t ep, uint16_t cluster, uint16_t attr)
 {
     if (!ezb_bdb_dev_joined()) {
@@ -388,8 +448,15 @@ static void meter_send_report(uint8_t ep, uint16_t cluster, uint16_t attr)
     ezb_zcl_report_attr_cmd_req(&req);
 }
 
-static void meter_on_pulse(uint32_t index);
-
+/**
+ * Account one confirmed pulse for a channel.
+ *
+ * Called only from the meter task (the single writer of the counters), once
+ * per litre. Updates the counters, the per-second flow accumulator, refreshes
+ * the ZCL attributes and marks the channel dirty for the deferred NVS save.
+ *
+ * @param[in] index Channel index, 0 or 1; out-of-range values are ignored.
+ */
 static void meter_on_pulse(uint32_t index)
 {
     if (index >= METER_COUNT) {
@@ -424,6 +491,27 @@ static void meter_on_pulse(uint32_t index)
 /* ------------------------------------------------------------------------- */
 /* Flow / leak tick                                                          */
 /* ------------------------------------------------------------------------- */
+/**
+ * Periodic pass (every METER_TICK_MS): advance the flow windows, refresh the
+ * instantaneous demand, evaluate the leak condition and send the device
+ * initiated reports for volume/demand/status.
+ *
+ * The leak rule: demand non-zero continuously for leak_after_min minutes
+ * latches bit0 of the Metering Status until LeakAck (or the threshold is set
+ * to 0). A latched leak is persisted immediately - it must survive a power
+ * loss.
+ *
+ * Reporting cadence (device-initiated, works without the coordinator's
+ * Configure Reporting):
+ *   - volume: on change, at most once per 2 s while water flows, plus the
+ *     final value once the flow stops;
+ *   - demand: on a change of >= VEDGA_DEMAND_REPORT_DELTA_LPH, at most every
+ *     5 s; the drop to zero is always reported;
+ *   - status: immediately on change.
+ *
+ * @param[in] seconds Seconds elapsed since the previous tick (clamped to the
+ *                    flow window by the caller to survive a stalled task).
+ */
 static void meter_tick(uint32_t seconds)
 {
     int64_t  now = esp_timer_get_time();
@@ -526,6 +614,17 @@ static void meter_tick(uint32_t seconds)
 /* ------------------------------------------------------------------------- */
 /* Task                                                                      */
 /* ------------------------------------------------------------------------- */
+/**
+ * Meter task: drains the LP-core pulse counters, runs the periodic tick and
+ * persists dirty channels.
+ *
+ * This task is the single writer of the counters and of the meter NVS keys:
+ * pulses arrive here (from the LP core over shared memory), settings arrive
+ * here (queued indirectly by the Zigbee write callback), and both leave
+ * through meter_persist().
+ *
+ * @param arg Unused (FreeRTOS task entry).
+ */
 static void meter_task(void *arg)
 {
     (void)arg;
@@ -534,17 +633,26 @@ static void meter_task(void *arg)
     int64_t last_persist = last_tick;
 
     for (;;) {
-        /* The debounce callback queues an index only for a confirmed close. */
-        uint32_t index;
-        if (xQueueReceive(s_queue, &index, pdMS_TO_TICKS(100)) == pdTRUE && index < METER_COUNT) {
-            meter_on_pulse(index);
+        /* The LP core owns the edge detection and counting; drain the new
+         * pulses here and turn each one into a litre + ZCL update. Deltas
+         * are read every 100 ms; the LP counters keep growing meanwhile, so
+         * no pulse is lost, only the z2m latency is up to one poll. */
+        uint32_t delta[METER_COUNT];
+        meter_lp_poll(delta);
+        for (int i = 0; i < METER_COUNT; i++) {
+            for (uint32_t k = 0; k < delta[i]; k++) {
+                meter_on_pulse((uint32_t)i);
+            }
         }
+        vTaskDelay(pdMS_TO_TICKS(100));
 
         int64_t now = esp_timer_get_time();
         if (now - last_tick >= (int64_t)METER_TICK_MS * 1000) {
             uint32_t seconds = (uint32_t)((now - last_tick) / ((int64_t)METER_TICK_MS * 1000));
             if (seconds > 60) {
-                /* A long stall (NVS, etc.) means the flow window is stale. */
+                /* A long stall (a slow NVS write, debugger halt) means the
+                 * flow window data is stale: flatten it instead of feeding
+                 * seconds of silence into the ring as one instant. */
                 seconds = FLOW_RING_MAX_S;
             }
             meter_tick(seconds);
@@ -576,6 +684,18 @@ static void meter_task(void *arg)
     }
 }
 
+/**
+ * Load persisted counters/settings and prepare the module state.
+ *
+ * Must be called before the Zigbee device is created: the attribute table is
+ * seeded with these values, so the first coordinator read returns the real
+ * counters instead of zeros.
+ *
+ * The LP core itself is started later by meter_start() -> meter_lp_init(),
+ * after the pads have been prepared for RTC-IO use.
+ *
+ * @return ESP_OK, or ESP_ERR_NO_MEM when the meter mutex cannot be created.
+ */
 esp_err_t meter_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
@@ -583,49 +703,16 @@ esp_err_t meter_init(void)
 
     meter_load();
 
-    s_queue = xQueueCreate(METER_QUEUE_LEN, sizeof(uint32_t));
-    ESP_RETURN_ON_FALSE(s_queue, ESP_ERR_NO_MEM, TAG, "Failed to create queue");
-
-    gpio_config_t io = {
-        .pin_bit_mask = (1ULL << VEDGA_GPIO_METER1) | (1ULL << VEDGA_GPIO_METER2),
-        .mode         = GPIO_MODE_INPUT,
-        .pull_up_en   = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type    = GPIO_INTR_LOW_LEVEL, /* reed closes to GND */
-    };
-    ESP_RETURN_ON_ERROR(gpio_config(&io), TAG, "Failed to configure pulse GPIOs");
-
-    esp_err_t err = gpio_install_isr_service(0);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_RETURN_ON_ERROR(err, TAG, "Failed to install GPIO ISR service");
-    }
-
-    for (uint32_t i = 0; i < METER_COUNT; i++) {
-        meter_state_t *m = &s_meters[i];
-        m->stable        = gpio_get_level(m->gpio) != 0;
-
-        const esp_timer_create_args_t targs = {
-            .callback = meter_debounce_cb,
-            .arg      = (void *)(uintptr_t)i,
-            .name     = "meter_deb",
-        };
-        ESP_RETURN_ON_ERROR(esp_timer_create(&targs, &m->deb_timer), TAG, "Failed to create debounce timer");
-
-        /* Wait for the next transition: open -> falling (close), closed ->
-         * rising (release). */
-        gpio_int_type_t next = m->stable ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL;
-        gpio_set_intr_type(m->gpio, next);
-        ESP_RETURN_ON_ERROR(gpio_wakeup_enable(m->gpio, next), TAG, "Failed to enable GPIO wakeup");
-        ESP_RETURN_ON_ERROR(gpio_isr_handler_add(m->gpio, meter_gpio_isr, (void *)(uintptr_t)i), TAG,
-                            "Failed to add ISR handler for GPIO%d", m->gpio);
-    }
-    ESP_RETURN_ON_ERROR(esp_sleep_enable_gpio_wakeup(), TAG, "Failed to enable GPIO sleep wakeup");
-
-    ESP_LOGI(TAG, "Pulse inputs: GPIO%d (meter 1), GPIO%d (meter 2), debounce %u ms",
-             VEDGA_GPIO_METER1, VEDGA_GPIO_METER2, (unsigned)s_meters[0].debounce_ms);
     return ESP_OK;
 }
 
+/**
+ * Create the meter task, which starts the LP core (meter_lp_init) and then
+ * loops forever draining LP pulse deltas, running the periodic tick and
+ * persisting dirty channels.
+ *
+ * @return ESP_OK, or ESP_ERR_NO_MEM when the task cannot be created.
+ */
 esp_err_t meter_start(void)
 {
     if (xTaskCreate(meter_task, "meter", 4096, NULL, 4, NULL) != pdPASS) {
@@ -637,6 +724,26 @@ esp_err_t meter_start(void)
 /* ------------------------------------------------------------------------- */
 /* Attribute writes                                                          */
 /* ------------------------------------------------------------------------- */
+/**
+ * Handler for ZCL writes into the custom cluster (0xFC00) that belong to a
+ * meter: pulses-per-litre, debounce, leak threshold/ack, flow window, base
+ * volume. Pressure/temperature calibration is forwarded to pressure.c.
+ *
+ * Context: the Zigbee stack calls this from its own task while it already
+ * holds the Zigbee lock, and ezb_zcl_set_attr_value() re-enters this callback
+ * when the attribute is published. Therefore:
+ *   - never call ezb_zcl_set_attr_value()/reports from here (recursion +
+ *     recursive Zigbee-lock acquisition caused stack faults);
+ *   - never write NVS from here (flash stalls the Zigbee task);
+ *   - only mutate the state under s_lock and ask meter_persist() to store it.
+ *
+ * @param[in]     ep_id      Endpoint the write was addressed to.
+ * @param[in]     attr_id    Custom-cluster attribute ID (VEDGA_ATTR_*).
+ * @param[in]     new_value  Pointer to the received value (raw ZCL bytes,
+ *                           little-endian; uint48 is stored in 6 bytes).
+ * @param[in]     manuf_code Manufacturer code from the frame (unused: the
+ *                           custom attributes are registered without one).
+ */
 void meter_write_attr_cb(uint8_t ep_id, uint16_t attr_id, void *new_value, uint16_t manuf_code)
 {
     (void)manuf_code;
@@ -743,6 +850,19 @@ void meter_write_attr_cb(uint8_t ep_id, uint16_t attr_id, void *new_value, uint1
 /* ------------------------------------------------------------------------- */
 /* Reporting                                                                 */
 /* ------------------------------------------------------------------------- */
+/**
+ * Refresh the reporting entries of the reportable meter attributes after a
+ * (re)join: tighten the intervals/deltas to our policy.
+ *
+ * The attributes are reportable because main.c marks them on the cluster
+ * descriptor (cluster_mark_reportable()); without that the SDK registers
+ * CurrentSummationDelivered read-only and Configure Reporting cannot create
+ * an entry at all. This function only finds existing entries (created by the
+ * stack at registration or by the coordinator) and never creates new ones.
+ *
+ * Called from the Zigbee BDB signal handler, i.e. already in the Zigbee
+ * context - no extra locking is taken here.
+ */
 void meter_setup_reporting(void)
 {
     for (int i = 0; i < METER_COUNT; i++) {
@@ -788,6 +908,16 @@ void meter_setup_reporting(void)
     }
 }
 
+/**
+ * Send an immediate, device-initiated report of the volume (both endpoints)
+ * plus the battery voltage/percentage to the coordinator.
+ *
+ * Triggered by a short BOOT press (and at startup): z2m shows fresh values
+ * without waiting for a poll or a reporting interval.
+ *
+ * Must be called with the Zigbee lock held and only from a task context
+ * (it is invoked from the control task, never from a Zigbee callback).
+ */
 void meter_force_report(void)
 {
     /* Send an immediate Report Attributes for CurrentSummationDelivered to the
@@ -841,6 +971,17 @@ void meter_force_report(void)
     ezb_zcl_report_attr_cmd_req(&mv_req);
 }
 
+/**
+ * Factory reset for the meter: erase the whole "vedga" NVS namespace and
+ * reset the in-RAM state to the factory defaults.
+ *
+ * Called from the control task (BOOT held >10 s) with storage_paused set:
+ * the pause flag makes meter_persist() drop dirty data, otherwise a pulse or
+ * a settings write landing between the erase and the reboot would re-create
+ * the keys with stale values.
+ *
+ * Must be called with the Zigbee lock held.
+ */
 void meter_erase_nvs(void)
 {
     nvs_handle_t handle;
