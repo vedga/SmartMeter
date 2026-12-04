@@ -87,7 +87,11 @@ static volatile bool s_factory_reset;
 /* ------------------------------------------------------------------------- */
 #define VEDGA_LOCATION_MAX 16
 
-static char s_location[2][VEDGA_LOCATION_MAX + 1];
+/* ZCL character string: [length][text up to VEDGA_LOCATION_MAX][NUL].
+ * The extra NUL byte is required: location_persist() stores the text as a C
+ * string, and without it nvs_set_str() ran past the buffer (into the other
+ * channel) and the value was silently erased on the next boot. */
+static char s_location[2][VEDGA_LOCATION_MAX + 2];
 
 static int ep_to_index(uint8_t ep)
 {
@@ -110,6 +114,7 @@ static void location_set(uint8_t index, const char *text, size_t len)
     }
     s_location[index][0] = (char)len;
     memcpy(&s_location[index][1], text, len);
+    s_location[index][len + 1] = '\0'; /* C-string terminator for NVS, see above */
 }
 
 static void location_load(void)
@@ -124,12 +129,18 @@ static void location_load(void)
 
     for (int i = 0; i < 2; i++) {
         char   key[16];
-        char   value[VEDGA_LOCATION_MAX + 1] = {0};
-        size_t len                            = sizeof(value);
+        /* Read into a buffer larger than the ZCL limit: a value persisted by an
+         * older firmware could exceed 16 characters (the missing-terminator bug
+         * stored a runaway string). Treating ESP_ERR_NVS_INVALID_LENGTH as
+         * "missing" silently erased the location on the next boot - only a real
+         * missing key may be treated as empty. */
+        char   value[64] = {0};
+        size_t len       = sizeof(value);
 
         snprintf(key, sizeof(key), "m%d_loc", i + 1);
         if (nvs_get_str(handle, key, value, &len) == ESP_OK) {
-            location_set(i, value, strlen(value));
+            size_t n = strlen(value);
+            location_set(i, value, n > VEDGA_LOCATION_MAX ? VEDGA_LOCATION_MAX : n);
         } else {
             location_set(i, "", 0);
         }
