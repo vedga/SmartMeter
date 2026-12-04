@@ -449,8 +449,27 @@ esp_err_t pressure_start(void)
     return ESP_OK;
 }
 
+/* Diagnostic: which manufacturer code owns the reporting info of an attribute? */
+static void reporting_probe(uint8_t ep, uint16_t cluster, uint16_t attr, const char *what)
+{
+    static const uint16_t codes[] = {EZB_ZCL_STD_MANUF_CODE, VEDGA_MANUFACTURER_CODE, 0xFFFF};
+    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
+        if (ezb_zcl_reporting_info_find(ep, cluster, EZB_ZCL_CLUSTER_SERVER, attr, codes[i]) !=
+            EZB_ZCL_INVALID_REPORTING_INFO) {
+            ESP_LOGI(TAG, "reporting %s (ep%u 0x%04x/0x%04x): found, manuf 0x%04x", what, ep, cluster, attr, codes[i]);
+            return;
+        }
+    }
+    ESP_LOGW(TAG, "reporting %s (ep%u 0x%04x/0x%04x): NOT FOUND", what, ep, cluster, attr);
+}
+
 void pressure_setup_reporting(void)
 {
+    reporting_probe(VEDGA_EP_METER1, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
+                    EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, "pressure");
+    reporting_probe(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_SENSOR_STATUS, "sensor_status");
+    reporting_probe(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_BATTERY_MV, "battery_mv");
+
     for (int i = 0; i < 2; i++) {
         const sensor_t *s = &s_sensors[i];
 
