@@ -87,11 +87,10 @@ static volatile bool s_factory_reset;
 /* ------------------------------------------------------------------------- */
 #define VEDGA_LOCATION_MAX 16
 
-/* ZCL character string: [length][text up to VEDGA_LOCATION_MAX][NUL].
- * The extra NUL byte is required: location_persist() stores the text as a C
- * string, and without it nvs_set_str() ran past the buffer (into the other
- * channel) and the value was silently erased on the next boot. */
-static char s_location[2][VEDGA_LOCATION_MAX + 2];
+/* ZCL character string: [length][text up to VEDGA_LOCATION_MAX]. The length
+ * byte is authoritative - never treat the text as a C string (that missing
+ * terminator bug persisted a runaway string and erased the value on reboot). */
+static char s_location[2][VEDGA_LOCATION_MAX + 1];
 
 static int ep_to_index(uint8_t ep)
 {
@@ -114,7 +113,6 @@ static void location_set(uint8_t index, const char *text, size_t len)
     }
     s_location[index][0] = (char)len;
     memcpy(&s_location[index][1], text, len);
-    s_location[index][len + 1] = '\0'; /* C-string terminator for NVS, see above */
 }
 
 static void location_load(void)
@@ -188,10 +186,18 @@ static void location_persist(void)
         return;
     }
     for (int i = 0; i < 2; i++) {
-        char key[16];
+        char   key[16];
+        char   text[VEDGA_LOCATION_MAX + 1] = {0};
+        size_t len                          = (uint8_t)s_location[i][0];
+
+        /* nvs_set_str() wants a C string; build it from the ZCL length byte
+         * instead of relying on a terminator that does not exist in the
+         * [len][text] buffer (that bug read past the buffer into the other
+         * channel and stored an over-long value). */
+        memcpy(text, &s_location[i][1], len);
+        text[len] = '\0';
         snprintf(key, sizeof(key), "m%d_loc", i + 1);
-        /* s_location is a ZCL string ([len][text...]): store the text only. */
-        nvs_set_str(handle, key, &s_location[i][1]);
+        nvs_set_str(handle, key, text);
     }
     nvs_commit(handle);
     nvs_close(handle);
