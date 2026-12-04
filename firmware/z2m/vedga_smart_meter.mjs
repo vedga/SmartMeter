@@ -249,8 +249,8 @@ const definition = {
      * v8: same split reads on EP2 (diag/cal groups were EP1-only).
      * v9: temp_scale attribute (0xFC00/0x0011) for the temperature calibration.
      * v10: configure reporting for msPressureMeasurement/msTemperatureMeasurement.
-     * v13: re-configure after the metering/battery REPORTING fix (water_N live).
      * v12: pressure/temperature report on change (min 1 s, delta 0.5 kPa / 0.2 C).
+     * v13: re-configure after the metering/battery REPORTING fix (water_N live).
      * v11: configure reporting for the custom battery_mv/radio_active/sensor_status
      *      (device-side reporting_info_find+update is not authoritative). */
     version: '13',
