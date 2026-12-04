@@ -17,6 +17,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
+#include "driver/gpio.h"
 #include "driver/rtc_io.h"
 
 #include "ulp_lp_core.h"
@@ -56,6 +57,23 @@ esp_err_t meter_lp_init(uint16_t debounce_ms)
         ESP_RETURN_ON_ERROR(rtc_gpio_set_direction(pins[i], RTC_GPIO_MODE_INPUT_ONLY), TAG, "direction(%d)", pins[i]);
         ESP_RETURN_ON_ERROR(rtc_gpio_pulldown_dis(pins[i]), TAG, "pulldown(%d)", pins[i]);
         ESP_RETURN_ON_ERROR(rtc_gpio_pullup_en(pins[i]), TAG, "pullup(%d)", pins[i]);
+
+        /*
+         * CRITICAL: keep the reed pads biased during HP light sleep.
+         * esp_sleep_config_gpio_isolate() (armed by CONFIG_PM_SLP_DISABLE_GPIO
+         * / CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND) isolates ALL pads from
+         * GPIO_NUM_0 up, including these LP pins: in the sleep state the pads
+         * have no pull-up, so the reed lines floated while the HP core slept
+         * and the LP core counted hundreds of phantom litres from noise (each
+         * noise edge woke it, and a floating line stays "low" across the whole
+         * debounce window). Overriding the sleep configuration for exactly
+         * these two pins restores the bias - then the HP core sleeps and the
+         * counting stays exact.
+         */
+        ESP_RETURN_ON_ERROR(gpio_sleep_set_direction(pins[i], GPIO_MODE_INPUT), TAG,
+                            "sleep direction(%d)", pins[i]);
+        ESP_RETURN_ON_ERROR(gpio_sleep_set_pull_mode(pins[i], GPIO_PULLUP_ONLY), TAG,
+                            "sleep pullup(%d)", pins[i]);
     }
 
     ESP_RETURN_ON_ERROR(ulp_lp_core_load_binary(ulp_meter_bin_start,
@@ -115,15 +133,33 @@ void meter_lp_poll(uint32_t delta[2])
     /*
      * Single aligned 32-bit reads: the LP core may increment the counters
      * between the two reads, which is harmless (the missed pulse is picked up
-     * on the next poll). The counters never decrease while the LP core runs,
-     * so plain subtraction is safe; meter_lp_init() resets them to zero
-     * before the LP core starts, so the deltas start at zero.
+     * on the next poll). The counters only grow while the LP core runs.
+     *
+     * A DECREASING counter means the LP core was reset mid-run (LP panic or a
+     * wake storm wiped its RAM). Plain unsigned subtraction would then
+     * underflow into a delta of ~4 billion and the drain loop in the meter
+     * task would spin for hours, starve the idle task and reboot the board
+     * (seen on the bench as "water consumed by cubic metres"). Resynchronise
+     * to the fresh counter and skip: litres counted before the LP reset are
+     * already persisted in NVS by the HP core, nothing else is lost.
      */
-    uint32_t pulse0 = ulp_pulse0;
-    uint32_t pulse1 = ulp_pulse1;
+    const uint32_t now[2] = { ulp_pulse0, ulp_pulse1 };
 
-    delta[0] = pulse0 - s_seen[0];
-    delta[1] = pulse1 - s_seen[1];
-    s_seen[0] = pulse0;
-    s_seen[1] = pulse1;
+    for (int i = 0; i < 2; i++) {
+        if (now[i] < s_seen[i]) {
+            ESP_LOGW(TAG, "LP counter %d went backwards (%lu -> %lu): the LP core restarted, resynchronising",
+                     i + 1, (unsigned long)s_seen[i], (unsigned long)now[i]);
+            s_seen[i] = now[i];
+        }
+        delta[i] = now[i] - s_seen[i];
+        s_seen[i] = now[i];
+
+        /* Sanity cap: a real meter cannot produce more than a couple of
+         * pulses per 100 ms poll. A larger value means shared-memory
+         * corruption - drop it instead of spinning the drain loop. */
+        if (delta[i] > 100) {
+            ESP_LOGW(TAG, "LP counter %d delta %lu looks wrong - dropped", i + 1, (unsigned long)delta[i]);
+            delta[i] = 0;
+        }
+    }
 }

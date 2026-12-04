@@ -3,6 +3,8 @@
 #include "app_config.h"
 
 #include "driver/i2c_master.h"
+#include "driver/gpio.h"
+#include "esp_rom_sys.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include <stdlib.h>
@@ -60,6 +62,7 @@ typedef struct {
     bool    present;    /* sensor answered on the bus (dynamic, hot-plug) */
     uint8_t status;     /* VEDGA_SENSOR_* bits */
     uint8_t fail_count; /* consecutive read failures while present */
+
 
     int32_t raw_p; /* last raw 24-bit pressure */
     uint16_t raw_t; /* last raw temperature (unsigned per datasheet) */
@@ -307,7 +310,21 @@ static int16_t raw_to_pressure_mbar(const sensor_t *s)
 
 static bool sensor_probe(sensor_t *s)
 {
-    return s->bus && (i2c_master_probe(s->bus, SENSOR_I2C_ADDR, 50) == ESP_OK);
+    if (!s->bus) {
+        return false;
+    }
+    esp_err_t err = i2c_master_probe(s->bus, SENSOR_I2C_ADDR, 50);
+    if (err != ESP_OK) {
+        /*
+         * The bus reset matters: a failed/timeouted transaction leaves the
+         * driver queue busy, and from then on EVERY operation returns
+         * ESP_ERR_INVALID_STATE ("ready queue full") - that is how a channel
+         * used to die permanently after its bus floated during light sleep.
+         */
+        i2c_master_bus_reset(s->bus);
+        return false;
+    }
+    return true;
 }
 
 static int16_t temp_from_raw(const sensor_t *s)
@@ -397,6 +414,15 @@ static void sensor_poll(sensor_t *s)
         s->status |= VEDGA_SENSOR_READ_ERR;
         ESP_LOGW(TAG, "%s sensor read failed: %s", s->name, esp_err_to_name(err));
         publish_invalid(s);
+        /*
+         * Reset the bus on EVERY failed transaction: a timeout (e.g. the
+         * sensor lost its bus bias during light sleep) leaves the operation
+         * stuck in the driver queue, and all later operations would fail with
+         * ESP_ERR_INVALID_STATE ("ready queue full") - resetting only once, on
+         * the transition to absent, was not enough and the channel stayed dead
+         * forever. After the reset the periodic probe brings the sensor back.
+         */
+        i2c_master_bus_reset(s->bus);
         /* Three failures in a row = the sensor was removed (or the wiring
          * broke); the periodic probe above then takes over. */
         if (++s->fail_count >= 3) {
@@ -452,6 +478,56 @@ static void pressure_task(void *arg)
 }
 
 /* Creates one master bus. The LP-I2C pins are fixed in hardware (6/7). */
+/**
+ * Keep the I2C pads biased while the HP core is in light sleep.
+ *
+ * With CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND / CONFIG_PM_SLP_DISABLE_GPIO
+ * (both enabled) IDF isolates every pad in its sleep state: input/output and
+ * the internal pull-ups are disconnected. On digital pads that made the
+ * hot-water bus (HP-I2C, GPIO18/19) float during light sleep - the JHM1200
+ * picked up garbage and the channel was reported absent, while the cold
+ * channel on the LP-I2C bus (GPIO6/7, LP domain) kept working.
+ *
+ * gpio_sleep_sel_dis() keeps the ACTIVE pad configuration (pull-up enabled by
+ * the I2C driver) during sleep; the explicit sleep pull-up below is a
+ * fallback in case sleep-sel gets re-enabled elsewhere.
+ *
+ * The LP/RTC pads (GPIO6/7) retain their pull-ups during sleep and need no
+ * such fix - that is why this helper is skipped for the LP-I2C bus.
+ *
+ * @param[in,out] s Sensor whose bus pads are adjusted (uses s->port/s->sda/s->scl).
+ */
+/**
+ * Configure the SLEEP-state pin configuration of both I2C buses: input with
+ * pull-up. The I2C driver holds ESP_PM_NO_LIGHT_SLEEP for the duration of
+ * every transaction (i2c_common.c), so the bus is never driven while the
+ * pads use this configuration - it only matters for the light-sleep windows
+ * BETWEEN transactions, where the pads would otherwise switch to the
+ * isolated sleep state (no pull-up, esp_sleep_config_gpio_isolate()) and the
+ * bus would float, locking up the JHM1200 sensors.
+ *
+ * The cold-water bus (LP-I2C, GPIO6/7) and the hot-water bus (HP-I2C,
+ * GPIO18/19) get the same configuration; it only sets the SLP_* bits of the
+ * pads and never touches the active configuration.
+ *
+ * IMPORTANT: do NOT call gpio_sleep_sel_dis() here. On this IDF 5.5.6 build
+ * disabling the sleep switch left the pad stuck in the isolated sleep state
+ * after waking, which broke the hot bus while the HP core was fully awake
+ * (probe returned ESP_ERR_NOT_FOUND on every operation, bench-verified
+ * 2026-12-04).
+ *
+ * @param[in,out] s Sensor (both channels of the array are configured via
+ *                  the caller loop; only s->sda/s->scl are used).
+ */
+static void bus_pins_sleep_config(sensor_t *s)
+{
+    const gpio_num_t pads[2] = { s->sda, s->scl };
+    for (int i = 0; i < 2; i++) {
+        gpio_sleep_set_direction(pads[i], GPIO_MODE_INPUT);
+        gpio_sleep_set_pull_mode(pads[i], GPIO_PULLUP_ONLY);
+    }
+}
+
 static esp_err_t bus_create(sensor_t *s)
 {
     i2c_master_bus_config_t bus_cfg = {
@@ -471,6 +547,8 @@ static esp_err_t bus_create(sensor_t *s)
                  esp_err_to_name(err));
         return err;
     }
+    bus_pins_sleep_config(s);
+
     ESP_LOGI(TAG, "%s sensor: %s bus ready (SDA %d / SCL %d, %d Hz)", s->name, s->bus_name, s->sda, s->scl,
              SENSOR_I2C_HZ);
 
