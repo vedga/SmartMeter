@@ -1,3 +1,16 @@
+/*
+ * HP-side counterpart of the LP-core pulse counter (ulp/main.c).
+ *
+ * Responsibilities here are deliberately minimal - the LP core counts pulses
+ * on its own, so this file only:
+ *   1. prepares the reed pads for the LP core,
+ *   2. loads and starts the LP binary,
+ *   3. translates the LP counters into per-channel deltas for the meter task.
+ *
+ * The NVS persistence, flow/leak calculation and Zigbee reporting all stay on
+ * the HP core (meter.c): the LP core is a pure counter and must never touch
+ * flash or the Zigbee stack.
+ */
 #include "meter_lp.h"
 
 #include "app_config.h"
@@ -10,21 +23,34 @@
 #include "ulp_lp_core_memory_shared.h"
 #include "ulp_meter.h"
 
-/* Embedded LP-core binary, produced by ulp_embed_binary() in CMakeLists.txt. */
+/*
+ * The LP binary is embedded into the application image by ulp_embed_binary()
+ * in main/CMakeLists.txt; these symbols mark its extents.
+ */
 extern const uint8_t ulp_meter_bin_start[] asm("_binary_ulp_meter_bin_start");
 extern const uint8_t ulp_meter_bin_end[] asm("_binary_ulp_meter_bin_end");
 
 static const char *TAG = "meter_lp";
 
-/* Last LP counter values read by the HP core. */
+/*
+ * LP counter values seen by the HP core during the previous meter_lp_poll().
+ * The delta "LP counter - seen" is the number of new pulses; the LP counters
+ * are reset to 0 by meter_lp_init() before the LP core starts, so the deltas
+ * start from a known point.
+ */
 static uint32_t s_seen[2];
 
 esp_err_t meter_lp_init(uint16_t debounce_ms)
 {
     const gpio_num_t pins[2] = {VEDGA_GPIO_METER1, VEDGA_GPIO_METER2};
 
-    /* LP IOs must be initialised for RTC function before the LP binary loads;
-     * pull-ups are internal (no external resistors on the reed contacts). */
+    /*
+     * The reed pads must be in RTC-IO function BEFORE the LP binary is loaded
+     * (the LP core samples them through the RTC IO block, see the note in
+     * ulp_lp_core_gpio.h). The reed contacts are dry contacts without external
+     * resistors, so the internal pull-up biases the open line high; the LP
+     * core re-enables it for its own context at startup.
+     */
     for (int i = 0; i < 2; i++) {
         ESP_RETURN_ON_ERROR(rtc_gpio_init(pins[i]), TAG, "rtc_gpio_init(%d)", pins[i]);
         ESP_RETURN_ON_ERROR(rtc_gpio_set_direction(pins[i], RTC_GPIO_MODE_INPUT_ONLY), TAG, "direction(%d)", pins[i]);
@@ -36,30 +62,48 @@ esp_err_t meter_lp_init(uint16_t debounce_ms)
                                                 ulp_meter_bin_end - ulp_meter_bin_start),
                         TAG, "load LP binary");
 
-    /* Shared state must be clean before the LP core starts counting. */
+    /*
+     * Reset the shared LP state before the LP core starts counting, so the
+     * deltas in meter_lp_poll() start from a known point (the NVS-backed
+     * counters in meter.c continue from their persisted values).
+     * debounce_us and wake_threshold configure the LP state machine:
+     * wake_threshold = 0 means "wake the HP on every confirmed litre".
+     */
     ulp_pulse0       = 0;
     ulp_pulse1       = 0;
     ulp_events       = 0;
     ulp_debounce_us  = (uint32_t)debounce_ms * 1000;
-    ulp_wake_threshold = 0; /* 0 = wake the HP on every confirmed pulse */
+    ulp_wake_threshold = 0;
     s_seen[0]        = 0;
     s_seen[1]        = 0;
 
-    /* No periodic LP timer: the LP FSM arms it itself around a transition. */
+    /*
+     * The LP state machine arms the LP timer itself only while a transition
+     * is being debounced; there is no periodic LP-timer wakeup, so the shared
+     * auto-sleep duration is cleared (a non-zero value would make the LP
+     * startup schedule a timer alarm after every run).
+     */
     ulp_lp_core_memory_shared_cfg_get()->sleep_duration_us = 0;
     ulp_lp_core_memory_shared_cfg_get()->sleep_duration_ticks = 0;
 
     ulp_lp_core_cfg_t cfg = {
-        /* HP_CPU starts the program once; LP_IO wakes it on a reed edge and
-         * LP_TIMER wakes it for the debounce verification window. */
+        /*
+         * HP_CPU starts the program once; LP_IO wakes the halted LP core when
+         * a reed edge fires; LP_TIMER wakes it again for the debounce
+         * verification window (the program arms that alarm itself).
+         */
         .wakeup_source = ULP_LP_CORE_WAKEUP_SOURCE_HP_CPU
                        | ULP_LP_CORE_WAKEUP_SOURCE_LP_IO
                        | ULP_LP_CORE_WAKEUP_SOURCE_LP_TIMER,
     };
     ESP_RETURN_ON_ERROR(ulp_lp_core_run(&cfg), TAG, "run LP core");
 
-    /* A confirmed pulse wakes the HP out of light sleep, so water updates
-     * promptly instead of waiting for the next poll. */
+    /*
+     * A confirmed pulse wakes the HP core out of light sleep, so water updates
+     * reach z2m within one poll instead of waiting for the keep-alive. Without
+     * this the LP core would still count correctly - the meter task picks the
+     * deltas up at the next 3 s poll - only with up to 3 s of extra latency.
+     */
     ESP_RETURN_ON_ERROR(esp_sleep_enable_ulp_wakeup(), TAG, "enable ULP wakeup");
 
     ESP_LOGI(TAG, "LP core pulse counter started (debounce %u ms)", (unsigned)debounce_ms);
@@ -68,6 +112,13 @@ esp_err_t meter_lp_init(uint16_t debounce_ms)
 
 void meter_lp_poll(uint32_t delta[2])
 {
+    /*
+     * Single aligned 32-bit reads: the LP core may increment the counters
+     * between the two reads, which is harmless (the missed pulse is picked up
+     * on the next poll). The counters never decrease while the LP core runs,
+     * so plain subtraction is safe; meter_lp_init() resets them to zero
+     * before the LP core starts, so the deltas start at zero.
+     */
     uint32_t pulse0 = ulp_pulse0;
     uint32_t pulse1 = ulp_pulse1;
 
