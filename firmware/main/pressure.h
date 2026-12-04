@@ -67,9 +67,6 @@ const pressure_values_t *pressure_values(uint8_t index);
 /** Load calibration from NVS and start the sampling task. */
 esp_err_t pressure_start(void);
 
-/** Configure reporting for the standard pressure/temperature clusters. */
-void pressure_setup_reporting(void);
-
 /** Handle a write to the custom cluster. Returns true if the attribute is a
  *  pressure/temperature one (and was consumed). */
 bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value);

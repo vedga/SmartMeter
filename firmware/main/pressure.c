@@ -4,6 +4,8 @@
 
 #include "driver/i2c_master.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
@@ -73,11 +75,20 @@ typedef struct {
     bool logged_raw; /* one-time dump of the first frame (bench diagnostics) */
 
     pressure_values_t snap; /* public snapshot (seeded into the clusters) */
+
+    /* Explicit report policy (device-initiated; no dependency on the
+     * coordinator's Configure Reporting / reporting destination). */
+    int16_t  rep_mbar;
+    int16_t  rep_temp;
+    uint8_t  rep_status;
+    int64_t  rep_last_us;
 } sensor_t;
 
 /* Factory formula (0.01 C) + linear calibration (scale in per-mille). */
 static int16_t temp_from_raw(const sensor_t *s);
 static void    snapshot_update(sensor_t *s, bool present);
+static void    sensor_report_policy(sensor_t *s, int16_t mbar, int16_t temp);
+static void    sensor_report_status_if_changed(sensor_t *s);
 
 /* Cold line: LP-I2C (the ONLY port whose pins are fixed in silicon: 6/7).
  * Hot line: HP-I2C (any pins, via the GPIO matrix). */
@@ -210,6 +221,7 @@ static void publish_invalid(sensor_t *s)
     publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
                  EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &invalid);
     publish_custom(s->ep, VEDGA_ATTR_SENSOR_STATUS, &s->status);
+    sensor_report_status_if_changed(s);
     esp_zigbee_lock_release();
     s->published_invalid = true;
 }
@@ -310,6 +322,63 @@ static int16_t temp_from_raw(const sensor_t *s)
     return (int16_t)temp;
 }
 
+/* Sends a ZCL Report Attributes for one attribute to the coordinator. The
+ * value is taken from the attribute table (already updated). */
+static void send_attr_report(uint8_t ep, uint16_t cluster, uint16_t attr)
+{
+    ezb_zcl_cmd_ctrl_t ctrl = {
+        .dst_addr   = EZB_ADDRESS_SHORT(0x0000),
+        .dst_ep     = 1,
+        .src_ep     = ep,
+        .cluster_id = cluster,
+        .manuf_code = EZB_ZCL_STD_MANUF_CODE,
+        .fc         = {.direction = 1, .dis_default_rsp = 1},
+    };
+    ezb_zcl_report_attr_cmd_t req = {.cmd_ctrl = ctrl, .payload.attr_id = attr};
+    ezb_zcl_report_attr_cmd_req(&req);
+}
+
+/* Report on change (>=0.5 kPa / >=0.2 C / status) and at least once an hour.
+ * Uses an explicit Report Attributes command, so it does not depend on the
+ * reporting table entry the coordinator creates via Configure Reporting
+ * (that entry has no destination after a reboot and silently drops frames). */
+static void sensor_report_policy(sensor_t *s, int16_t mbar, int16_t temp)
+{
+    if (!ezb_bdb_dev_joined()) {
+        return; /* not joined yet: keep the state stale so the next sample reports */
+    }
+    int64_t now = esp_timer_get_time();
+    bool changed = abs((int)mbar - (int)s->rep_mbar) >= 5 ||
+                   abs((int)temp - (int)s->rep_temp) >= 20 ||
+                   s->rep_status != s->status;
+    bool due     = (now - s->rep_last_us) >= 3600LL * 1000 * 1000;
+
+    if (!changed && !due) {
+        return;
+    }
+    s->rep_mbar    = mbar;
+    s->rep_temp    = temp;
+    s->rep_status  = s->status;
+    s->rep_last_us = now;
+
+    send_attr_report(s->ep, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
+                     EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID);
+    send_attr_report(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
+                     EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID);
+    send_attr_report(s->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_SENSOR_STATUS);
+}
+
+/* Presence can change while the sensor is absent (no pressure sample); report
+ * the status attribute alone so z2m still sees connect/disconnect events. */
+static void sensor_report_status_if_changed(sensor_t *s)
+{
+    if (s->rep_status == s->status) {
+        return;
+    }
+    s->rep_status = s->status;
+    send_attr_report(s->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_SENSOR_STATUS);
+}
+
 static void sensor_poll(sensor_t *s)
 {
     /* Presence is checked every cycle: sensors may be connected or removed
@@ -357,6 +426,7 @@ static void sensor_poll(sensor_t *s)
     publish_custom(s->ep, VEDGA_ATTR_PRESSURE_RAW, &s->raw_p);
     publish_custom(s->ep, VEDGA_ATTR_TEMP_RAW, &s->raw_t);
     publish_custom(s->ep, VEDGA_ATTR_SENSOR_STATUS, &s->status);
+    sensor_report_policy(s, mbar, temp);
     esp_zigbee_lock_release();
 }
 
@@ -485,32 +555,6 @@ esp_err_t pressure_start(void)
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
-}
-
-void pressure_setup_reporting(void)
-{
-    for (int i = 0; i < 2; i++) {
-        const sensor_t *s = &s_sensors[i];
-
-        ezb_zcl_reporting_info_t info = ezb_zcl_reporting_info_find(
-            s->ep, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT, EZB_ZCL_CLUSTER_SERVER,
-            EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, EZB_ZCL_STD_MANUF_CODE);
-        if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
-            ezb_zcl_attr_variable_t delta = {.u16 = 10}; /* 1 kPa */
-            ezb_zcl_reporting_info_update(info, 60, 3600, &delta);
-            ezb_zcl_reporting_start_attr_report(info);
-        }
-
-        info = ezb_zcl_reporting_info_find(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
-                                           EZB_ZCL_CLUSTER_SERVER,
-                                           EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID,
-                                           EZB_ZCL_STD_MANUF_CODE);
-        if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
-            ezb_zcl_attr_variable_t delta = {.u16 = 50}; /* 0.5 C */
-            ezb_zcl_reporting_info_update(info, 60, 3600, &delta);
-            ezb_zcl_reporting_start_attr_report(info);
-        }
-    }
 }
 
 bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)

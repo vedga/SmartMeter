@@ -33,6 +33,7 @@
 #include "ezbee/zcl/cluster/metering_desc.h"
 #include "ezbee/zcl/cluster/ota_upgrade_desc.h"
 #include "ezbee/zcl/cluster/power_config_desc.h"
+#include "ezbee/zcl/zcl_desc.h"
 #include "ezbee/zdo/zdo_dev_srv_disc.h"
 
 static const char *TAG = "app";
@@ -325,6 +326,24 @@ static void add_basic_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
 
+/* The SDK registers the standard Metering and Power Configuration attributes
+ * read-only (access 0x01), so reporting can never be configured for them and
+ * water_N/battery froze in z2m. Mark them reportable on the cluster descriptor
+ * BEFORE the endpoint is registered: after registration the SDK refuses the
+ * change (INV_STATE). */
+static void cluster_mark_reportable(ezb_zcl_cluster_desc_t desc, uint16_t attr_id)
+{
+    ezb_zcl_attr_desc_t attr = ezb_zcl_cluster_get_attr_desc(desc, attr_id, EZB_ZCL_STD_MANUF_CODE);
+    if (!attr) {
+        ESP_LOGW(TAG, "attr 0x%04x not in cluster", attr_id);
+        return;
+    }
+    ezb_zcl_attr_access_t access = ezb_zcl_attr_desc_get_access(attr);
+    if (!(access & EZB_ZCL_ATTR_ACCESS_REPORTING)) {
+        ezb_zcl_attr_desc_set_access(attr, access | EZB_ZCL_ATTR_ACCESS_REPORTING);
+    }
+}
+
 static void add_metering_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
 {
     ezb_zcl_metering_cluster_server_config_t cfg = {
@@ -345,6 +364,10 @@ static void add_metering_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     ezb_zcl_metering_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_METERING_DIVISOR_ID, &divisor);
     ezb_zcl_metering_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_METERING_DEMAND_FORMATTING_ID, &demand_format);
     ezb_zcl_metering_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID, &demand);
+
+    cluster_mark_reportable(desc, EZB_ZCL_ATTR_METERING_CURRENT_SUMMATION_DELIVERED_ID);
+    cluster_mark_reportable(desc, EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID);
+    cluster_mark_reportable(desc, EZB_ZCL_ATTR_METERING_STATUS_ID);
 
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
@@ -384,14 +407,18 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     uint8_t  board_type = VEDGA_BOARD_TYPE; /* read-only board variant id */
     uint16_t battery_mv = 0; /* updated by battery.c via ezb_zcl_set_attr_value */
     uint16_t radio_active = 0; /* permille, updated by battery.c from sleep_mgr */
-    int32_t  press_raw = 0;   /* updated by pressure.c */
-    uint16_t temp_raw = 0;
-    int32_t  press_zero = 0;   /* calibration, loaded from NVS by pressure.c */
-    int32_t  press_ref = 0;
-    uint16_t press_ref_mbar = 0;
-    int16_t  temp_offset = 0;
-    int16_t  temp_scale = 1000; /* per-mille */
-    uint8_t  sensor_status = 0;
+    /* Seed everything from the preloaded snapshot: a read right after join
+     * must return real values, not the defaults (pressure.c fills this in
+     * during pressure_preload(), before the device is created). */
+    const pressure_values_t *pv = pressure_values(index);
+    int32_t  press_raw      = pv ? pv->raw_p : 0;
+    uint16_t temp_raw       = pv ? pv->raw_t : 0;
+    int32_t  press_zero     = pv ? pv->cal_zero : 0;
+    int32_t  press_ref      = pv ? pv->cal_ref : 0;
+    uint16_t press_ref_mbar = pv ? pv->cal_ref_mbar : 0;
+    int16_t  temp_offset    = pv ? pv->temp_offset : 0;
+    int16_t  temp_scale     = pv ? pv->temp_scale : 1000;
+    uint8_t  sensor_status  = pv ? pv->status : 0;
 
     struct {
         uint16_t   id;
@@ -458,6 +485,9 @@ static void add_power_config_cluster(ezb_af_ep_desc_t ep_desc)
                                                &rated_voltage);
     ezb_zcl_power_config_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_MIN_THRESHOLD_ID,
                                                &min_threshold);
+
+    cluster_mark_reportable(desc, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID);
+    cluster_mark_reportable(desc, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID);
 
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
@@ -600,7 +630,8 @@ static void core_action_handler(ezb_zcl_core_action_callback_id_t callback_id, v
     } break;
     case EZB_ZCL_CORE_DEFAULT_RSP_CB_ID: {
         ezb_zcl_cmd_default_rsp_message_t *rsp = (ezb_zcl_cmd_default_rsp_message_t *)message;
-        ESP_LOGD(TAG, "default response: status 0x%02x", rsp->in.status_code);
+        ESP_LOGD(TAG, "default response: status 0x%02x ep%u cluster 0x%04x", rsp->in.status_code,
+                 rsp->info.dst_ep, rsp->info.cluster_id);
     } break;
     default:
         ESP_LOGD(TAG, "ZCL core action: 0x%04lx", (unsigned long)callback_id);
@@ -612,7 +643,6 @@ static void setup_reporting(void)
 {
     meter_setup_reporting();
     battery_setup_reporting();
-    pressure_setup_reporting();
 }
 
 /* One-shot ReportAttributes of the board info to the coordinator. Sent on

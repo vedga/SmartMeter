@@ -1,6 +1,7 @@
 #include "meter.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "app_config.h"
@@ -8,8 +9,11 @@
 #include "storage.h"
 
 #include "driver/gpio.h"
+#include "hal/gpio_ll.h"
+#include "soc/gpio_struct.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -41,7 +45,12 @@ typedef struct {
     uint64_t    base_ml;
     uint16_t    pulses_per_liter;
     uint16_t    debounce_ms;
-    volatile int64_t pending_edge_us; /* edge seen in the ISR, verified in the task */
+    /* Light-sleep pulse state machine (meter_gpio_isr / meter_debounce_cb):
+     * stable is the last confirmed level, the one-shot re-checks the line
+     * after debounce_ms before a pulse is accepted. */
+    volatile bool      stable;
+    esp_timer_handle_t deb_timer;
+    volatile bool      timer_armed;
     uint16_t    leak_after_min;
     uint16_t    flow_window_s;
     int64_t     last_edge_us;
@@ -56,6 +65,13 @@ typedef struct {
     int64_t     flow_start_us;
     uint32_t    flow_lph;
     uint8_t     status;
+
+    /* Explicit (device-initiated) reporting state: last reported values. */
+    uint64_t    rep_total_ml;
+    uint32_t    rep_pulses;
+    uint32_t    rep_lph;
+    int64_t     rep_total_us;
+    int64_t     rep_lph_us;
 } meter_state_t;
 
 static meter_state_t s_meters[METER_COUNT] = {
@@ -291,23 +307,54 @@ static void meter_load(void)
 /* ------------------------------------------------------------------------- */
 /* Pulse handling                                                            */
 /* ------------------------------------------------------------------------- */
+static void meter_debounce_cb(void *arg);
+
+/* Level interrupt: fires when the pin reaches its configured level. The pin is
+ * masked here (a level interrupt would re-fire while the line stays active) and
+ * the wakeup is re-pointed at the opposite level, so a bounce that returns the
+ * line to its old state wakes us out of the debounce sleep instead of costing a
+ * busy wait. The one-shot then verifies the settled level in task context. */
 static void IRAM_ATTR meter_gpio_isr(void *arg)
 {
     uint32_t       index = (uint32_t)arg;
     meter_state_t *m     = &s_meters[index];
-    int64_t        now   = esp_timer_get_time();
 
-    if (now - m->last_edge_us < (int64_t)m->debounce_ms * 1000) {
-        return;
-    }
-    m->last_edge_us = now;
+    gpio_ll_intr_disable(&GPIO, m->gpio);
+    int level = gpio_ll_get_level(&GPIO, m->gpio);
+    /* On this target the sleep wakeup level is taken from int_type. */
+    gpio_ll_set_intr_type(&GPIO, m->gpio, level ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
 
-    /* Counting happens in the task, after the level has been verified. */
-    BaseType_t higher_priority_task_woken = pdFALSE;
-    xQueueSendFromISR(s_queue, &index, &higher_priority_task_woken);
-    if (higher_priority_task_woken) {
-        portYIELD_FROM_ISR();
+    if (!m->timer_armed) {
+        m->timer_armed = true;
+        esp_timer_start_once(m->deb_timer, (uint64_t)m->debounce_ms * 1000);
     }
+}
+
+/* Runs in the esp_timer task after the debounce window: only verifies the
+ * level and re-arms the pin. Counting/NVS/Zigbee stay in the meter task. */
+static void meter_debounce_cb(void *arg)
+{
+    uint32_t       index = (uint32_t)(uintptr_t)arg;
+    meter_state_t *m     = &s_meters[index];
+
+    m->timer_armed = false;
+
+    int level = gpio_get_level(m->gpio);
+    if (level != (int)m->stable) {
+        m->stable = level != 0;
+        if (level == 0) {
+            /* Confirmed close (1 -> 0): one litre. */
+            uint32_t idx = index;
+            xQueueSend(s_queue, &idx, 0);
+        }
+    }
+
+    /* Interrupt and wakeup always point at the NEXT transition, so a still
+     * closed contact does not keep waking us until it opens. */
+    gpio_int_type_t next = m->stable ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL;
+    gpio_set_intr_type(m->gpio, next);
+    gpio_wakeup_enable(m->gpio, next);
+    gpio_intr_enable(m->gpio);
 }
 
 static void meter_publish_values(const meter_state_t *m, uint64_t total_ml, uint32_t pulses)
@@ -321,25 +368,27 @@ static void meter_publish_values(const meter_state_t *m, uint64_t total_ml, uint
     esp_zigbee_lock_release();
 }
 
-static void meter_on_pulse(uint32_t index);
-
-/* A pulse only counts if the contact is still closed after debounce_ms: a
- * single EMI glitch on an unconnected input must not add a litre. */
-static void meter_check_pending(void)
+/* Device-initiated Report Attributes. The reporting table entry the coordinator
+ * creates via Configure Reporting has no destination after a reboot and drops
+ * frames silently, so the meter (like the pressure sensors) reports on its own. */
+static void meter_send_report(uint8_t ep, uint16_t cluster, uint16_t attr)
 {
-    int64_t now = esp_timer_get_time();
-    for (int i = 0; i < METER_COUNT; i++) {
-        meter_state_t *m    = &s_meters[i];
-        int64_t        edge = m->pending_edge_us;
-        if (edge == 0 || now - edge < (int64_t)m->debounce_ms * 1000) {
-            continue;
-        }
-        m->pending_edge_us = 0;
-        if (gpio_get_level(m->gpio) == 0) {
-            meter_on_pulse((uint32_t)i);
-        }
+    if (!ezb_bdb_dev_joined()) {
+        return; /* retried by the next tick: the reported state is not updated */
     }
+    ezb_zcl_cmd_ctrl_t ctrl = {
+        .dst_addr   = EZB_ADDRESS_SHORT(0x0000),
+        .dst_ep     = 1,
+        .src_ep     = ep,
+        .cluster_id = cluster,
+        .manuf_code = EZB_ZCL_STD_MANUF_CODE,
+        .fc         = {.direction = 1, .dis_default_rsp = 1},
+    };
+    ezb_zcl_report_attr_cmd_t req = {.cmd_ctrl = ctrl, .payload.attr_id = attr};
+    ezb_zcl_report_attr_cmd_req(&req);
 }
+
+static void meter_on_pulse(uint32_t index);
 
 static void meter_on_pulse(uint32_t index)
 {
@@ -382,6 +431,8 @@ static void meter_tick(uint32_t seconds)
     uint8_t  status[METER_COUNT];
     bool     demand_changed[METER_COUNT];
     bool     status_changed[METER_COUNT];
+    uint64_t total[METER_COUNT];
+    uint32_t pulses[METER_COUNT];
 
     if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {
         return;
@@ -414,24 +465,53 @@ static void meter_tick(uint32_t seconds)
         m->status         = st;
         demand[i]         = lph;
         status[i]         = st;
+        total[i]          = meter_calc_total_ml(m);
+        pulses[i]         = m->pulse_count;
     }
 
     xSemaphoreGive(s_lock);
 
+    bool joined         = ezb_bdb_dev_joined();
     bool persist_status = false;
     esp_zigbee_lock_acquire(portMAX_DELAY);
     for (int i = 0; i < METER_COUNT; i++) {
         meter_state_t *m = &s_meters[i];
+
+        /* Counter: report when the volume moved, at most once per 2 s while
+         * water flows, and immediately once the flow stops (final value). */
+        if (joined && total[i] != m->rep_total_ml &&
+            (demand[i] == 0 || now - m->rep_total_us >= 2LL * 1000 * 1000)) {
+            m->rep_total_ml = total[i];
+            m->rep_pulses   = pulses[i];
+            m->rep_total_us = now;
+            meter_send_report(m->ep, EZB_ZCL_CLUSTER_ID_METERING,
+                              EZB_ZCL_ATTR_METERING_CURRENT_SUMMATION_DELIVERED_ID);
+            meter_send_report(m->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_PULSE_COUNT);
+        }
+
         if (demand_changed[i]) {
             int32_t value = (int32_t)demand[i];
             ezb_zcl_set_attr_value(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER,
                                    EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID, EZB_ZCL_STD_MANUF_CODE,
                                    &value, false);
+
+            /* Flow: report the movement, but at most every 5 s while it
+             * changes; the drop to zero is always reported. */
+            int32_t delta    = (int32_t)demand[i] - (int32_t)m->rep_lph;
+            bool    stopping = demand[i] == 0 && m->rep_lph != 0;
+            if (joined && (stopping || (abs(delta) >= VEDGA_DEMAND_REPORT_DELTA_LPH &&
+                                        now - m->rep_lph_us >= 5LL * 1000 * 1000))) {
+                m->rep_lph    = demand[i];
+                m->rep_lph_us = now;
+                meter_send_report(m->ep, EZB_ZCL_CLUSTER_ID_METERING,
+                                  EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID);
+            }
         }
         if (status_changed[i]) {
             uint8_t value = status[i];
             ezb_zcl_set_attr_value(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER,
                                    EZB_ZCL_ATTR_METERING_STATUS_ID, EZB_ZCL_STD_MANUF_CODE, &value, false);
+            meter_send_report(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_ATTR_METERING_STATUS_ID);
             persist_status = true;
         }
     }
@@ -454,13 +534,11 @@ static void meter_task(void *arg)
     int64_t last_persist = last_tick;
 
     for (;;) {
+        /* The debounce callback queues an index only for a confirmed close. */
         uint32_t index;
-        if (xQueueReceive(s_queue, &index, pdMS_TO_TICKS(100)) == pdTRUE) {
-            if (index < METER_COUNT) {
-                s_meters[index].pending_edge_us = esp_timer_get_time();
-            }
+        if (xQueueReceive(s_queue, &index, pdMS_TO_TICKS(100)) == pdTRUE && index < METER_COUNT) {
+            meter_on_pulse(index);
         }
-        meter_check_pending();
 
         int64_t now = esp_timer_get_time();
         if (now - last_tick >= (int64_t)METER_TICK_MS * 1000) {
@@ -513,7 +591,7 @@ esp_err_t meter_init(void)
         .mode         = GPIO_MODE_INPUT,
         .pull_up_en   = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type    = GPIO_INTR_NEGEDGE,
+        .intr_type    = GPIO_INTR_LOW_LEVEL, /* reed closes to GND */
     };
     ESP_RETURN_ON_ERROR(gpio_config(&io), TAG, "Failed to configure pulse GPIOs");
 
@@ -523,11 +601,28 @@ esp_err_t meter_init(void)
     }
 
     for (uint32_t i = 0; i < METER_COUNT; i++) {
-        ESP_RETURN_ON_ERROR(gpio_isr_handler_add(s_meters[i].gpio, meter_gpio_isr, (void *)i), TAG,
-                            "Failed to add ISR handler for GPIO%d", s_meters[i].gpio);
-    }
+        meter_state_t *m = &s_meters[i];
+        m->stable        = gpio_get_level(m->gpio) != 0;
 
-    ESP_LOGI(TAG, "Pulse inputs: GPIO%d (meter 1), GPIO%d (meter 2)", VEDGA_GPIO_METER1, VEDGA_GPIO_METER2);
+        const esp_timer_create_args_t targs = {
+            .callback = meter_debounce_cb,
+            .arg      = (void *)(uintptr_t)i,
+            .name     = "meter_deb",
+        };
+        ESP_RETURN_ON_ERROR(esp_timer_create(&targs, &m->deb_timer), TAG, "Failed to create debounce timer");
+
+        /* Wait for the next transition: open -> falling (close), closed ->
+         * rising (release). */
+        gpio_int_type_t next = m->stable ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL;
+        gpio_set_intr_type(m->gpio, next);
+        ESP_RETURN_ON_ERROR(gpio_wakeup_enable(m->gpio, next), TAG, "Failed to enable GPIO wakeup");
+        ESP_RETURN_ON_ERROR(gpio_isr_handler_add(m->gpio, meter_gpio_isr, (void *)(uintptr_t)i), TAG,
+                            "Failed to add ISR handler for GPIO%d", m->gpio);
+    }
+    ESP_RETURN_ON_ERROR(esp_sleep_enable_gpio_wakeup(), TAG, "Failed to enable GPIO sleep wakeup");
+
+    ESP_LOGI(TAG, "Pulse inputs: GPIO%d (meter 1), GPIO%d (meter 2), debounce %u ms",
+             VEDGA_GPIO_METER1, VEDGA_GPIO_METER2, (unsigned)s_meters[0].debounce_ms);
     return ESP_OK;
 }
 
@@ -659,8 +754,11 @@ void meter_setup_reporting(void)
                                         EZB_ZCL_STD_MANUF_CODE);
         if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
             ezb_zcl_attr_variable_t delta = {.u48 = VEDGA_SUMMATION_REPORT_DELTA_ML};
-            ezb_zcl_reporting_info_update(info, VEDGA_REPORT_MIN_S, VEDGA_REPORT_MAX_S, &delta);
-            ezb_zcl_reporting_start_attr_report(info);
+            ezb_err_t u = ezb_zcl_reporting_info_update(info, VEDGA_REPORT_MIN_S, VEDGA_REPORT_MAX_S, &delta);
+            ezb_err_t r = ezb_zcl_reporting_start_attr_report(info);
+            ESP_LOGI(TAG, "rep ep%u sum: found update=%d start=%d", m->ep, (int)u, (int)r);
+        } else {
+            ESP_LOGW(TAG, "rep ep%u sum: NOT FOUND", m->ep);
         }
 
         info = ezb_zcl_reporting_info_find(m->ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
@@ -709,7 +807,8 @@ void meter_force_report(void)
             .cmd_ctrl        = ctrl,
             .payload.attr_id = EZB_ZCL_ATTR_METERING_CURRENT_SUMMATION_DELIVERED_ID,
         };
-        ezb_zcl_report_attr_cmd_req(&req);
+        ezb_err_t err = ezb_zcl_report_attr_cmd_req(&req);
+        ESP_LOGI(TAG, "force report ep%u sum: %d", m->ep, (int)err);
     }
 
     /* Fresh battery snapshot (voltage 0.1 V, percentage, exact mV from the
