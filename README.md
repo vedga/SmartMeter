@@ -3,28 +3,60 @@
 Battery-powered Zigbee end device on **ESP32-C6** that reads two water meters
 via dry-contact (reed) pulse inputs and reports them to **zigbee2mqtt**.
 
-- MCU: ESP32-C6-DevKitC-1-N8 (8 MB flash, IEEE 802.15.4)
+- MCU: ESP32-C6 (Super Mini and DevKitC-1 board variants)
 - Stack: ESP-IDF v5.5 + ESP-Zigbee SDK (`esp-zigbee-lib`, `ezb` API)
-- Role: Zigbee End Device (always-on in stage 1; sleepy mode planned)
+- Role: Zigbee End Device, sleepy (light sleep between polls)
+- Sensing: two reed-switch water meters + two optional JHM1200 pressure /
+  temperature sensors (cold and hot water)
+- Pulse counting runs on the LP (ULP RISC-V) core, independent of the HP core
 - Data model: standard Metering cluster `0x0702` + custom Vedga cluster `0xFC00`
 - OTA: required, via zigbee2mqtt
 - Manufacturer: `Vedga`, model: `Vedga Smart Meter`
 
 ## Hardware
 
-| Signal | Pin |
-|---|---|
-| Meter 1 dry contact | GPIO0 (internal pull-up) |
-| Meter 2 dry contact | GPIO1 (internal pull-up) |
-| Battery ADC (planned) | GPIO3, divider 2:1, currently disabled |
-| RGB LED (board) | GPIO8 |
-| BOOT button (board) | GPIO9 |
+### Pin assignment
 
-Dry contacts connect the GPIO to GND; a pulse is a falling edge.
+| Pin | Connected to | Notes |
+|---|---|---|
+| GPIO0 | Meter 1 reed contact (cold water) | dry contact to GND, internal pull-up |
+| GPIO1 | Meter 2 reed contact (hot water) | dry contact to GND, internal pull-up |
+| GPIO6 | Pressure sensor CH1 (cold) — **SDA** | LP-I2C bus, pins fixed in silicon |
+| GPIO7 | Pressure sensor CH1 (cold) — **SCL** | LP-I2C bus, pins fixed in silicon |
+| GPIO18 | Pressure sensor CH2 (hot) — **SDA** | HP-I2C bus |
+| GPIO19 | Pressure sensor CH2 (hot) — **SCL** | HP-I2C bus |
+| GPIO3 | Battery voltage ADC | divider 253:100, 100 nF to GND (Super Mini) |
+| GPIO8 | WS2812 RGB status LED | on-board |
+| GPIO9 | BOOT button | report / network reset / factory reset |
+| GPIO15 | Blue LED | Super Mini only, off by default |
+| 3V3 | Pressure sensor supply | 100 nF decoupling at each module |
+| GND | Common ground | |
+| 5 V (VBUS) | Board power / 18650 charging (Super Mini) | USB or external supply |
 
-> The battery ADC is disabled in the default build
-> (`VEDGA_BATTERY_ADC_ENABLED 0`) until the divider is confirmed on real
-> hardware. Battery attributes report `0xFF` (unknown).
+A dry contact connects the GPIO to GND; the **LP core** (ULP RISC-V
+coprocessor) counts a pulse when the line stays low for the debounce window
+(default 50 ms), independently of the HP core state.
+
+### Pressure sensors (optional, hot-pluggable)
+
+Both channels use **KY-3V3-IIC** modules (JHM1200 die, 0…10 bar, I2C address
+`0x78`, supply 3.3 V). Wire colours follow the module marking:
+
+| Channel | Sensor type | Bus / endpoint | Wire colour | Signal | Pin |
+|---|---|---|---|---|---|
+| **Cold water (EP1)** | KY-3V3-IIC (JHM1200), 10 bar, addr `0x78` | LP-I2C | 🟥 red | V+ | 3V3 |
+| | | | 🟨 yellow | SDA | GPIO6 |
+| | | | ⬜ white | SCL | GPIO7 |
+| | | | ⬛ black | V− | GND |
+| **Hot water (EP2)** | KY-3V3-IIC (JHM1200), 10 bar, addr `0x78` | HP-I2C | 🟥 red | V+ | 3V3 |
+| | | | 🟨 yellow | SDA | GPIO18 |
+| | | | ⬜ white | SCL | GPIO19 |
+| | | | ⬛ black | V− | GND |
+
+- I2C runs at 100 kHz with internal pull-ups; both modules ship with the same
+  address (`0x78`) — they live on **two separate buses**, one per channel.
+- Sensors are optional: connect/disconnect them at runtime, presence is
+  reported as `sensor_present_1/2` in zigbee2mqtt.
 
 ## Requirements
 
@@ -119,14 +151,17 @@ image tool.
 
 ## Status
 
-Stage 1 is implemented and tested end-to-end: always-on ZED, pulse counting
-with debounce, Metering + custom cluster reporting, OTA client with rollback,
-RGB status LED, and BOOT-button control (report / network reset / factory
-reset). The 0.10 line adds millilitre accounting, instantaneous flow, a latched
-continuous-flow (leak) alarm with acknowledgement, a configurable base reading,
-and a persisted Basic `LocationDescription`. Sleepy mode, battery measurement
-on final hardware, and line-level noise hardening are next. See `AGENTS.md`
-for the full specification, the LED mode table, and open questions.
+Release **v0.13.0** is verified end-to-end: sleepy Zigbee End Device (light
+sleep between polls), reed pulse counting on the LP core, standard Metering +
+custom cluster with device-initiated reporting, two JHM1200 pressure /
+temperature channels (report on change), battery ADC, OTA client with
+rollback, RGB status LED and BOOT-button control (report / network reset /
+factory reset).
+
+NOTE: the 0.13.0 install build samples the pressure sensors every 2 s (the
+site has mains power); the next OTA release (0.13.1) returns the period to
+60 s. See `AGENTS.md` for the full specification, known pitfalls and open
+questions.
 
 ## License
 
