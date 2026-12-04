@@ -101,6 +101,7 @@ void sleep_mgr_init(void)
         (gpio_num_t)VEDGA_GPIO_METER2,
     };
 
+#if CONFIG_VEDGA_METER_SOURCE_HP_FSM
     /* Reed inputs must keep their pull-up and stay inputs while the
      * peripherals are powered down in light sleep. The per-pin wakeup LEVEL is
      * owned by the meter pulse state machine (it flips to the next transition),
@@ -109,6 +110,7 @@ void sleep_mgr_init(void)
         ESP_ERROR_CHECK(gpio_sleep_set_direction(wake_pins[i], GPIO_MODE_INPUT));
         ESP_ERROR_CHECK(gpio_sleep_set_pull_mode(wake_pins[i], GPIO_PULLUP_ONLY));
     }
+#endif
 
     esp_pm_config_t pm_cfg = {
         .max_freq_mhz       = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,

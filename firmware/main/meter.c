@@ -8,6 +8,10 @@
 #include "pressure.h"
 #include "storage.h"
 
+#if CONFIG_VEDGA_METER_SOURCE_LP_CORE
+#include "meter_lp.h"
+#endif
+
 #include "driver/gpio.h"
 #include "hal/gpio_ll.h"
 #include "soc/gpio_struct.h"
@@ -307,6 +311,8 @@ static void meter_load(void)
 /* ------------------------------------------------------------------------- */
 /* Pulse handling                                                            */
 /* ------------------------------------------------------------------------- */
+#if CONFIG_VEDGA_METER_SOURCE_HP_FSM
+
 static void meter_debounce_cb(void *arg);
 
 /* Level interrupt: fires when the pin reaches its configured level. The pin is
@@ -356,6 +362,8 @@ static void meter_debounce_cb(void *arg)
     gpio_wakeup_enable(m->gpio, next);
     gpio_intr_enable(m->gpio);
 }
+
+#endif /* CONFIG_VEDGA_METER_SOURCE_HP_FSM */
 
 static void meter_publish_values(const meter_state_t *m, uint64_t total_ml, uint32_t pulses)
 {
@@ -534,11 +542,23 @@ static void meter_task(void *arg)
     int64_t last_persist = last_tick;
 
     for (;;) {
+#if CONFIG_VEDGA_METER_SOURCE_LP_CORE
+        /* The LP core owns the counting; drain the new pulses here. */
+        uint32_t delta[METER_COUNT];
+        meter_lp_poll(delta);
+        for (int i = 0; i < METER_COUNT; i++) {
+            for (uint32_t k = 0; k < delta[i]; k++) {
+                meter_on_pulse((uint32_t)i);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+#else
         /* The debounce callback queues an index only for a confirmed close. */
         uint32_t index;
         if (xQueueReceive(s_queue, &index, pdMS_TO_TICKS(100)) == pdTRUE && index < METER_COUNT) {
             meter_on_pulse(index);
         }
+#endif
 
         int64_t now = esp_timer_get_time();
         if (now - last_tick >= (int64_t)METER_TICK_MS * 1000) {
@@ -586,6 +606,7 @@ esp_err_t meter_init(void)
     s_queue = xQueueCreate(METER_QUEUE_LEN, sizeof(uint32_t));
     ESP_RETURN_ON_FALSE(s_queue, ESP_ERR_NO_MEM, TAG, "Failed to create queue");
 
+#if CONFIG_VEDGA_METER_SOURCE_HP_FSM
     gpio_config_t io = {
         .pin_bit_mask = (1ULL << VEDGA_GPIO_METER1) | (1ULL << VEDGA_GPIO_METER2),
         .mode         = GPIO_MODE_INPUT,
@@ -621,8 +642,13 @@ esp_err_t meter_init(void)
     }
     ESP_RETURN_ON_ERROR(esp_sleep_enable_gpio_wakeup(), TAG, "Failed to enable GPIO sleep wakeup");
 
-    ESP_LOGI(TAG, "Pulse inputs: GPIO%d (meter 1), GPIO%d (meter 2), debounce %u ms",
-             VEDGA_GPIO_METER1, VEDGA_GPIO_METER2, (unsigned)s_meters[0].debounce_ms);
+    ESP_LOGI(TAG, "Pulse source: HP FSM, GPIO%d/%d, debounce %u ms", VEDGA_GPIO_METER1,
+             VEDGA_GPIO_METER2, (unsigned)s_meters[0].debounce_ms);
+#else
+    ESP_RETURN_ON_ERROR(meter_lp_init(s_meters[0].debounce_ms), TAG, "LP pulse counter init");
+    ESP_LOGI(TAG, "Pulse source: LP core, GPIO%d/%d, debounce %u ms", VEDGA_GPIO_METER1,
+             VEDGA_GPIO_METER2, (unsigned)s_meters[0].debounce_ms);
+#endif
     return ESP_OK;
 }
 

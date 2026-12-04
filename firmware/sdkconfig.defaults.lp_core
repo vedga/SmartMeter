@@ -1,0 +1,8 @@
+# Experimental LP-core pulse counter backend.
+# Include this file AFTER the board defaults:
+#   idf.py -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;<board defaults>;sdkconfig.defaults.lp_core"
+# (tools/build.sh takes the board defaults; append this one for an LP build.)
+CONFIG_VEDGA_METER_SOURCE_LP_CORE=y
+CONFIG_ULP_COPROC_ENABLED=y
+CONFIG_ULP_COPROC_TYPE_LP_CORE=y
+CONFIG_ULP_COPROC_RESERVE_MEM=8128
