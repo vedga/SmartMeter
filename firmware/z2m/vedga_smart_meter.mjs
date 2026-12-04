@@ -247,8 +247,9 @@ const definition = {
      * v6: pressure/temperature sensors (0x0403/0x0402 + calibration attrs).
      * v7: split custom-cluster reads (one 15-attr read overflows the ZCL frame).
      * v8: same split reads on EP2 (diag/cal groups were EP1-only).
-     * v9: temp_scale attribute (0xFC00/0x0011) for the temperature calibration. */
-    version: '9',
+     * v9: temp_scale attribute (0xFC00/0x0011) for the temperature calibration.
+     * v10: configure reporting for msPressureMeasurement/msTemperatureMeasurement. */
+    version: '10',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -362,6 +363,15 @@ const definition = {
         ]).catch(() => {});
 
         for (const ep of [ep1, ep2]) {
+            // Pressure/temperature: let z2m configure the reporting (the
+            // device-side reporting_info_find is not reliable for these).
+            await ep.configureReporting('msPressureMeasurement', [
+                {attribute: 'measuredValue', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 10},
+            ]).catch(() => {});
+            await ep.configureReporting('msTemperatureMeasurement', [
+                {attribute: 'measuredValue', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 50},
+            ]).catch(() => {});
+
             await ep.configureReporting('seMetering', [
                 {attribute: 'currentSummDelivered', minimumReportInterval: 1, maximumReportInterval: 3600, reportableChange: 1000},
                 {attribute: 'instantaneousDemand', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 5},
