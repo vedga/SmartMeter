@@ -1243,6 +1243,16 @@ Namespace `vedga` — только счётчики и настройки. По�
 |---|---|---|---|
 | `meter.c` `meter_persist_locked` | `m{1,2}_cnt/base/ppl/deb/leak/win/lflag` | `meter` | дебаунс: 5 с после импульса / 60 с при потоке; leak-latch — сразу |
 | `main.c` `location_persist` | `m{1,2}_loc` | `ctrl` (через `CTRL_SAVE_LOCATION`) | запись LocationDescription из z2m |
+
+> **LocationDescription (Basic 0x0010):** хранится как ZCL-строка
+> `[длина][текст ≤16]`; **длина — авторитет, NUL-терминатора в буфере нет**.
+> В NVS пишется строкой через временный C-буфер, собранный по длине
+> (`memcpy(len) + '\0'`); загрузка читает в буфер большего размера и
+> **обрезает** длинные значения, а не стирает их. Старый баг (без терминатора)
+> уводил `nvs_set_str` за границу буфера, сохранял строку >16 символов, и при
+> следующей загрузке `ESP_ERR_NVS_INVALID_LENGTH` трактовался как «ключа нет» —
+> значение стиралось (проявлялось на холодном канале, т.к. его буфер стоит
+> перед буфером горячего).
 | `pressure.c` `pressure_persist_dirty` | `p{1,2}_zero/refraw/refmbar/toff` | `pressure` (task notification) | запись калибровки из z2m |
 | `meter.c` `meter_erase_nvs` | `erase_all` | `ctrl` | factory reset |
 
