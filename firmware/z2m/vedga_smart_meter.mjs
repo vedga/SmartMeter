@@ -249,9 +249,10 @@ const definition = {
      * v8: same split reads on EP2 (diag/cal groups were EP1-only).
      * v9: temp_scale attribute (0xFC00/0x0011) for the temperature calibration.
      * v10: configure reporting for msPressureMeasurement/msTemperatureMeasurement.
+     * v12: pressure/temperature report on change (min 1 s, delta 0.5 kPa / 0.2 C).
      * v11: configure reporting for the custom battery_mv/radio_active/sensor_status
      *      (device-side reporting_info_find+update is not authoritative). */
-    version: '11',
+    version: '12',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -374,11 +375,14 @@ const definition = {
         for (const ep of [ep1, ep2]) {
             // Pressure/temperature: let z2m configure the reporting (the
             // device-side reporting_info_find is not reliable for these).
+            // Report on change: the sampling period in the firmware already
+            // limits the rate (60 s in production), so a small minimum
+            // interval just means "send as soon as the value moves".
             await ep.configureReporting('msPressureMeasurement', [
-                {attribute: 'measuredValue', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 10},
+                {attribute: 'measuredValue', minimumReportInterval: 1, maximumReportInterval: 3600, reportableChange: 5},
             ]).catch(() => {});
             await ep.configureReporting('msTemperatureMeasurement', [
-                {attribute: 'measuredValue', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 50},
+                {attribute: 'measuredValue', minimumReportInterval: 1, maximumReportInterval: 3600, reportableChange: 20},
             ]).catch(() => {});
 
             await ep.configureReporting('seMetering', [

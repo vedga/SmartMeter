@@ -20,7 +20,7 @@ static const char *TAG = "pressure";
 
 /* JHM1200: same fixed address on both modules -> one bus per pipe. */
 #define SENSOR_I2C_ADDR      0x78
-#define SENSOR_READ_PERIOD   60  /* seconds */
+#define SENSOR_READ_PERIOD   VEDGA_PRESSURE_PERIOD_S /* seconds */
 #define SENSOR_I2C_HZ        100000
 
 /* Command: start a conversion; the status byte's bit5 is "busy". */

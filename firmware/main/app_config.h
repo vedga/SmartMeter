@@ -74,6 +74,13 @@
 /* Fast poll interval used right after network activity, in milliseconds. */
 #define VEDGA_FAST_POLL_INTERVAL_MS 200
 
+/* Pressure/temperature sampling period, seconds. 60 s is the production value
+ * (water pressure changes slowly, the sensors are nearly free energy-wise);
+ * shorter values are for bench tests only. */
+#ifndef VEDGA_PRESSURE_PERIOD_S
+#define VEDGA_PRESSURE_PERIOD_S 2
+#endif
+
 /* Measurement instrumentation for the discharge test: periodic report of
  * BatteryVoltageMv (0xFC00/0x0009). 0 = on-demand only (production: saves
  * battery, the value is read on configure/BOOT). 900 = every 15 min, one
