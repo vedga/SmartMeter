@@ -14,6 +14,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  host-tests:
+    name: Host tests (LP counter logic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: espressif/idf:release-v5.5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build and run the host tests
+        shell: bash
+        run: |
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
+          cd firmware/components/lpc_core/host_test
+          idf.py -DIDF_TARGET=linux -B build build
+          ./build/lpc_core_host_test.elf
+
+  z2m-tests:
+    name: z2m converter tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install and run the converter tests
+        run: |
+          cd firmware/z2m
+          npm ci
+          npm test
+
   build:
     name: ESP-IDF build (ESP32-C6)
     runs-on: ubuntu-latest

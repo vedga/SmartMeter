@@ -1,0 +1,4 @@
+# Bounce measurement session (manual bench work, see AGENTS.md section 18):
+# the app runs the bounce session instead of the automated test suite.
+# Build: SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.bounce"
+CONFIG_LPC_BOUNCE_SESSION=y

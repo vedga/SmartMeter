@@ -1,0 +1,21 @@
+# Common settings of the on-target test app (DevKitC-1 defaults).
+# For the Super Mini add sdkconfig.defaults.supermini through SDKCONFIG_DEFAULTS.
+
+# LP program: the same configuration as the firmware (see sdkconfig.defaults).
+CONFIG_ULP_COPROC_ENABLED=y
+CONFIG_ULP_COPROC_TYPE_LP_CORE=y
+CONFIG_ULP_COPROC_RESERVE_MEM=8128
+
+# Console: DevKitC-1 uses the CH343 UART bridge (ttyACM0).
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+# Test app: a single application partition is enough.
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+
+# LP test hooks: injected pin levels and the hang test (see main/Kconfig.projbuild).
+CONFIG_LPC_TEST_HOOKS=y
+CONFIG_UNITY_ENABLE_IDF_TEST_RUNNER=n

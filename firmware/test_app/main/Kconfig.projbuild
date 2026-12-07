@@ -1,0 +1,27 @@
+menu "Vedga on-target tests"
+
+    config LPC_TEST_HOOKS
+        bool "Enable LP test hooks"
+        default y
+        help
+            Compiles the LP test hooks into the LP program: injected pin levels
+            (the HPC drives the pulse state machine without jumper wires) and
+            the hang path (the LP core spins forever to exercise the watchdog).
+
+    config LPC_BOUNCE_SESSION
+        bool "Bounce measurement session instead of the test suite"
+        default n
+        help
+            Runs a manual measurement session on the real reed pads instead of
+            the automated suite: the LP core counts while the operator touches
+            GPIO0/GPIO1 to GND with a wire, and the bounce diagnostics
+            (edges, unstable windows, longest series) are printed live.
+
+    config LPC_BOUNCE_SESSION_S
+        int "Bounce session duration, seconds"
+        depends on LPC_BOUNCE_SESSION
+        default 240
+        help
+            How long the session prints the live counters.
+
+endmenu

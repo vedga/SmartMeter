@@ -1,0 +1,9 @@
+# Super Mini overrides for the on-target test app.
+
+# Console: the native USB-Serial/JTAG is the primary console; never open the
+# CDC port with a terminal (DTR/RTS reset the chip into download mode).
+CONFIG_ESP_CONSOLE_UART_DISABLED=y
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

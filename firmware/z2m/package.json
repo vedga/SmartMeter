@@ -1,0 +1,14 @@
+{
+  "name": "vedga-smart-meter-converter",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "description": "Host tests of the Vedga Smart Meter external converter for zigbee2mqtt",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "zigbee-herdsman": "11.2.0",
+    "zigbee-herdsman-converters": "26.125.0"
+  }
+}

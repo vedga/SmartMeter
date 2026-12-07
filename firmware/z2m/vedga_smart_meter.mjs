@@ -27,7 +27,8 @@ const VEDGA_MANUF = 0x1234;
 const ATTR = {
     pulseCount: 0x0000,
     pulsesPerLiter: 0x0001,
-    debounceMs: 0x0002,
+    /* 0x0002 is free: it used to be DebounceMs, now a compile-time constant in
+     * the LP program (LPC_COUNTER_DEBOUNCE_MS). */
     leakAfterMinutes: 0x0003,
     leakAck: 0x0004,
     flowWindowSeconds: 0x0005,
@@ -43,6 +44,7 @@ const ATTR = {
     tempOffset: 0x000f,
     sensorStatus: 0x0010,
     tempScale: 0x0011,
+    lpRestarts: 0x0012,
 };
 
 // Basic cluster HWVersion -> board variant (interview reads genBasic 0-7,
@@ -151,6 +153,9 @@ const fzVedgaCustom = {
         if (ep === 1 && data[ATTR.radioActive] !== undefined) {
             result.radio_active_permille = Number(data[ATTR.radioActive]);
         }
+        if (ep === 1 && data[ATTR.lpRestarts] !== undefined) {
+            result.lp_restarts = Number(data[ATTR.lpRestarts]);
+        }
         if (data[ATTR.sensorStatus] !== undefined) {
             const st = Number(data[ATTR.sensorStatus]);
             result[`sensor_status_${ep}`] = st;
@@ -252,8 +257,9 @@ const definition = {
      * v12: pressure/temperature report on change (min 1 s, delta 0.5 kPa / 0.2 C).
      * v13: re-configure after the metering/battery REPORTING fix (water_N live).
      * v11: configure reporting for the custom battery_mv/radio_active/sensor_status
-     *      (device-side reporting_info_find+update is not authoritative). */
-    version: '13',
+     *      (device-side reporting_info_find+update is not authoritative).
+     * v14: LpRestarts (0xFC00/0x0012) diagnostic, DebounceMs (0x0002) removed. */
+    version: '14',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -322,6 +328,8 @@ const definition = {
         e.numeric('radio_active_permille', ea.STATE).withUnit('‰').withCategory('diagnostic')
             .withDescription('Diagnostic: per-mille of 1/min radio probes with the radio actively RX/TX ' +
                              '(0 = sleeps between polls, ~1000 = radio never sleeps)'),
+        e.numeric('lp_restarts', ea.STATE).withCategory('diagnostic')
+            .withDescription('Automatic LP core restarts by the safety net (read-only)'),
         e.text('location_1', ea.ALL).withDescription('Meter 1 location'),
         e.text('location_2', ea.ALL).withDescription('Meter 2 location'),
     ],
@@ -345,7 +353,7 @@ const definition = {
         const vedgaCore = [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes, ATTR.flowWindowSeconds,
             ATTR.baseVolumeMl];
         const vedgaDiag = [ATTR.boardType, ATTR.radioActive, ATTR.batteryMv, ATTR.sensorStatus,
-            ATTR.pressureRaw, ATTR.tempRaw];
+            ATTR.pressureRaw, ATTR.tempRaw, ATTR.lpRestarts];
         const vedgaCal = [ATTR.pressureZeroRaw, ATTR.pressureRefRaw, ATTR.pressureRefMbar, ATTR.tempOffset,
             ATTR.tempScale];
 

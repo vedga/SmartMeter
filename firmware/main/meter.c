@@ -2,8 +2,10 @@
  * Water meter: two reed-switch channels (GPIO0 / GPIO1), one litre per pulse.
  *
  * Division of labour:
- *   - The LP core (ulp/main.c) counts pulses: it wakes on the reed edges and
- *     increments its counters in LP RAM, independent of the HP core state.
+ *   - The LP core (components/lpc_core) counts pulses: it wakes on the reed
+ *     edges and increments its counters in LP RAM, independent of the HP core
+ *     state. components/lpc_link is the HPC-side bridge: start, pulse deltas,
+ *     timer requests and the safety net.
  *   - This module owns everything else: it drains the LP counters, keeps the
  *     authoritative NVS-backed counters, computes the volume/flow/leak state
  *     and updates/reports the Zigbee Metering cluster (0x0702).
@@ -24,7 +26,7 @@
 #include "pressure.h"
 #include "storage.h"
 
-#include "meter_lp.h"
+#include "lpc_link.h"
 
 #include "esp_check.h"
 #include "esp_log.h"
@@ -55,6 +57,13 @@ static const char *TAG = "meter";
 #define METER_TICK_MS      1000
 #define FLOW_RING_MAX_S    VEDGA_FLOW_WINDOW_S_MAX
 
+/*
+ * The LP program is embedded by this component (ulp_embed_binary(ulp_lpc ...)
+ * in main/CMakeLists.txt); its bounds are passed to lpc_link, which loads it.
+ */
+extern const uint8_t ulp_lpc_bin_start[] asm("_binary_ulp_lpc_bin_start");
+extern const uint8_t ulp_lpc_bin_end[] asm("_binary_ulp_lpc_bin_end");
+
 /* One reed-switch channel: counters, calibration and reporting state. */
 typedef struct {
     uint8_t     ep;               /* Zigbee endpoint carrying this meter.   */
@@ -63,7 +72,6 @@ typedef struct {
     uint32_t    pulse_count;      /* Confirmed pulses, persisted in NVS.    */
     uint64_t    base_ml;          /* Initial reading in ml (z2m-writeable). */
     uint16_t    pulses_per_liter;
-    uint16_t    debounce_ms;      /* Reed debounce window, ms (z2m-writeable). */
     uint16_t    leak_after_min;   /* Flow duration that latches the leak flag. */
     uint16_t    flow_window_s;    /* Instantaneous-demand averaging window.    */
     bool        dirty;            /* Counters/settings changed since the last persist. */
@@ -93,7 +101,6 @@ static meter_state_t s_meters[METER_COUNT] = {
         .ep               = VEDGA_EP_METER1,
         .gpio             = VEDGA_GPIO_METER1,
         .pulses_per_liter = VEDGA_PULSES_PER_LITER_DEFAULT,
-        .debounce_ms      = VEDGA_DEBOUNCE_MS_DEFAULT,
         .leak_after_min   = VEDGA_LEAK_AFTER_MINUTES_DEFAULT,
         .flow_window_s    = VEDGA_FLOW_WINDOW_S_DEFAULT,
     },
@@ -101,7 +108,6 @@ static meter_state_t s_meters[METER_COUNT] = {
         .ep               = VEDGA_EP_METER2,
         .gpio             = VEDGA_GPIO_METER2,
         .pulses_per_liter = VEDGA_PULSES_PER_LITER_DEFAULT,
-        .debounce_ms      = VEDGA_DEBOUNCE_MS_DEFAULT,
         .leak_after_min   = VEDGA_LEAK_AFTER_MINUTES_DEFAULT,
         .flow_window_s    = VEDGA_FLOW_WINDOW_S_DEFAULT,
     },
@@ -233,11 +239,6 @@ uint16_t meter_pulses_per_liter(uint8_t index)
     return index < METER_COUNT ? s_meters[index].pulses_per_liter : VEDGA_PULSES_PER_LITER_DEFAULT;
 }
 
-uint16_t meter_debounce_ms(uint8_t index)
-{
-    return index < METER_COUNT ? s_meters[index].debounce_ms : VEDGA_DEBOUNCE_MS_DEFAULT;
-}
-
 uint16_t meter_leak_after_min(uint8_t index)
 {
     return index < METER_COUNT ? s_meters[index].leak_after_min : VEDGA_LEAK_AFTER_MINUTES_DEFAULT;
@@ -303,8 +304,6 @@ static void meter_persist_locked(void)
         ok = ok && nvs_set_u64(handle, key, m->base_ml) == ESP_OK;
         snprintf(key, sizeof(key), "m%d_ppl", i + 1);
         ok = ok && nvs_set_u16(handle, key, m->pulses_per_liter) == ESP_OK;
-        snprintf(key, sizeof(key), "m%d_deb", i + 1);
-        ok = ok && nvs_set_u16(handle, key, m->debounce_ms) == ESP_OK;
         snprintf(key, sizeof(key), "m%d_leak", i + 1);
         ok = ok && nvs_set_u16(handle, key, m->leak_after_min) == ESP_OK;
         snprintf(key, sizeof(key), "m%d_win", i + 1);
@@ -337,9 +336,8 @@ static void meter_persist(void)
 /**
  * Load counters and settings from NVS into the channel states.
  *
- * Missing keys silently keep the defaults; nonsensical persisted values
- * (pulses_per_liter == 0 would divide by zero, debounce_ms == 0 would accept
- * every bounce) are replaced by the defaults.
+ * Missing keys silently keep the defaults; a nonsensical persisted value
+ * (pulses_per_liter == 0 would divide by zero) is replaced by the default.
  *
  * Called once from meter_init(), before the Zigbee device is created, so the
  * attribute table is seeded with the restored values.
@@ -362,8 +360,6 @@ static void meter_load(void)
         nvs_get_u64(handle, key, &m->base_ml);
         snprintf(key, sizeof(key), "m%d_ppl", i + 1);
         nvs_get_u16(handle, key, &m->pulses_per_liter);
-        snprintf(key, sizeof(key), "m%d_deb", i + 1);
-        nvs_get_u16(handle, key, &m->debounce_ms);
         snprintf(key, sizeof(key), "m%d_leak", i + 1);
         nvs_get_u16(handle, key, &m->leak_after_min);
         snprintf(key, sizeof(key), "m%d_win", i + 1);
@@ -373,9 +369,6 @@ static void meter_load(void)
 
         if (m->pulses_per_liter == 0) {
             m->pulses_per_liter = VEDGA_PULSES_PER_LITER_DEFAULT;
-        }
-        if (m->debounce_ms == 0) {
-            m->debounce_ms = VEDGA_DEBOUNCE_MS_DEFAULT;
         }
         m->flow_window_s = meter_clamp_window(m->flow_window_s);
         m->leak_latched  = lflag != 0;
@@ -625,6 +618,24 @@ static void meter_tick(uint32_t seconds)
  *
  * @param arg Unused (FreeRTOS task entry).
  */
+/**
+ * Publish the LP core restart counter after the safety net restarted it.
+ *
+ * The value lives in RTC memory (lpc_link) and is read-only from ZCL. Called
+ * from the meter task, which may take the Zigbee lock (it is not a callback).
+ */
+static void meter_publish_lp_restarts(void)
+{
+    uint16_t restarts = lpc_link_restart_count();
+
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    for (uint8_t ep = VEDGA_EP_METER1; ep <= VEDGA_EP_METER2; ep++) {
+        ezb_zcl_set_attr_value(ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
+                               VEDGA_ATTR_LP_RESTARTS, EZB_ZCL_STD_MANUF_CODE, &restarts, false);
+    }
+    esp_zigbee_lock_release();
+}
+
 static void meter_task(void *arg)
 {
     (void)arg;
@@ -639,10 +650,12 @@ static void meter_task(void *arg)
          * no pulse is lost, only the z2m latency is up to one poll. */
         static int lp_diag_ticks;
         if (++lp_diag_ticks % 600 == 0) {
-            meter_lp_diag(); /* LP liveness diagnostic: once a minute */
+            lpc_link_diag(); /* LP state diagnostic: once a minute */
         }
         uint32_t delta[METER_COUNT];
-        meter_lp_poll(delta);
+        if (lpc_link_poll(delta) & LPC_LINK_EV_RESTARTED) {
+            meter_publish_lp_restarts();
+        }
         for (int i = 0; i < METER_COUNT; i++) {
             for (uint32_t k = 0; k < delta[i]; k++) {
                 meter_on_pulse((uint32_t)i);
@@ -695,8 +708,8 @@ static void meter_task(void *arg)
  * seeded with these values, so the first coordinator read returns the real
  * counters instead of zeros.
  *
- * The LP core itself is started later by meter_start() -> meter_lp_init(),
- * after the pads have been prepared for RTC-IO use.
+ * The LP core itself is started here by lpc_link_init(), after the pads have
+ * been prepared for RTC-IO use.
  *
  * @return ESP_OK, or ESP_ERR_NO_MEM when the meter mutex cannot be created.
  */
@@ -716,15 +729,16 @@ esp_err_t meter_init(void)
      * firmware - it survives HP resets, until the first event that resets the
      * LP domain. Never remove it.
      */
-    ESP_RETURN_ON_ERROR(meter_lp_init(s_meters[0].debounce_ms), TAG, "LP pulse counter init");
+    ESP_RETURN_ON_ERROR(lpc_link_init(VEDGA_GPIO_METER1, VEDGA_GPIO_METER2,
+                                      ulp_lpc_bin_start, ulp_lpc_bin_end),
+                        TAG, "LP pulse counter init");
 
     return ESP_OK;
 }
 
 /**
- * Create the meter task, which starts the LP core (meter_lp_init) and then
- * loops forever draining LP pulse deltas, running the periodic tick and
- * persisting dirty channels.
+ * Create the meter task, which loops forever draining LP pulse deltas, running
+ * the periodic tick and persisting dirty channels.
  *
  * @return ESP_OK, or ESP_ERR_NO_MEM when the task cannot be created.
  */
@@ -741,7 +755,7 @@ esp_err_t meter_start(void)
 /* ------------------------------------------------------------------------- */
 /**
  * Handler for ZCL writes into the custom cluster (0xFC00) that belong to a
- * meter: pulses-per-litre, debounce, leak threshold/ack, flow window, base
+ * meter: pulses-per-litre, leak threshold/ack, flow window, base
  * volume. Pressure/temperature calibration is forwarded to pressure.c.
  *
  * Context: the Zigbee stack calls this from its own task while it already
@@ -792,11 +806,6 @@ void meter_write_attr_cb(uint8_t ep_id, uint16_t attr_id, void *new_value, uint1
             uint16_t value = *(uint16_t *)new_value;
             m->pulses_per_liter = value ? value : 1;
             publish_total       = true;
-        } break;
-
-        case VEDGA_ATTR_DEBOUNCE_MS: {
-            uint16_t value = *(uint16_t *)new_value;
-            m->debounce_ms = value ? value : VEDGA_DEBOUNCE_MS_DEFAULT;
         } break;
 
         case VEDGA_ATTR_LEAK_AFTER_MINUTES: {
@@ -1012,7 +1021,6 @@ void meter_erase_nvs(void)
             m->pulse_count      = 0;
             m->base_ml          = 0;
             m->pulses_per_liter = VEDGA_PULSES_PER_LITER_DEFAULT;
-            m->debounce_ms      = VEDGA_DEBOUNCE_MS_DEFAULT;
             m->leak_after_min   = VEDGA_LEAK_AFTER_MINUTES_DEFAULT;
             m->flow_window_s    = VEDGA_FLOW_WINDOW_S_DEFAULT;
             m->leak_latched     = false;

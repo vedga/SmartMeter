@@ -17,10 +17,10 @@
 #define VEDGA_DATE_CODE         "\x08" "20261126"
 
 /* Plain firmware version string (for logs); keep in sync with the length prefix. */
-#define VEDGA_FW_VERSION  "0.13.1"
+#define VEDGA_FW_VERSION  "0.14.0"
 #define VEDGA_SW_BUILD_ID "\x06" VEDGA_FW_VERSION
 
-#define VEDGA_APP_VERSION 21
+#define VEDGA_APP_VERSION 22
 
 /* ------------------------------------------------------------------------- */
 /* Board selection (pins, LED layout, console, OTA image type)               */
@@ -98,7 +98,7 @@
 /* ZCL file version: [app release][app build][stack release][stack build].
  * 0.12.5 -> app 0.12 / build 5; stack 0.0 / build 0. Must increase monotonically.
  * VEDGA_OTA_IMAGE_TYPE (per board) comes from the board header above. */
-#define VEDGA_OTA_FILE_VERSION  0x0D010000u
+#define VEDGA_OTA_FILE_VERSION  0x0E000000u
 
 /* ------------------------------------------------------------------------- */
 /* Endpoints                                                                 */
@@ -114,7 +114,8 @@
 enum {
     VEDGA_ATTR_PULSE_COUNT        = 0x0000, /* uint32, read + report */
     VEDGA_ATTR_PULSES_PER_LITER   = 0x0001, /* uint16, read/write + persist */
-    VEDGA_ATTR_DEBOUNCE_MS        = 0x0002, /* uint16, read/write + persist */
+    /* 0x0002 is free: it used to be DebounceMs, now a compile-time constant in
+     * the LP program (LPC_COUNTER_DEBOUNCE_MS). */
     VEDGA_ATTR_LEAK_AFTER_MINUTES = 0x0003, /* uint16, read/write + persist, 0 = off */
     VEDGA_ATTR_LEAK_ACK           = 0x0004, /* uint16, write action: clears the leak latch */
     VEDGA_ATTR_FLOW_WINDOW_S      = 0x0005, /* uint16, read/write + persist, 10..3600 s */
@@ -133,6 +134,7 @@ enum {
     VEDGA_ATTR_TEMP_OFFSET        = 0x000F, /* int16, read/write + persist: temperature offset, 0.01 C */
     VEDGA_ATTR_SENSOR_STATUS      = 0x0010, /* uint8, read + report: bit0 present, bit1 read error, bit2 bus error */
     VEDGA_ATTR_TEMP_SCALE         = 0x0011, /* int16, read/write + persist: temperature scale, per-mille */
+    VEDGA_ATTR_LP_RESTARTS        = 0x0012, /* uint16, read-only + report: automatic LP core restarts */
 };
 
 /* ------------------------------------------------------------------------- */
@@ -143,7 +145,6 @@ enum {
  * headers in main/boards/. */
 
 #define VEDGA_PULSES_PER_LITER_DEFAULT 1
-#define VEDGA_DEBOUNCE_MS_DEFAULT      50
 
 /* Leak detector: continuous flow longer than this many minutes sets Status bit0.
  * 0 disables the detector. Stored per meter and configurable from z2m. */

@@ -42,7 +42,6 @@ void meter_erase_nvs(void);
 uint32_t meter_pulse_count(uint8_t index);
 uint64_t meter_total_ml(uint8_t index);
 uint16_t meter_pulses_per_liter(uint8_t index);
-uint16_t meter_debounce_ms(uint8_t index);
 uint16_t meter_leak_after_min(uint8_t index);
 uint16_t meter_flow_window_s(uint8_t index);
 uint64_t meter_base_ml(uint8_t index);
@@ -50,7 +49,7 @@ uint8_t  meter_status_bits(uint8_t index);
 
 /**
  * Zigbee write callback for the meter's custom-cluster attributes
- * (pulses-per-litre, debounce, leak threshold/ack, flow window, base volume;
+ * (pulses-per-litre, leak threshold/ack, flow window, base volume;
  * pressure calibration is forwarded to pressure.c). Runs in the Zigbee task:
  * only mutates state and asks for a persist - it must not publish attributes
  * or touch NVS directly.

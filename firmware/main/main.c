@@ -1,6 +1,7 @@
 #include "app_config.h"
 #include "battery.h"
 #include "button.h"
+#include "lpc_link.h"
 #include "meter.h"
 #include "ota.h"
 #include "pressure.h"
@@ -416,7 +417,7 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
 
     uint32_t pulses     = meter_pulse_count(index);
     uint16_t ppl        = meter_pulses_per_liter(index);
-    uint16_t deb        = meter_debounce_ms(index);
+    uint16_t lp_restarts = lpc_link_restart_count();
     uint16_t leak_after = meter_leak_after_min(index);
     uint16_t leak_ack   = 0;
     uint16_t flow_win   = meter_flow_window_s(index);
@@ -445,7 +446,7 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     } attrs[] = {
         {VEDGA_ATTR_PULSE_COUNT,        EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &pulses},
         {VEDGA_ATTR_PULSES_PER_LITER,   EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &ppl},
-        {VEDGA_ATTR_DEBOUNCE_MS,        EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &deb},
+        {VEDGA_ATTR_LP_RESTARTS,        EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &lp_restarts},
         {VEDGA_ATTR_LEAK_AFTER_MINUTES, EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &leak_after},
         {VEDGA_ATTR_LEAK_ACK,           EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &leak_ack},
         {VEDGA_ATTR_FLOW_WINDOW_S,      EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &flow_win},
@@ -673,6 +674,7 @@ static void report_board_info(void)
         uint16_t attr;
     } items[] = {
         {VEDGA_EP_METER1, VEDGA_ATTR_BOARD_TYPE},
+        {VEDGA_EP_METER1, VEDGA_ATTR_LP_RESTARTS},
         {VEDGA_EP_METER1, VEDGA_ATTR_PULSE_COUNT},
     };
 

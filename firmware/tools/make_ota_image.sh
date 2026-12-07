@@ -67,6 +67,14 @@ FILE_VERSION="$(read_hex_from "$CFG" VEDGA_OTA_FILE_VERSION)"
 [ -n "$IMAGE_TYPE" ]   || die "VEDGA_OTA_IMAGE_TYPE not found in $BOARD_CFG"
 [ -n "$FILE_VERSION" ] || die "VEDGA_OTA_FILE_VERSION not found in app_config.h"
 
+# AGENTS.md section 17: a release image is built only with green tests. The
+# host tests cover the pure LP-counter logic, the Node tests cover the z2m
+# converter; the on-target tests run on the bench (tools/test.sh target).
+echo "Running host tests ..."
+"$ROOT/tools/test.sh" host
+echo "Running z2m converter tests ..."
+"$ROOT/tools/test.sh" z2m
+
 mkdir -p "$OUT_DIR"
 
 echo "Building OTA image for ${BOARD}: manuf=$MANUF_ID image=$IMAGE_TYPE version=$FILE_VERSION"

@@ -7,6 +7,17 @@ firmware/sdkconfig.old
 firmware/managed_components/
 firmware/.espressif/
 firmware/dependencies.lock.tmp
+# Host-test (Linux target) build trees and per-project sdkconfig
+firmware/components/*/host_test/build/
+firmware/components/*/host_test/sdkconfig
+firmware/components/*/host_test/sdkconfig.old
+# On-target test app build tree
+firmware/test_app/build/
+firmware/test_app/build-*/
+firmware/test_app/sdkconfig
+firmware/test_app/sdkconfig.old
+# z2m converter tests
+firmware/z2m/node_modules/
 
 # Secrets / environment
 .env
