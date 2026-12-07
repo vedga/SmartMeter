@@ -17,10 +17,10 @@
 #define VEDGA_DATE_CODE         "\x08" "20261207"
 
 /* Plain firmware version string (for logs); keep in sync with the length prefix. */
-#define VEDGA_FW_VERSION  "0.16.1"
+#define VEDGA_FW_VERSION  "0.17.0"
 #define VEDGA_SW_BUILD_ID "\x06" VEDGA_FW_VERSION
 
-#define VEDGA_APP_VERSION 25
+#define VEDGA_APP_VERSION 26
 
 /* ------------------------------------------------------------------------- */
 /* Board selection (pins, LED layout, console, OTA image type)               */
@@ -73,6 +73,12 @@
 #define VEDGA_PRESSURE_PERIOD_S 2
 #endif
 
+/* Reed contact diagnostics: a bounce series longer than this many level
+ * changes (since power-on) sets the "noisy contact" bit of ChannelStatus.
+ * A healthy reed gives 1-3 changes per transition; the bench wire gave up
+ * to 7. Heuristic - revisit after field observations. */
+#define VEDGA_COUNTER_NOISY_SERIES 20
+
 /* ------------------------------------------------------------------------- */
 /* Manufacturer / OTA                                                        */
 /* ------------------------------------------------------------------------- */
@@ -81,7 +87,7 @@
 /* ZCL file version: [app release][app build][stack release][stack build].
  * 0.12.5 -> app 0.12 / build 5; stack 0.0 / build 0. Must increase monotonically.
  * VEDGA_OTA_IMAGE_TYPE (per board) comes from the board header above. */
-#define VEDGA_OTA_FILE_VERSION  0x10010000u
+#define VEDGA_OTA_FILE_VERSION  0x11000000u
 
 /* ------------------------------------------------------------------------- */
 /* Endpoints                                                                 */
@@ -97,24 +103,20 @@
 enum {
     VEDGA_ATTR_PULSE_COUNT        = 0x0000, /* uint32, read + report */
     VEDGA_ATTR_PULSES_PER_LITER   = 0x0001, /* uint16, read/write + persist */
-    /* 0x0002 is free: it used to be DebounceMs, now a compile-time constant in
-     * the LP program (LPC_COUNTER_DEBOUNCE_MS). */
-    VEDGA_ATTR_LEAK_AFTER_MINUTES = 0x0003, /* uint16, read/write + persist, 0 = off */
-    VEDGA_ATTR_LEAK_ACK           = 0x0004, /* uint16, write action: clears the leak latch */
-    VEDGA_ATTR_FLOW_WINDOW_S      = 0x0005, /* uint16, read/write + persist, 10..3600 s */
-    VEDGA_ATTR_BASE_VOLUME_ML     = 0x0006, /* uint48, read/write + persist, initial reading */
-    VEDGA_ATTR_BOARD_TYPE         = 0x0007, /* uint8, read-only (reported on join): board variant */
-    VEDGA_ATTR_BATTERY_MV         = 0x0009, /* uint16, read-only (reported): pack voltage, mV */
-    /* Pressure/temperature sensors (JHM1200, one per pipe) */
-    VEDGA_ATTR_PRESSURE_RAW       = 0x000A, /* int32, read-only: raw 24-bit pressure from the sensor */
-    VEDGA_ATTR_TEMP_RAW           = 0x000B, /* uint16, read-only: raw temperature from the sensor */
-    VEDGA_ATTR_PRESSURE_ZERO_RAW  = 0x000C, /* int32, read/write + persist: raw at 0 bar */
-    VEDGA_ATTR_PRESSURE_REF_RAW   = 0x000D, /* int32, read/write + persist: raw at the reference pressure */
-    VEDGA_ATTR_PRESSURE_REF_MBAR  = 0x000E, /* uint16, read/write + persist: reference pressure, mbar (0.001 bar) */
-    VEDGA_ATTR_TEMP_OFFSET        = 0x000F, /* int16, read/write + persist: temperature offset, 0.01 C */
-    VEDGA_ATTR_SENSOR_STATUS      = 0x0010, /* uint8, read + report: bit0 present, bit1 read error, bit2 bus error */
-    VEDGA_ATTR_TEMP_SCALE         = 0x0011, /* int16, read/write + persist: temperature scale, per-mille */
-    VEDGA_ATTR_LP_RESTARTS        = 0x0012, /* uint16, read-only + report: automatic LP core restarts */
+    VEDGA_ATTR_LEAK_AFTER_MINUTES = 0x0002, /* uint16, read/write + persist, 0 = off; default 120 min */
+    VEDGA_ATTR_LEAK_ACK           = 0x0003, /* uint16, write action: clears the leak latch */
+    VEDGA_ATTR_FLOW_WINDOW_S      = 0x0004, /* uint16, read/write + persist, 10..3600 s */
+    VEDGA_ATTR_SET_CURRENT_ML     = 0x0005, /* uint48, write action: set the current meter reading (m3*1e6) */
+    VEDGA_ATTR_BOARD_TYPE         = 0x0006, /* uint8, read-only (reported on join): board variant */
+    VEDGA_ATTR_BATTERY_MV         = 0x0007, /* uint16, read-only (reported): pack voltage, mV */
+    /* Per-channel calibration and diagnostics (one instance per endpoint) */
+    VEDGA_ATTR_PRESSURE_SET_MBAR  = 0x0008, /* uint16, write action: the current raw is captured for this pressure */
+    VEDGA_ATTR_TEMP_SET_POINT     = 0x0009, /* int16, write action (0.01 C): the current raw_t is captured for this temperature */
+    VEDGA_ATTR_CHANNEL_STATUS     = 0x000A, /* uint8, read + report: bit0 sensor present, bit1 read error,
+                                              * bit2 bus error, bit3 noisy reed contact */
+    /* Device-wide diagnostics */
+    VEDGA_ATTR_DEVICE_STATUS      = 0x000B, /* uint8, read + report (EP1): bit0 LP core was restarted
+                                              * by the safety net; 1..7 reserved */
 };
 
 /* ------------------------------------------------------------------------- */
@@ -128,7 +130,7 @@ enum {
 
 /* Leak detector: continuous flow longer than this many minutes sets Status bit0.
  * 0 disables the detector. Stored per meter and configurable from z2m. */
-#define VEDGA_LEAK_AFTER_MINUTES_DEFAULT 1440
+#define VEDGA_LEAK_AFTER_MINUTES_DEFAULT 120
 
 /* Sliding window for InstantaneousDemand, in seconds. */
 #define VEDGA_FLOW_WINDOW_S_DEFAULT 60

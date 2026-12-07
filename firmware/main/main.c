@@ -72,7 +72,7 @@ static const char *TAG = "app";
 /* Button / device control                                                   */
 /* ------------------------------------------------------------------------- */
 typedef enum {
-    CTRL_REPORT,
+    CTRL_SERVICE, /* open the service window (never in the Zigbee cb) */
     CTRL_NET_RESET,
     CTRL_FACTORY_RESET,
     CTRL_SAVE_LOCATION, /* persist LocationDescription (never in the Zigbee cb) */
@@ -203,21 +203,6 @@ static void location_persist(void)
     nvs_close(handle);
 }
 
-static void device_annce_cb(const ezb_zdo_device_annce_req_result_t *result, void *user_ctx)
-{
-    (void)result;
-    (void)user_ctx;
-}
-
-static void do_report(void)
-{
-    esp_zigbee_lock_acquire(portMAX_DELAY);
-    ezb_zdo_device_annce_req_t req = {.cb = device_annce_cb, .user_ctx = NULL};
-    ezb_zdo_device_annce_req(&req);
-    meter_force_report();
-    esp_zigbee_lock_release();
-}
-
 static void do_net_reset(void)
 {
     /* net_mgr keeps the cycle awake until the asynchronous leave finishes. */
@@ -226,19 +211,40 @@ static void do_net_reset(void)
 
 static void do_factory_reset(void)
 {
+    /* The wake cycle holds while the flag is set (stay_awake_if_needed), so
+     * nothing can go to deep sleep in the middle of the reset. */
     s_factory_reset = true;
     storage_pause(); /* no persistence between erase and restart */
     meter_erase_nvs();
 
+    /* The policy (leave? + grace) is pure wake_core logic; the mechanics are
+     * the net_mgr leave machinery shared with the network-reset gesture. The
+     * wait is essential: a flat 2-s delay let the restart overtake the
+     * leave/persistence, the device booted still knowing its network and
+     * rejoined without permit-join (07.12, bench). The bound covers the
+     * force-removed case too, where the leave is never answered. */
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    if (ezb_bdb_dev_joined()) {
-        ezb_bdb_reset_via_local_action();
-    }
+    const bool joined = ezb_bdb_dev_joined();
     esp_zigbee_lock_release();
+    const wake_factory_plan_t plan = wake_core_factory_reset_plan(joined);
 
     status_led_set_mode(LED_MODE_FACTORY_RESET_ARMED);
-    vTaskDelay(pdMS_TO_TICKS(2000));
+
+    if (plan.leave) {
+        net_mgr_expect_reset();
+        net_mgr_reset_network();
+        while (net_mgr_reset_pending()) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+
     esp_restart();
+}
+
+/** True while a factory reset is in flight (the wake cycle holds for it). */
+bool app_factory_reset_in_flight(void)
+{
+    return s_factory_reset;
 }
 
 static void button_event_handler(button_event_t event)
@@ -246,9 +252,9 @@ static void button_event_handler(button_event_t event)
     ctrl_cmd_t cmd;
     switch (event) {
     case BUTTON_EVENT_SHORT_PRESS:
-        ESP_LOGI(TAG, "button: report");
+        ESP_LOGI(TAG, "button: service window");
         status_led_pulse(0, 48, 48, 100); /* cyan activity pulse */
-        cmd = CTRL_REPORT;
+        cmd = CTRL_SERVICE;
         break;
     case BUTTON_EVENT_NETWORK_RESET:
         ESP_LOGI(TAG, "button: network reset");
@@ -274,8 +280,8 @@ static void control_task(void *arg)
     for (;;) {
         if (xQueueReceive(s_ctrl_queue, &cmd, portMAX_DELAY) == pdTRUE) {
             switch (cmd) {
-            case CTRL_REPORT:
-                do_report();
+            case CTRL_SERVICE:
+                wake_mgr_service_open();
                 break;
             case CTRL_NET_RESET:
                 do_net_reset();
@@ -387,25 +393,29 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
 
     uint32_t pulses     = meter_pulse_count(index);
     uint16_t ppl        = meter_pulses_per_liter(index);
-    uint16_t lp_restarts = lpc_link_restart_count();
     uint16_t leak_after = meter_leak_after_min(index);
     uint16_t leak_ack   = 0;
     uint16_t flow_win   = meter_flow_window_s(index);
-    uint64_t base_ml    = meter_base_ml(index);
     uint8_t  board_type = VEDGA_BOARD_TYPE; /* read-only board variant id */
     uint16_t battery_mv = 0; /* updated by battery.c via ezb_zcl_set_attr_value */
     /* Seed everything from the preloaded snapshot: a read right after join
      * must return real values, not the defaults (pressure.c fills this in
      * by pressure_init(), before the device is created). */
     const pressure_values_t *pv = pressure_values(index);
-    int32_t  press_raw      = pv ? pv->raw_p : 0;
-    uint16_t temp_raw       = pv ? pv->raw_t : 0;
-    int32_t  press_zero     = pv ? pv->cal_zero : 0;
-    int32_t  press_ref      = pv ? pv->cal_ref : 0;
-    uint16_t press_ref_mbar = pv ? pv->cal_ref_mbar : 0;
-    int16_t  temp_offset    = pv ? pv->temp_offset : 0;
-    int16_t  temp_scale     = pv ? pv->temp_scale : 1000;
-    uint8_t  sensor_status  = pv ? pv->status : 0;
+
+    /* Per-channel diagnostics: sensor bits from the last reading + the reed
+     * contact quality from the LP bounce diagnostics. */
+    uint8_t channel_status = (pv ? pv->status : 0)
+        | (lpc_link_series_max(index) >= VEDGA_COUNTER_NOISY_SERIES ? 0x08 : 0);
+    /* Device-wide diagnostics (EP1): the LP safety net restarted the counter. */
+    uint8_t device_status = (lpc_link_restart_count() != 0) ? 0x01 : 0x00;
+
+    /* Write-only calibration actions are seeded with the values a fresh read
+     * would produce: after the device captures its own point, the reported
+     * value equals what the operator entered. */
+    uint64_t set_current_ml = meter_total_ml(index);
+    uint16_t pressure_set_mbar = (pv && pv->present) ? (uint16_t)pv->mbar : 0;
+    int16_t  temp_set_point    = pv ? pv->temp : 0;
 
     struct {
         uint16_t   id;
@@ -415,21 +425,15 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     } attrs[] = {
         {VEDGA_ATTR_PULSE_COUNT,        EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &pulses},
         {VEDGA_ATTR_PULSES_PER_LITER,   EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &ppl},
-        {VEDGA_ATTR_LP_RESTARTS,        EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &lp_restarts},
         {VEDGA_ATTR_LEAK_AFTER_MINUTES, EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &leak_after},
-        {VEDGA_ATTR_LEAK_ACK,           EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &leak_ack},
+        {VEDGA_ATTR_LEAK_ACK,           EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_WRITE,                                &leak_ack},
         {VEDGA_ATTR_FLOW_WINDOW_S,      EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &flow_win},
-        {VEDGA_ATTR_BASE_VOLUME_ML,     EZB_ZCL_ATTR_TYPE_UINT48, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &base_ml},
+        {VEDGA_ATTR_SET_CURRENT_ML,     EZB_ZCL_ATTR_TYPE_UINT48, EZB_ZCL_ATTR_ACCESS_WRITE,                                &set_current_ml},
         {VEDGA_ATTR_BOARD_TYPE,         EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &board_type},
         {VEDGA_ATTR_BATTERY_MV,         EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv},
-        {VEDGA_ATTR_PRESSURE_RAW,       EZB_ZCL_ATTR_TYPE_INT32,  EZB_ZCL_ATTR_ACCESS_READ,                               &press_raw},
-        {VEDGA_ATTR_TEMP_RAW,           EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ,                               &temp_raw},
-        {VEDGA_ATTR_PRESSURE_ZERO_RAW,  EZB_ZCL_ATTR_TYPE_INT32,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &press_zero},
-        {VEDGA_ATTR_PRESSURE_REF_RAW,   EZB_ZCL_ATTR_TYPE_INT32,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &press_ref},
-        {VEDGA_ATTR_PRESSURE_REF_MBAR,  EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &press_ref_mbar},
-        {VEDGA_ATTR_TEMP_OFFSET,        EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &temp_offset},
-        {VEDGA_ATTR_SENSOR_STATUS,      EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &sensor_status},
-        {VEDGA_ATTR_TEMP_SCALE,         EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,   &temp_scale},
+        {VEDGA_ATTR_PRESSURE_SET_MBAR,  EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_WRITE,                                &pressure_set_mbar},
+        {VEDGA_ATTR_TEMP_SET_POINT,     EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_WRITE,                                &temp_set_point},
+        {VEDGA_ATTR_CHANNEL_STATUS,     EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &channel_status},
     };
 
     for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
@@ -441,6 +445,17 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
                                                              attrs[i].access, attrs[i].value);
         if (err != 0) {
             ESP_LOGE(TAG, "custom attr 0x%04x add failed: 0x%x (ep%u)", attrs[i].id, err, ep_desc);
+        }
+    }
+
+    /* Device-wide diagnostics live on EP1 only. */
+    if (index == 0) {
+        ezb_err_t err = ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_DEVICE_STATUS,
+                                                             EZB_ZCL_ATTR_TYPE_UINT8,
+                                                             EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING,
+                                                             &device_status);
+        if (err != 0) {
+            ESP_LOGE(TAG, "custom attr 0x%04x add failed: 0x%x (ep%u)", VEDGA_ATTR_DEVICE_STATUS, err, ep_desc);
         }
     }
 

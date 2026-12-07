@@ -32,7 +32,7 @@ find_node() {
 run_host() {
     # shellcheck disable=SC1091
     . "$IDF_PATH/export.sh" >/dev/null
-    for suite in lpc_core wake_core; do
+    for suite in lpc_core wake_core calib_core; do
         echo "== host tests: ${suite} =="
         (
             cd "$ROOT/components/${suite}/host_test"

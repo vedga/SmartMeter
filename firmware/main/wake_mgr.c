@@ -62,6 +62,12 @@ static const char *TAG = "wake";
  *  wake_core_reset() on a cold start). */
 RTC_DATA_ATTR static wake_state_t s_state;
 
+/** Service-window request from the control task (short BOOT press). A plain
+ *  volatile flag: the control task must not touch s_state directly (a 64-bit
+ *  RTC write is not atomic on RV32), and the wake cycle consumes the request
+ *  at its own safe points. */
+static volatile bool s_svc_requested;
+
 /** The Zigbee model exists in this boot (the stack task was started). The
  *  liveness-only cycle of the unjoined mode does not start it, so publishing
  *  attributes there would touch a non-existent ZCL table. */
@@ -86,11 +92,15 @@ static const char *cause_str(esp_reset_reason_t reason, esp_sleep_wakeup_cause_t
     return cause == ESP_SLEEP_WAKEUP_ULP ? "lp-timer" : "watchdog-timer";
 }
 
-/** Drain the LP deltas; republish the LP restart counter on a watchdog restart. */
+/** Drain the LP deltas; refresh DeviceStatus on a watchdog restart (bit0 is
+ *  reported by the BOARD group on the next flush). */
 static void drain_lp(uint32_t delta[2])
 {
     if (lpc_link_poll(delta) & LPC_LINK_EV_RESTARTED) {
-        meter_publish_lp_restarts();
+        if (s_stack_started) {
+            report_mgr_device_status_now();
+        }
+        ESP_LOGW(TAG, "LP core was restarted by the safety net");
     }
 }
 
@@ -115,17 +125,21 @@ static void apply_delta(const uint32_t delta[2])
     }
 }
 
-/** Stay awake while BOOT is held (gestures) or an OTA download is running. */
+/** Stay awake while BOOT is held (gestures), an OTA download is running, or
+ *  a network/factory reset is in flight (the restart must win the race). */
 static void stay_awake_if_needed(void)
 {
     const bool held = button_is_down();
-    if (!held && !ota_is_holding_awake() && !net_mgr_reset_pending()) {
+    if (!held && !ota_is_holding_awake() && !net_mgr_reset_pending() &&
+        !app_factory_reset_in_flight()) {
         return;
     }
 
-    ESP_LOGI(TAG, "staying awake: %s%s%s", ota_is_holding_awake() ? "OTA download " : "",
-             held ? "BOOT held " : "", net_mgr_reset_pending() ? "network reset" : "");
-    while (button_is_down() || ota_is_holding_awake() || net_mgr_reset_pending()) {
+    ESP_LOGI(TAG, "staying awake: %s%s%s%s", ota_is_holding_awake() ? "OTA download " : "",
+             held ? "BOOT held " : "", net_mgr_reset_pending() ? "network reset " : "",
+             app_factory_reset_in_flight() ? "factory reset " : "");
+    while (button_is_down() || ota_is_holding_awake() || net_mgr_reset_pending() ||
+           app_factory_reset_in_flight()) {
         uint32_t delta[2];
         drain_lp(delta);
         apply_delta(delta);
@@ -324,6 +338,71 @@ static void join_window_tick(void)
     apply_delta(delta);
 }
 
+/** Switch the stack poll cadence (the lock is taken by callers' context). */
+static void set_poll_fast(bool fast)
+{
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_nwk_set_keepalive_interval(fast ? WAKE_SETTLE_POLL_MS : VEDGA_POLL_INTERVAL_MS);
+    ezb_nwk_set_fast_poll_interval(fast ? WAKE_SETTLE_POLL_MS : VEDGA_FAST_POLL_INTERVAL_MS);
+    esp_zigbee_lock_release();
+}
+
+/** Consume a pending BOOT request and tell whether the window is open now. */
+static bool service_window_due(void)
+{
+    if (s_svc_requested) {
+        s_svc_requested = false;
+        wake_core_service_open(&s_state, now_rtc(), WAKE_SERVICE_WINDOW_S);
+        ESP_LOGI(TAG, "service window opened/extended (%d s)", WAKE_SERVICE_WINDOW_S);
+    }
+    return wake_core_service_active(&s_state, now_rtc());
+}
+
+/**
+ * Service window (task 20): stay awake with a fast poll while the window is
+ * open; re-read the sensors about once a second and report every change, so
+ * the operator sees the live pressure while calibrating and the z2m commands
+ * (current volume, set points, leak ack) are guaranteed to arrive.
+ */
+static void service_window_run(void)
+{
+    if (!service_window_due()) {
+        return;
+    }
+
+    ESP_LOGI(TAG, "service window: %lld s left",
+             (long long)((s_state.svc_until_us - now_rtc()) / 1000000));
+    set_poll_fast(true);
+    battery_measure_now();
+
+    while (service_window_due()) {
+        /* Drain the counter at the hold cadence so no litre is lost. */
+        for (int i = 0; i < 10 && wake_core_service_active(&s_state, now_rtc()); i++) {
+            uint32_t delta[2];
+            drain_lp(delta);
+            apply_delta(delta);
+            vTaskDelay(pdMS_TO_TICKS(WAKE_HOLD_TICK_MS));
+        }
+        if (!wake_core_service_active(&s_state, now_rtc())) {
+            break;
+        }
+        pressure_collect_now();
+
+        bool full = false;
+        const uint32_t sent = report_mgr_flush(&s_state, now_rtc(), &full);
+        (void)sent;
+    }
+
+    ESP_LOGI(TAG, "service window closed");
+    set_poll_fast(false);
+}
+
+void wake_mgr_service_open(void)
+{
+    /* Control-task context: only raise the flag (see the note above). */
+    s_svc_requested = true;
+}
+
 /** Enter deep sleep; never returns. */
 static void sleep_now(uint32_t sleep_ms)
 {
@@ -471,6 +550,13 @@ void wake_mgr_run(void)
             ESP_LOGI(TAG, "report(loop %lu): mask=0x%02lx", (unsigned long)iter,
                      (unsigned long)sent);
         }
+    }
+
+    /* Service window (task 20): a short BOOT press opened a 5-minute awake
+     * period for calibration/configuration; commands only arrive while the
+     * device polls fast, so the window runs its own loop here. */
+    if (net == WAKE_NET_JOINED) {
+        service_window_run();
     }
 
     /* Step 6: plan the sleep and go. A wait that timed out is "unreachable". */

@@ -111,13 +111,21 @@ idf.py -p /dev/ttyACM0 flash
    - `water_1` / `water_2` — total volume in **m³** (3 decimals);
    - `flow_1` / `flow_2` — instantaneous flow in **L/h**;
    - `leak_1` / `leak_2` — latched continuous-flow alarm;
-   - `leak_after_hours_1/2`, `flow_window_1/2`, `base_1/2` — leak threshold,
-     flow window and initial meter reading (settable);
+   - `leak_after_minutes_1/2` (default 120), `flow_window_1/2` — leak
+     threshold and flow averaging window (settable);
    - `location_1` / `location_2` — free-text location (persisted on the device);
    - battery (`battery`, `voltage`) on EP1.
 
-   `base_*` is added to the pulse-derived volume, so the reported total matches
-   the physical meter register. Set it once when installing the adapter.
+   To sync the totals with the physical meter register, enter the dial reading
+   into `current_1/2` (m³): the device recomputes its offset so the reported
+   value matches. Pressure and temperature never need raw values: write the
+   manometer/thermometer reading into `pressure_cal_1/2` / `temp_cal_1/2` and
+   the device captures its own sensor reading as the calibration point.
+
+   All of this needs the device awake: press BOOT (short presses until one
+   lands in the wake window) to open the 5-minute **service window** — the
+   device stays awake, re-reads the sensors every second and reports every
+   change immediately, so z2m commands are guaranteed to arrive.
 
 ## OTA update
 

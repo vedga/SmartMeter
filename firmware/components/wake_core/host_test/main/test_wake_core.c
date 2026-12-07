@@ -27,7 +27,7 @@ static wake_cur_t cur_base(void)
     c.lph[1]          = 20;
     c.status[0]       = 0;
     c.status[1]       = 0;
-    c.restarts        = 0;
+    c.device_status   = 0;
     c.sensor_ok[0]    = true;
     c.sensor_ok[1]    = true;
     c.mbar[0]         = 2950; /* 295.0 kPa */
@@ -101,19 +101,24 @@ static void test_meter_change_reports_its_channel(void)
     TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_METER0), mask);
 }
 
-/* Restarts belong to both meter groups. */
-static void test_restarts_report_both_meters(void)
+/* DeviceStatus (0.17.0, replaces LpRestarts) rides with the BOARD group: an
+ * LP restart must reach the coordinator, the board itself never changes. */
+static void test_device_status_reports_board_group(void)
 {
     wake_state_t st;
     int64_t now;
     steady_state(&st, &now);
 
     wake_cur_t cur = cur_base();
-    cur.restarts = 1;
+    cur.device_status = 0x01; /* LP core was restarted */
     bool full;
     uint32_t mask = wake_core_report_plan(&st, now + 2 * SEC, &cur, &full);
-    TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_METER0) | WAKE_GROUP_BIT(WAKE_GROUP_METER1),
-                             mask);
+    TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_BOARD), mask);
+
+    /* Committed: no re-report while the bit stays the same. */
+    wake_core_report_commit(&st, now + 2 * SEC, mask, false, &cur);
+    mask = wake_core_report_plan(&st, now + 4 * SEC, &cur, &full);
+    TEST_ASSERT_EQUAL_UINT32(0, mask);
 }
 
 /* Demand: >= 5 l/h moves are reported, smaller ones are not; a drop to zero
@@ -572,6 +577,44 @@ static void test_sleep_plan(void)
  * main() and calls app_main(); the process is terminated explicitly after the
  * summary so the runner gets the exit status.
  */
+/* --- service window (task 20) --------------------------------------------- */
+
+static void test_service_window_open_extend_expire(void)
+{
+    wake_state_t st;
+    wake_core_reset(&st);
+    const int64_t t0 = 1000 * SEC;
+
+    TEST_ASSERT_FALSE(wake_core_service_active(&st, t0));
+
+    /* Open for WAKE_SERVICE_WINDOW_S. */
+    wake_core_service_open(&st, t0, WAKE_SERVICE_WINDOW_S);
+    TEST_ASSERT_TRUE(wake_core_service_active(&st, t0 + 1 * SEC));
+    TEST_ASSERT_TRUE(wake_core_service_active(&st, t0 + (WAKE_SERVICE_WINDOW_S - 1) * SEC));
+    TEST_ASSERT_FALSE(wake_core_service_active(&st, t0 + WAKE_SERVICE_WINDOW_S * SEC));
+
+    /* A repeated press before the expiry extends the window, never shortens. */
+    wake_core_service_open(&st, t0 + 10 * SEC, WAKE_SERVICE_WINDOW_S);
+    TEST_ASSERT_TRUE(wake_core_service_active(&st, t0 + WAKE_SERVICE_WINDOW_S * SEC));
+    TEST_ASSERT_FALSE(wake_core_service_active(&st, t0 + (10 + WAKE_SERVICE_WINDOW_S) * SEC));
+}
+
+/* --- factory reset policy (task 20, 07.12 bench finding) ------------------- */
+
+static void test_factory_reset_plan(void)
+{
+    /* Joined: leave + a bounded grace so the cleared NIB/keys reach NVS
+     * before the restart (the flat 2-s wait let the device rejoin). */
+    wake_factory_plan_t p = wake_core_factory_reset_plan(true);
+    TEST_ASSERT_TRUE(p.leave);
+    TEST_ASSERT_EQUAL_UINT32(WAKE_RESET_GRACE_MS, p.grace_ms);
+
+    /* Factory new: nothing to leave, restart immediately. */
+    p = wake_core_factory_reset_plan(false);
+    TEST_ASSERT_FALSE(p.leave);
+    TEST_ASSERT_EQUAL_UINT32(0, p.grace_ms);
+}
+
 void app_main(void)
 {
     UNITY_BEGIN();
@@ -579,7 +622,9 @@ void app_main(void)
     RUN_TEST(test_reset_invalidates_state);
     RUN_TEST(test_first_cycle_reports_all);
     RUN_TEST(test_meter_change_reports_its_channel);
-    RUN_TEST(test_restarts_report_both_meters);
+    RUN_TEST(test_device_status_reports_board_group);
+    RUN_TEST(test_service_window_open_extend_expire);
+    RUN_TEST(test_factory_reset_plan);
     RUN_TEST(test_demand_threshold_and_stop);
     RUN_TEST(test_status_change_reports);
     RUN_TEST(test_sensor_thresholds);

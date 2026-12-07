@@ -132,9 +132,6 @@ static bool meter_changed(const wake_state_t *st, uint8_t ch, const wake_cur_t *
     if (cur->status[ch] != st->sent_status[ch]) {
         return true;
     }
-    if (cur->restarts != st->sent_restarts) {
-        return true;
-    }
     /* Demand: report on a meaningful move or a drop to zero. */
     const uint32_t d = delta_u32((int32_t)cur->lph[ch], (int32_t)st->sent_lph[ch]);
     if (d >= WAKE_DEMAND_DELTA_LPH || (cur->lph[ch] == 0 && st->sent_lph[ch] != 0)) {
@@ -192,7 +189,10 @@ uint32_t wake_core_report_plan(const wake_state_t *st, int64_t now_us, const wak
          delta_u32((int32_t)cur->mv, (int32_t)st->sent_mv) >= WAKE_BATTERY_MV_DELTA)) {
         mask |= WAKE_GROUP_BIT(WAKE_GROUP_BATTERY);
     }
-    if (!(st->valid & WAKE_GROUP_BIT(WAKE_GROUP_BOARD)) || cur->board != st->sent_board) {
+    /* Board type never changes at runtime; DeviceStatus (same group) does:
+     * a LP restart must reach the coordinator. */
+    if (!(st->valid & WAKE_GROUP_BIT(WAKE_GROUP_BOARD)) || cur->board != st->sent_board ||
+        cur->device_status != st->sent_device_status) {
         mask |= WAKE_GROUP_BIT(WAKE_GROUP_BOARD);
     }
 
@@ -214,9 +214,6 @@ void wake_core_report_commit(wake_state_t *st, int64_t now_us, uint32_t mask, bo
         st->sent_lph[1]      = cur->lph[1];
         st->sent_status[1]   = cur->status[1];
     }
-    if (mask & (WAKE_GROUP_BIT(WAKE_GROUP_METER0) | WAKE_GROUP_BIT(WAKE_GROUP_METER1))) {
-        st->sent_restarts = cur->restarts;
-    }
     for (uint8_t ch = 0; ch < 2; ch++) {
         if (mask & WAKE_GROUP_BIT(WAKE_GROUP_SENSOR0 + ch)) {
             st->sent_mbar[ch]          = cur->mbar[ch];
@@ -230,7 +227,8 @@ void wake_core_report_commit(wake_state_t *st, int64_t now_us, uint32_t mask, bo
         st->sent_mv         = cur->mv;
     }
     if (mask & WAKE_GROUP_BIT(WAKE_GROUP_BOARD)) {
-        st->sent_board = cur->board;
+        st->sent_board        = cur->board;
+        st->sent_device_status = cur->device_status;
     }
 
     st->valid |= mask;
@@ -314,4 +312,31 @@ void wake_core_plan_sleep(wake_state_t *st, wake_net_state_t net, uint32_t *slee
      * pulses, the watchdog and RESET. */
     st->mode  = WAKE_MODE_UNJOINED;
     *sleep_ms = 0;
+}
+
+/* --- factory reset (task 20) ------------------------------------------------ */
+
+wake_factory_plan_t wake_core_factory_reset_plan(bool joined)
+{
+    wake_factory_plan_t plan = {.leave = joined, .grace_ms = 0};
+    if (joined) {
+        plan.grace_ms = WAKE_RESET_GRACE_MS;
+    }
+    return plan;
+}
+
+/* --- service window (task 20) --------------------------------------------- */
+
+void wake_core_service_open(wake_state_t *st, int64_t now_us, uint32_t window_s)
+{
+    const int64_t until = now_us + (int64_t)window_s * 1000000;
+    /* A repeated press extends the window, never shortens it. */
+    if (until > st->svc_until_us) {
+        st->svc_until_us = until;
+    }
+}
+
+bool wake_core_service_active(const wake_state_t *st, int64_t now_us)
+{
+    return now_us < st->svc_until_us;
 }

@@ -19,8 +19,11 @@
  *
  * Absolute pressure needs the module's CAL_L/CAL_H coefficients, which were
  * not supplied. Instead the value is mapped linearly from raw counts using
- * two calibration points (PressureZeroRaw / PressureRefRaw + PressureRefMbar),
- * all writable over Zigbee and persisted in NVS.
+ * two calibration points. The operator never sees raw values (task 20): they
+ * write a set point over Zigbee ("pressure is now X mbar" / "temperature is
+ * now X C") and the device captures its own raw reading at that moment as
+ * the calibration point ( PressureSetPointMbar / TempSetPoint actions). The
+ * math lives in the pure calib_core component (host-tested).
  */
 #pragma once
 
@@ -33,13 +36,16 @@
 extern "C" {
 #endif
 
-/** Diagnostic bit mask reported in VEDGA_ATTR_SENSOR_STATUS. */
+/** Bit mask reported in VEDGA_ATTR_CHANNEL_STATUS (bits 0..2 are the sensor
+ *  diagnostics; bit 3 is added by pressure_channel_status()). */
 #define VEDGA_SENSOR_PRESENT  0x01 /* sensor ACKed on the bus */
 #define VEDGA_SENSOR_READ_ERR 0x02 /* last read failed */
 #define VEDGA_SENSOR_BUS_ERR  0x04 /* the I2C bus could not be created */
 
 /** Values of one sensor, seeded into the ZCL attribute table at cluster
- *  creation (so the coordinator sees real data on its very first read). */
+ *  creation (so the coordinator sees real data on its very first read).
+ *  Raw counts are internal since 0.17.0 - they are kept in the snapshot for
+ *  the bench diagnostics only, nothing publishes them over Zigbee. */
 typedef struct {
     bool     present;
     uint8_t  status;
@@ -47,12 +53,6 @@ typedef struct {
     uint16_t raw_t;
     int16_t  mbar;
     int16_t  temp;  /* 0.01 C */
-    /* calibration */
-    int32_t  cal_zero;
-    int32_t  cal_ref;
-    uint16_t cal_ref_mbar;
-    int16_t  temp_offset;
-    int16_t  temp_scale;
 } pressure_values_t;
 
 /** Create the I2C buses and load the calibration (no sensor reads). Used by
@@ -72,6 +72,11 @@ void pressure_report_ep(uint8_t index);
 
 /** Snapshot of one sensor (index 0 = cold/EP1, 1 = hot/EP2). */
 const pressure_values_t *pressure_values(uint8_t index);
+
+/** Composed ChannelStatus of one channel: sensor bits 0..2 plus bit 3 when
+ *  the reed contact of this channel has been noisy since power-on (LP bounce
+ *  diagnostics). Reported in the custom cluster and used by report_mgr. */
+uint8_t pressure_channel_status(uint8_t index);
 
 
 /** Handle a write to the custom cluster. Returns true if the attribute is a

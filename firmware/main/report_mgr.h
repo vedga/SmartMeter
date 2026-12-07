@@ -29,6 +29,11 @@ void report_mgr_snapshot(wake_cur_t *cur);
  */
 uint32_t report_mgr_flush(wake_state_t *st, int64_t now_us, bool *full);
 
+/** Publish DeviceStatus now (after an LP restart); the report follows from
+ *  the wake cycle (the BOARD group carries the change). Requires the ZCL
+ *  model (call from a task context, never from a Zigbee callback). */
+void report_mgr_device_status_now(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,6 +1,9 @@
 #include "pressure.h"
 
 #include "app_config.h"
+
+#include "calib_core.h"
+#include "lpc_link.h"
 #include "esp_check.h"
 #include "esp_rtc_time.h"
 
@@ -37,17 +40,9 @@ static const char *TAG = "pressure";
  * CAL_L = -125000 Pa, CAL_H = 1125000 Pa. Expressed as our two-point form:
  *   raw 0x199999 (10% of scale) = 0 bar, raw 0xFFFFFF = 11.25 bar.
  * Replaced by the on-site two-point calibration. */
-#define CAL_ZERO_RAW_DEFAULT 0x00199999
-#define CAL_REF_RAW_DEFAULT  0x00FFFFFF
-#define CAL_REF_MBAR_DEFAULT 11250 /* 0.001 bar units = 11.25 bar */
-
-/* Temperature: the factory formula T = raw/2^16 * 190 - 40 gives ~77 C at room
- * temperature on these modules, so it needs a linear correction. Defaults are
- * an empirical fit for the KY-3V3/JHM1200 family (raw/2^16 * -226.8 + 157.8),
- * expressed as scale/offset on the factory formula. Verify with a reference
- * thermometer and adjust TempScale/TempOffset over Zigbee. */
-#define TEMP_SCALE_DEFAULT  (-1194) /* per-mille */
-#define TEMP_OFFSET_DEFAULT 11006   /* 0.01 C */
+/* Calibration defaults (nominal module values and the family fit of the
+ * temperature correction) live in calib_core; the operator replaces them via
+ * the PressureSetPointMbar / TempSetPoint actions (task 20). */
 
 typedef struct {
     uint8_t ep;   /* Zigbee endpoint (1 = cold, 2 = hot) */
@@ -68,12 +63,19 @@ typedef struct {
     int32_t raw_p; /* last raw 24-bit pressure */
     uint16_t raw_t; /* last raw temperature (unsigned per datasheet) */
 
-    /* Two-point calibration: mbar = (raw - zero) * ref_mbar / (ref - zero) */
-    int32_t  cal_zero;
-    int32_t  cal_ref;
-    uint16_t cal_ref_mbar;
-    int16_t  temp_offset; /* 0.01 C */
-    int16_t  temp_scale;  /* per-mille, applied to the base conversion */
+    /* Calibration (math in calib_core, persisted in NVS):
+     * pressure - two points captured by the device itself; temperature -
+     * scale/offset fitted from the captured set points. */
+    calib_press_t cal;
+    calib_temp_t  tcal;
+
+    /* Calibration requests from the Zigbee callback (write-only actions):
+     * only flags here - the raw capture needs a fresh I2C reading and an NVS
+     * write, both are done by this task in sensor_poll(). */
+    volatile bool     press_set_req;
+    volatile uint16_t press_set_mbar;
+    volatile bool     temp_set_req;
+    volatile int16_t  temp_set_c01;
 
     bool published_invalid;
     bool logged_raw; /* one-time dump of the first frame (bench diagnostics) */
@@ -86,6 +88,7 @@ typedef struct {
 static int16_t temp_from_raw(const sensor_t *s);
 static void    snapshot_update(sensor_t *s, bool present);
 static esp_err_t bus_create(sensor_t *s);
+static uint8_t   channel_status_of(const sensor_t *s);
 
 /* Cold line: LP-I2C (the ONLY port whose pins are fixed in silicon: 6/7).
  * Hot line: HP-I2C (any pins, via the GPIO matrix). */
@@ -108,11 +111,8 @@ static const char *key_prefix(int index)
 
 static void cal_load(sensor_t *s, int index)
 {
-    s->cal_zero     = CAL_ZERO_RAW_DEFAULT;
-    s->cal_ref      = CAL_REF_RAW_DEFAULT;
-    s->cal_ref_mbar = CAL_REF_MBAR_DEFAULT;
-    s->temp_offset  = TEMP_OFFSET_DEFAULT;
-    s->temp_scale   = TEMP_SCALE_DEFAULT;
+    calib_press_defaults(&s->cal);
+    calib_temp_defaults(&s->tcal);
 
     nvs_handle_t handle;
     if (nvs_open("vedga", NVS_READONLY, &handle) != ESP_OK) {
@@ -127,23 +127,23 @@ static void cal_load(sensor_t *s, int index)
 
     snprintf(key, sizeof(key), "%s_zero", p);
     if (nvs_get_i32(handle, key, &i32) == ESP_OK) {
-        s->cal_zero = i32;
+        s->cal.zero_raw = i32;
     }
     snprintf(key, sizeof(key), "%s_refraw", p);
     if (nvs_get_i32(handle, key, &i32) == ESP_OK) {
-        s->cal_ref = i32;
+        s->cal.ref_raw = i32;
     }
     snprintf(key, sizeof(key), "%s_refmbar", p);
     if (nvs_get_u16(handle, key, &u16) == ESP_OK && u16 > 0) {
-        s->cal_ref_mbar = u16;
+        s->cal.ref_mbar = u16;
     }
     snprintf(key, sizeof(key), "%s_toff", p);
     if (nvs_get_i16(handle, key, &i16) == ESP_OK) {
-        s->temp_offset = i16;
+        s->tcal.offset_c01 = i16;
     }
     snprintf(key, sizeof(key), "%s_tscl", p);
     if (nvs_get_i16(handle, key, &i16) == ESP_OK && i16 != 0) {
-        s->temp_scale = i16;
+        s->tcal.scale_permille = i16;
     }
     nvs_close(handle);
 }
@@ -158,15 +158,15 @@ static void cal_store(sensor_t *s, int index)
     const char *p = key_prefix(index);
 
     snprintf(key, sizeof(key), "%s_zero", p);
-    nvs_set_i32(handle, key, s->cal_zero);
+    nvs_set_i32(handle, key, s->cal.zero_raw);
     snprintf(key, sizeof(key), "%s_refraw", p);
-    nvs_set_i32(handle, key, s->cal_ref);
+    nvs_set_i32(handle, key, s->cal.ref_raw);
     snprintf(key, sizeof(key), "%s_refmbar", p);
-    nvs_set_u16(handle, key, s->cal_ref_mbar);
+    nvs_set_u16(handle, key, s->cal.ref_mbar);
     snprintf(key, sizeof(key), "%s_toff", p);
-    nvs_set_i16(handle, key, s->temp_offset);
+    nvs_set_i16(handle, key, s->tcal.offset_c01);
     snprintf(key, sizeof(key), "%s_tscl", p);
-    nvs_set_i16(handle, key, s->temp_scale);
+    nvs_set_i16(handle, key, s->tcal.scale_permille);
     nvs_commit(handle);
     nvs_close(handle);
 }
@@ -185,8 +185,9 @@ static void pressure_persist_dirty(void)
         s_cal_dirty[i] = false;
         sensor_t *s = &s_sensors[i];
         cal_store(s, i);
-        ESP_LOGI(TAG, "%s sensor: calibration saved zero=%ld ref=%ld refmbar=%u toff=%d", s->name,
-                 (long)s->cal_zero, (long)s->cal_ref, s->cal_ref_mbar, s->temp_offset);
+        ESP_LOGI(TAG, "%s sensor: calibration saved zero=%ld ref=%ld refmbar=%u toff=%d tscl=%d",
+                 s->name, (long)s->cal.zero_raw, (long)s->cal.ref_raw, s->cal.ref_mbar,
+                 s->tcal.offset_c01, s->tcal.scale_permille);
     }
 }
 
@@ -216,7 +217,8 @@ static void publish_invalid(sensor_t *s)
                  EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, &invalid);
     publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
                  EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &invalid);
-    publish_custom(s->ep, VEDGA_ATTR_SENSOR_STATUS, &s->status);
+    const uint8_t ch_status = channel_status_of(s);
+    publish_custom(s->ep, VEDGA_ATTR_CHANNEL_STATUS, &ch_status);
     esp_zigbee_lock_release();
     s->published_invalid = true;
 }
@@ -285,21 +287,6 @@ static esp_err_t sensor_read(sensor_t *s)
     return ESP_OK;
 }
 
-static int16_t raw_to_pressure_mbar(const sensor_t *s)
-{
-    int32_t span = s->cal_ref - s->cal_zero;
-    if (span == 0) {
-        return 0;
-    }
-    int64_t mbar = ((int64_t)(s->raw_p - s->cal_zero) * (int64_t)s->cal_ref_mbar) / (int64_t)span;
-    if (mbar > INT16_MAX) {
-        mbar = INT16_MAX;
-    } else if (mbar < INT16_MIN) {
-        mbar = INT16_MIN;
-    }
-    return (int16_t)mbar;
-}
-
 static bool sensor_probe(sensor_t *s)
 {
     if (!s->bus) {
@@ -319,16 +306,14 @@ static bool sensor_probe(sensor_t *s)
     return true;
 }
 
+static int16_t raw_to_pressure_mbar(const sensor_t *s)
+{
+    return calib_press_mbar(&s->cal, s->raw_p);
+}
+
 static int16_t temp_from_raw(const sensor_t *s)
 {
-    int32_t temp = ((int32_t)s->raw_t * 19000) / 65536 - 4000;
-    temp = (temp * s->temp_scale) / 1000 + s->temp_offset;
-    if (temp > INT16_MAX) {
-        temp = INT16_MAX;
-    } else if (temp < INT16_MIN) {
-        temp = INT16_MIN;
-    }
-    return (int16_t)temp;
+    return calib_temp_apply(&s->tcal, calib_temp_factory_c01(s->raw_t));
 }
 
 /* Sends a ZCL Report Attributes for one attribute to the coordinator. The
@@ -354,6 +339,51 @@ static void send_attr_report(uint8_t ep, uint16_t cluster, uint16_t attr)
 
 /* Presence can change while the sensor is absent (no pressure sample); report
  * the status attribute alone so z2m still sees connect/disconnect events. */
+
+/** Composed ChannelStatus: sensor bits + the reed-contact-noisy bit (LP
+ *  bounce diagnostics; a series above the threshold indicates a degrading
+ *  contact or wiring noise). */
+static uint8_t channel_status_of(const sensor_t *s)
+{
+    const uint8_t idx = (uint8_t)(s - s_sensors);
+    uint8_t status = s->status;
+    if (lpc_link_series_max(idx) >= VEDGA_COUNTER_NOISY_SERIES) {
+        status |= 0x08;
+    }
+    return status;
+}
+
+/** Apply the pending calibration actions (from the Zigbee callback): capture
+ *  the just-read raw values as the points the operator described. Runs in our
+ *  own task - I2C reads and NVS writes are fine here. A rejected pressure
+ *  capture (the raw did not change since the other point) keeps the previous
+ *  calibration and only logs. */
+static void apply_capture_requests(sensor_t *s)
+{
+    const uint8_t idx = (uint8_t)(s - s_sensors);
+
+    if (s->press_set_req) {
+        s->press_set_req = false;
+        if (calib_press_capture(&s->cal, s->raw_p, s->press_set_mbar)) {
+            s_cal_dirty[idx] = true;
+            ESP_LOGI(TAG, "%s: pressure point captured: raw=%ld = %u mbar", s->name,
+                     (long)s->raw_p, s->press_set_mbar);
+        } else {
+            ESP_LOGW(TAG, "%s: pressure capture rejected (raw %ld matches the other point)",
+                     s->name, (long)s->raw_p);
+        }
+    }
+
+    if (s->temp_set_req) {
+        s->temp_set_req = false;
+        const int16_t factory = calib_temp_factory_c01(s->raw_t);
+        calib_temp_capture(&s->tcal, s->temp_set_c01, factory);
+        s_cal_dirty[idx] = true;
+        ESP_LOGI(TAG, "%s: temperature point captured: raw_t=%u (factory %d) = %d c01 "
+                       "[scale %d offset %d]", s->name, s->raw_t, factory, s->temp_set_c01,
+                 s->tcal.scale_permille, s->tcal.offset_c01);
+    }
+}
 
 static void sensor_poll(sensor_t *s)
 {
@@ -399,6 +429,12 @@ static void sensor_poll(sensor_t *s)
     s->status            = VEDGA_SENSOR_PRESENT;
     s->published_invalid = false;
 
+    /* Calibration actions captured BEFORE the conversion: the just-read raw
+     * becomes the point the operator described, and the published values
+     * already reflect the new calibration (the service window shows them
+     * within a second). */
+    apply_capture_requests(s);
+
     int16_t mbar = raw_to_pressure_mbar(s);
     int16_t temp = temp_from_raw(s);
     snapshot_update(s, true);
@@ -408,9 +444,8 @@ static void sensor_poll(sensor_t *s)
                  EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, &mbar);
     publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
                  EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &temp);
-    publish_custom(s->ep, VEDGA_ATTR_PRESSURE_RAW, &s->raw_p);
-    publish_custom(s->ep, VEDGA_ATTR_TEMP_RAW, &s->raw_t);
-    publish_custom(s->ep, VEDGA_ATTR_SENSOR_STATUS, &s->status);
+    const uint8_t ch_status = channel_status_of(s);
+    publish_custom(s->ep, VEDGA_ATTR_CHANNEL_STATUS, &ch_status);
     esp_zigbee_lock_release();
 }
 
@@ -521,7 +556,7 @@ void pressure_report_ep(uint8_t index)
                      EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID);
     send_attr_report(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
                      EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID);
-    send_attr_report(s->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_SENSOR_STATUS);
+    send_attr_report(s->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_CHANNEL_STATUS);
     esp_zigbee_lock_release();
 }
 
@@ -533,17 +568,12 @@ const pressure_values_t *pressure_values(uint8_t index)
 /* Snapshot kept in sync for the attribute table / diagnostics. */
 static void snapshot_update(sensor_t *s, bool present)
 {
-    s->snap.present      = present;
-    s->snap.status       = s->status;
-    s->snap.raw_p        = s->raw_p;
-    s->snap.raw_t        = s->raw_t;
-    s->snap.mbar         = present ? raw_to_pressure_mbar(s) : 0;
-    s->snap.temp         = present ? temp_from_raw(s) : 0;
-    s->snap.cal_zero     = s->cal_zero;
-    s->snap.cal_ref      = s->cal_ref;
-    s->snap.cal_ref_mbar = s->cal_ref_mbar;
-    s->snap.temp_offset  = s->temp_offset;
-    s->snap.temp_scale   = s->temp_scale;
+    s->snap.present = present;
+    s->snap.status  = s->status;
+    s->snap.raw_p   = s->raw_p;
+    s->snap.raw_t   = s->raw_t;
+    s->snap.mbar    = present ? raw_to_pressure_mbar(s) : 0;
+    s->snap.temp    = present ? temp_from_raw(s) : 0;
 }
 
 bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
@@ -554,45 +584,31 @@ bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
             continue;
         }
 
-        /* ezb_zcl_set_attr_value() also dispatches to this callback, so a
-         * publish of an unchanged value must not touch NVS (flash wear). */
         switch (attr_id) {
-        case VEDGA_ATTR_PRESSURE_ZERO_RAW: {
-            int32_t v = *(int32_t *)new_value;
-            if (v == s->cal_zero) return true;
-            s->cal_zero = v;
+        case VEDGA_ATTR_PRESSURE_SET_MBAR: {
+            /* "The pressure is now X mbar": the device captures its own raw
+             * at the next reading (0 → the zero point, >0 → the reference
+             * point). No NVS/I2C here - Zigbee callback context. */
+            s->press_set_mbar = *(uint16_t *)new_value;
+            s->press_set_req  = true;
         } break;
-        case VEDGA_ATTR_PRESSURE_REF_RAW: {
-            int32_t v = *(int32_t *)new_value;
-            if (v == s->cal_ref) return true;
-            s->cal_ref = v;
-        } break;
-        case VEDGA_ATTR_PRESSURE_REF_MBAR: {
-            uint16_t v = *(uint16_t *)new_value;
-            if (v == s->cal_ref_mbar) return true;
-            s->cal_ref_mbar = v;
-        } break;
-        case VEDGA_ATTR_TEMP_OFFSET: {
-            int16_t v = *(int16_t *)new_value;
-            if (v == s->temp_offset) return true;
-            s->temp_offset = v;
-        } break;
-        case VEDGA_ATTR_TEMP_SCALE: {
-            int16_t v = *(int16_t *)new_value;
-            if (v == s->temp_scale) return true;
-            if (v == 0) return true; /* never a valid scale */
-            s->temp_scale = v;
+        case VEDGA_ATTR_TEMP_SET_POINT: {
+            /* "The temperature is now X (0.01 C)": the raw_t of the next
+             * reading becomes the fit point. */
+            s->temp_set_c01 = *(int16_t *)new_value;
+            s->temp_set_req = true;
         } break;
         default:
             return false;
         }
 
-        /* Zigbee callback context: no NVS, no ezb_* publishing here (both
-         * would run flash I/O / re-enter the write handler). Just flag it and
-         * let the pressure task persist. */
-        snapshot_update(s, s->present);
-        s_cal_dirty[i] = true;
+        ESP_LOGI(TAG, "%s: calibration request queued (attr 0x%04x)", s->name, attr_id);
         return true;
     }
     return false;
+}
+
+uint8_t pressure_channel_status(uint8_t index)
+{
+    return index < 2 ? channel_status_of(&s_sensors[index]) : 0;
 }

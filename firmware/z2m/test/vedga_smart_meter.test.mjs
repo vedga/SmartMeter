@@ -8,6 +8,10 @@
  * Several checks guard historical regressions documented in AGENTS.md:
  * the custom cluster must match '64512' (0xFC00), fromZigbee must not throw on
  * a missing msg.data, and the custom-cluster read must stay split.
+ *
+ * v16 (task 20): attribute IDs renumbered and frozen; raw calibration is gone
+ * (set-point actions instead); leak threshold in minutes; ChannelStatus /
+ * DeviceStatus diagnostics.
  */
 
 import test from 'node:test';
@@ -18,22 +22,26 @@ import {Zcl} from 'zigbee-herdsman';
 import definition from '../vedga_smart_meter.mjs';
 
 const VEDGA_CLUSTER = 0xFC00;
+/* Frozen attribute IDs of the firmware (0.17.0) — keep in sync with the
+ * VEDGA_ATTR_* enum in main/app_config.h. */
 const ATTR = {
     pulseCount: 0x0000,
-    leakAfterMinutes: 0x0003,
-    leakAck: 0x0004,
-    flowWindowSeconds: 0x0005,
-    baseVolumeMl: 0x0006,
-    boardType: 0x0007,
-    batteryMv: 0x0009,
-    pressureRaw: 0x000a,
-    pressureZeroRaw: 0x000c,
-    pressureRefMbar: 0x000e,
-    tempOffset: 0x000f,
-    sensorStatus: 0x0010,
-    tempScale: 0x0011,
-    lpRestarts: 0x0012,
+    pulsesPerLiter: 0x0001,
+    leakAfterMinutes: 0x0002,
+    leakAck: 0x0003,
+    flowWindowSeconds: 0x0004,
+    setCurrentVolumeMl: 0x0005,
+    boardType: 0x0006,
+    batteryMv: 0x0007,
+    pressureSetPointMbar: 0x0008,
+    tempSetPoint: 0x0009,
+    channelStatus: 0x000a,
+    deviceStatus: 0x000b,
 };
+/* Attributes the firmware registers as write-only actions. */
+const WRITE_ONLY = ['leakAck', 'setCurrentVolumeMl', 'pressureSetPointMbar', 'tempSetPoint'];
+/* Attributes that only exist on EP1. */
+const EP1_ONLY = ['boardType', 'batteryMv', 'deviceStatus'];
 
 function fromZigbee(cluster) {
     const entry = definition.fromZigbee.find((c) => c.cluster === cluster);
@@ -68,11 +76,8 @@ test('endpoint map keeps the _1/_2 suffix routing', () => {
     assert.deepEqual(definition.endpoint({}), {default: 1, '1': 1, '2': 2});
 });
 
-test('lp_restarts is exposed as a diagnostic state', () => {
-    const exp = definition.exposes.find((e) => e.property === 'lp_restarts');
-    assert.ok(exp, 'lp_restarts expose');
-    assert.equal(exp.access, 1);
-    assert.equal(exp.category, 'diagnostic');
+test('converter version is v16 (attribute IDs renumbered)', () => {
+    assert.equal(definition.version, '16');
 });
 
 test('custom-cluster fromZigbee matches the decimal cluster name', () => {
@@ -106,7 +111,7 @@ test('location is published per endpoint', () => {
     assert.deepEqual(convert('genBasic', {locationDesc: 'Ванная'}, 2), {location_2: 'Ванная'});
 });
 
-/* --- custom cluster ---------------------------------------------------- */
+/* --- custom cluster: fromZigbee ----------------------------------------- */
 
 test('board variant is mapped and unknown ids are passed through', () => {
     assert.deepEqual(convert('64512', {[ATTR.boardType]: 1}), {board: 'devkitc1'});
@@ -114,27 +119,26 @@ test('board variant is mapped and unknown ids are passed through', () => {
     assert.deepEqual(convert('64512', {[ATTR.boardType]: 3}), {board: 3});
 });
 
-test('diagnostic attributes live on endpoint 1 only', () => {
-    assert.deepEqual(convert('64512', {[ATTR.batteryMv]: 4123}), {battery_mv: 4123});
-    assert.deepEqual(convert('64512', {[ATTR.lpRestarts]: 2}), {lp_restarts: 2});
-    assert.deepEqual(convert('64512', {[ATTR.batteryMv]: 4123, [ATTR.lpRestarts]: 2}, 2), {});
+test('battery_mv and device status live on endpoint 1 only', () => {
+    assert.deepEqual(convert('64512', {[ATTR.batteryMv]: 4123, [ATTR.deviceStatus]: 1}),
+        {battery_mv: 4123, device_status: 1, device_lp_restarted: true});
+    assert.deepEqual(convert('64512', {[ATTR.batteryMv]: 4123, [ATTR.deviceStatus]: 1}, 2), {});
+    assert.deepEqual(convert('64512', {[ATTR.deviceStatus]: 0}), {device_status: 0, device_lp_restarted: false});
 });
 
 test('per-endpoint attributes are published for both meters', () => {
     assert.deepEqual(convert('64512', {[ATTR.pulseCount]: 7}, 2), {pulses_2: 7});
-    assert.deepEqual(convert('64512', {[ATTR.leakAfterMinutes]: 90}, 2), {leak_after_hours_2: 1.5});
+    assert.deepEqual(convert('64512', {[ATTR.leakAfterMinutes]: 90}, 2), {leak_after_minutes_2: 90});
     assert.deepEqual(convert('64512', {[ATTR.flowWindowSeconds]: 60}, 1), {flow_window_1: 60});
-    assert.deepEqual(convert('64512', {[ATTR.baseVolumeMl]: 1500000}, 1), {base_1: 1.5});
 });
 
-test('sensor status is split into status bits and presence', () => {
-    assert.deepEqual(convert('64512', {[ATTR.sensorStatus]: 3}), {sensor_status_1: 3, sensor_present_1: true});
-    assert.deepEqual(convert('64512', {[ATTR.sensorStatus]: 2}), {sensor_status_1: 2, sensor_present_1: false});
-});
-
-test('temperature offset is scaled from 0.01 C units', () => {
-    assert.deepEqual(convert('64512', {[ATTR.tempOffset]: -50}), {temp_offset_1: -0.5});
-    assert.deepEqual(convert('64512', {[ATTR.tempScale]: -1194}), {temp_scale_1: -1194});
+test('channel status is split into number and derived binaries', () => {
+    assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x01}),
+        {channel_status_1: 1, sensor_present_1: true, sensor_error_1: false, counter_noisy_1: false});
+    assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x02}),
+        {channel_status_1: 2, sensor_present_1: false, sensor_error_1: true, counter_noisy_1: false});
+    assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x0f}, 2),
+        {channel_status_2: 15, sensor_present_2: true, sensor_error_2: true, counter_noisy_2: true});
 });
 
 test('fromZigbee survives an empty message (regression: missing data)', () => {
@@ -157,11 +161,12 @@ function fakeWriter() {
     };
 }
 
-test('leak_after_hours is written as minutes', async () => {
+test('leak_after_minutes is written as minutes (v16, was hours)', async () => {
     const {calls, entity} = fakeWriter();
-    const res = await toZigbee('leak_after_hours').convertSet(entity, 'leak_after_hours_1', 2, {});
-    assert.deepEqual(calls[0], {cluster: VEDGA_CLUSTER, attrs: {[ATTR.leakAfterMinutes]: {value: 120, type: Zcl.DataType.UINT16}}});
-    assert.deepEqual(res.state, {leak_after_hours_1: 2});
+    const res = await toZigbee('leak_after_minutes').convertSet(entity, 'leak_after_minutes_1', 120, {});
+    assert.deepEqual(calls[0],
+        {cluster: VEDGA_CLUSTER, attrs: {[ATTR.leakAfterMinutes]: {value: 120, type: Zcl.DataType.UINT16}}});
+    assert.deepEqual(res.state, {leak_after_minutes_1: 120});
 });
 
 test('flow_window is clamped to 10..3600 s', async () => {
@@ -172,25 +177,32 @@ test('flow_window is clamped to 10..3600 s', async () => {
     assert.equal(calls[1].attrs[ATTR.flowWindowSeconds].value, 3600);
 });
 
-test('base volume is converted to millilitres (UINT48)', async () => {
+test('current reading is converted to millilitres (UINT48)', async () => {
     const {calls, entity} = fakeWriter();
-    await toZigbee('base').convertSet(entity, 'base_1', 1.5, {});
-    assert.deepEqual(calls[0].attrs[ATTR.baseVolumeMl], {value: 1500000, type: Zcl.DataType.UINT48});
+    await toZigbee('current').convertSet(entity, 'current_1', 12.345, {});
+    assert.deepEqual(calls[0].attrs[ATTR.setCurrentVolumeMl], {value: 12345000, type: Zcl.DataType.UINT48});
 });
 
-test('calibration and ack writes use the documented types', async () => {
+test('pressure_cal: 0 is the zero point, >0 the reference point (mbar)', async () => {
     const {calls, entity} = fakeWriter();
-    await toZigbee('pressure_zero_raw').convertSet(entity, 'pressure_zero_raw_1', 123, {});
-    await toZigbee('pressure_ref_mbar').convertSet(entity, 'pressure_ref_mbar_2', 1000, {});
-    await toZigbee('temp_offset').convertSet(entity, 'temp_offset_1', 0.25, {});
-    await toZigbee('temp_scale').convertSet(entity, 'temp_scale_2', -1194, {});
-    await toZigbee('leak_ack').convertSet(entity, 'leak_ack_1', 'ack', {});
+    await toZigbee('pressure_cal').convertSet(entity, 'pressure_cal_1', 0, {});
+    await toZigbee('pressure_cal').convertSet(entity, 'pressure_cal_2', 4000.6, {});
+    assert.deepEqual(calls[0].attrs[ATTR.pressureSetPointMbar], {value: 0, type: Zcl.DataType.UINT16});
+    assert.deepEqual(calls[1].attrs[ATTR.pressureSetPointMbar], {value: 4001, type: Zcl.DataType.UINT16});
+});
 
-    assert.deepEqual(calls[0].attrs[ATTR.pressureZeroRaw], {value: 123, type: Zcl.DataType.INT32});
-    assert.deepEqual(calls[1].attrs[ATTR.pressureRefMbar], {value: 1000, type: Zcl.DataType.UINT16});
-    assert.deepEqual(calls[2].attrs[ATTR.tempOffset], {value: 25, type: Zcl.DataType.INT16});
-    assert.deepEqual(calls[3].attrs[ATTR.tempScale], {value: -1194, type: Zcl.DataType.INT16});
-    assert.deepEqual(calls[4].attrs[ATTR.leakAck], {value: 1, type: Zcl.DataType.UINT16});
+test('temp_cal is converted to 0.01 C units (INT16)', async () => {
+    const {calls, entity} = fakeWriter();
+    await toZigbee('temp_cal').convertSet(entity, 'temp_cal_1', 17.5, {});
+    await toZigbee('temp_cal').convertSet(entity, 'temp_cal_2', -5.25, {});
+    assert.deepEqual(calls[0].attrs[ATTR.tempSetPoint], {value: 1750, type: Zcl.DataType.INT16});
+    assert.deepEqual(calls[1].attrs[ATTR.tempSetPoint], {value: -525, type: Zcl.DataType.INT16});
+});
+
+test('leak_ack write stays UINT16', async () => {
+    const {calls, entity} = fakeWriter();
+    await toZigbee('leak_ack').convertSet(entity, 'leak_ack_1', 'ack', {});
+    assert.deepEqual(calls[0].attrs[ATTR.leakAck], {value: 1, type: Zcl.DataType.UINT16});
 });
 
 test('location is truncated to 16 bytes and written to genBasic', async () => {
@@ -198,6 +210,31 @@ test('location is truncated to 16 bytes and written to genBasic', async () => {
     await toZigbee('location').convertSet(entity, 'location_1', 'abcdefghijklmnopqrstuvwxyz', {});
     assert.equal(calls[0].cluster, 'genBasic');
     assert.equal(calls[0].attrs.locationDesc.length, 16);
+});
+
+/* --- exposes ----------------------------------------------------------- */
+
+test('removed v15 properties are gone from exposes and toZigbee keys', () => {
+    const gone = ['base_1', 'base_2', 'leak_after_hours_1', 'leak_after_hours_2',
+        'pressure_raw_1', 'temp_raw_1', 'pressure_zero_raw_1', 'pressure_ref_raw_1',
+        'pressure_ref_mbar_1', 'temp_offset_1', 'temp_scale_1', 'sensor_status_1',
+        'lp_restarts', 'radio_active_permille'];
+    for (const prop of gone) {
+        assert.ok(!definition.exposes.some((e) => e.property === prop), `${prop} is not exposed`);
+    }
+    for (const key of ['base', 'leak_after_hours', 'pressure_zero_raw', 'pressure_ref_raw',
+        'pressure_ref_mbar', 'temp_offset', 'temp_scale']) {
+        assert.ok(!definition.toZigbee.some((t) => t.key.includes(key)), `${key} is not writable`);
+    }
+});
+
+test('new v16 set-point properties are exposed as write-only', () => {
+    for (const prop of ['current_1', 'current_2', 'pressure_cal_1', 'pressure_cal_2',
+        'temp_cal_1', 'temp_cal_2']) {
+        const exp = definition.exposes.find((e) => e.property === prop);
+        assert.ok(exp, `${prop} expose`);
+        assert.equal(exp.access, 2, `${prop} is SET-only`); /* ea.SET = 2 */
+    }
 });
 
 /* --- configure --------------------------------------------------------- */
@@ -239,17 +276,25 @@ test('configure splits the custom-cluster reads (ZCL frame overflow)', async () 
     await definition.configure(device, coordinator, console);
 
     const custom = calls.filter((c) => c.kind === 'read' && c.cluster === VEDGA_CLUSTER);
-    assert.equal(custom.length, 6); /* three groups × two endpoints */
+    /* Per endpoint: core + channelStatus; EP1 additionally board/battery and
+     * the device-wide status. */
+    assert.equal(custom.length, 6);
     for (const group of custom) {
         assert.ok(group.attrs.length <= 8, `group of ${group.attrs.length} attributes`);
     }
     const all = custom.flatMap((c) => c.attrs);
-    /* leakAck is a write-only action: configure must not read it. */
-    const readable = Object.entries(ATTR)
-        .filter(([name]) => name !== 'leakAck')
-        .map(([, id]) => id);
-    for (const attr of readable) {
-        assert.ok(all.includes(attr), `attribute 0x${attr.toString(16)} is read`);
+    /* Every readable attribute is read; write-only actions are not. */
+    for (const [name, id] of Object.entries(ATTR)) {
+        if (WRITE_ONLY.includes(name)) {
+            assert.ok(!all.includes(id), `${name} (write-only) is not read`);
+        } else {
+            assert.ok(all.includes(id), `${name} is read`);
+        }
+    }
+    /* EP1-only diagnostics must not be read on EP2. */
+    for (const name of EP1_ONLY) {
+        const id = ATTR[name];
+        assert.ok(!custom.some((c) => c.ep === 2 && c.attrs.includes(id)), `${name} stays off EP2`);
     }
 });
 

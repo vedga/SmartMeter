@@ -19,8 +19,10 @@ static const char *TAG = "net_mgr";
 
 #define NET_BIT_RESOLVED (1u << 0)
 
-/** How long the cycle keeps the device awake for a leave to complete. */
-#define NET_RESET_GRACE_MS 5000
+/** How long the cycle keeps the device awake for a leave to complete
+ *  (the value and its rationale live in wake_config.h, shared with the
+ *  factory-reset policy). */
+#define NET_RESET_GRACE_MS WAKE_RESET_GRACE_MS
 #define NET_BIT_STARTED  (1u << 1)
 
 static EventGroupHandle_t  s_events;

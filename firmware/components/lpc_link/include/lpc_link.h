@@ -95,6 +95,10 @@ uint16_t lpc_link_restart_count(void);
  *         self-test: it must keep moving while the HPC sleeps). */
 uint32_t lpc_link_wake_count(void);
 
+/** @brief Longest series of reed level changes per channel since the LP
+ *         program was loaded (contact-quality diagnostics). */
+uint32_t lpc_link_series_max(uint8_t ch);
+
 /**
  * @brief Wake a halted LP core ("kick").
  *

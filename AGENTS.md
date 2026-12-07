@@ -370,7 +370,7 @@ OTA-клиент), расхождения исключены. Image type уни�
 | Питание датчиков | рельса **3V3** (сенсор 1.8–3.6 В; от батареи напрямую нельзя, 5 В — нельзя), 100 нФ у каждого модуля |
 | Потребление | standby 0.1 мкА, замер ~30 мкА на датчик — незначительно для бюджета |
 | Ограничение по температуре | спецификация до **+60 °C** — горячая вода 60–75 °C выше спецификации (см. TODO) |
-| Наличие датчика | **динамическое**: probe каждые 60 с; нет ACK → `MeasuredValue = 0x8000` (invalid) + бит в `SensorStatus`; 3 ошибки подряд → «отключён», повторный probe ловит подключение на ходу |
+| Наличие датчика | **динамическое**: probe каждые 60 с; нет ACK → `MeasuredValue = 0x8000` (invalid) + бит в `ChannelStatus`; 3 ошибки подряд → «отключён», повторный probe ловит подключение на ходу |
 
 **⚠️ Поправка к более раннему тексту: у ESP32-C6 ОДИН HP-I2C**
 (`SOC_HP_I2C_NUM = 1`; второе значение в `SOC_I2C_NUM` — это LP-I2C).
@@ -425,10 +425,15 @@ raw_t 40474). Абсолютное давление требует CAL_L/CAL_H
 **двум точкам калибровки**, записываемым через z2m и хранимым в NVS:
 `PressureZeroRaw` (raw при 0 бар), `PressureRefRaw` (raw при опорном
 давлении), `PressureRefMbar` (опорное давление, мбар), плюс `TempOffset`.
-Диагностика: `PressureRaw`, `TempRaw`, `SensorStatus` (bit0 present,
-bit1 read error). Стандартные кластеры: Pressure Measurement `0x0403` и
-Temperature Measurement `0x0402` на EP1/EP2 (MeasuredValue: 0.1 кПа и
-0.01 °C; Min/Max/Tolerance заполнены), отчёты min 60 с / max 3600 с.
+Диагностика (0.17.0): `ChannelStatus` (bit0 present, bit1 read error,
+bit2 bus error, bit3 шумный контакт геркона — серия дребезга выше порога
+`VEDGA_COUNTER_NOISY_SERIES` с включения). Сырые значения (`PressureRaw`,
+`TempRaw`) и наружные калибровки (`PressureZeroRaw/RefRaw/RefMbar`,
+`TempOffset/TempScale`) удалены: калибровка — set-point действиями
+(`PressureSetPointMbar`, `TempSetPoint`, раздел 20), математику считает
+pure-компонент `calib_core` (host-тесты). Стандартные кластеры: Pressure
+Measurement `0x0403` и Temperature Measurement `0x0402` на EP1/EP2
+(MeasuredValue: 0.1 кПа и 0.01 °C; Min/Max/Tolerance заполнены).
 
 ### 6.1.2. Reporting: стандартные атрибуты Metering/Power Config (фикс 2026-12-04)
 
@@ -554,7 +559,7 @@ esp_timer) удалена.
   каждый запуск инкрементит `wake_count`. `lpc_link_poll()` считает LP живым,
   пока счётчик растёт; если он замер на `LPC_WATCHDOG_S` (60 с), LP
   перезапускается (`ulp_lp_core_load_binary` + `run`), счётчик перезапусков в
-  RTC-памяти увеличивается и публикуется в z2m (`lp_restarts`). Причина
+  RTC-памяти увеличивается и публикуется в z2m (с 0.17.0 — бит DeviceStatus). Причина
   пробуждения (`ESP_SLEEP_WAKEUP_TIMER`) в light sleep не различима — там же
   будят таймеры Zigbee, — поэтому решение принимается по живости LP, а не по
   причине; в deep-sleep идеологии таймерный будильник останется источником
@@ -659,31 +664,42 @@ OTA Upgrade `0x0019` — **client** на EP1.
 | Status | bitmap8: bit0 — защёлкнутая протечка, остальные 0 |
 | SummationFormatting | `0x03` |
 
-`CurrentSummationDelivered` = `BaseVolumeMl` + импульсы × 1000 / `PulsesPerLiter`.
+`CurrentSummationDelivered` = base + импульсы × 1000 / `PulsesPerLiter`, где
+base вычисляется устройством при записи `SetCurrentVolumeMl` (0xFC00/0x0005):
+base = введённое показание − уже насчитанное.
 z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
 
 ### 8.4. Кастомный кластер Vedga `0xFC00` (оба EP)
 
-| Attr ID | Имя | Тип | Доступ | По умолчанию |
-|---|---|---|---|---|
-| `0x0000` | PulseCount | uint32 | read + report | 0 |
-| `0x0001` | PulsesPerLiter | uint16 | read/write + persist | 1 |
-| `0x0002` | — (свободен) | — | — | бывший DebounceMs (0.14.0) |
-| `0x0003` | LeakAfterMinutes | uint16 | read/write + persist | 1440 (0 = off) |
-| `0x0004` | LeakAck | uint16 | read/write (действие) | 0 |
-| `0x0005` | FlowWindowSeconds | uint16 | read/write + persist | 60 (10–3600) |
-| `0x0006` | BaseVolumeMl | uint48 | read/write + persist | 0 |
-| `0x0007` | BoardType | uint8 | read-only (report на join) | 1 (DevKitC) / 2 (Super Mini) |
-| `0x0009` | BatteryVoltageMv | uint16 | read + report | точное напряжение батареи, мВ; обновляется battery.c |
-| `0x0012` | LpRestarts | uint16 | read + report | число перезапусков LP-ядра страховкой (RTC-память) |
+> **⚠️ IDs заморожены с 0.17.0** (0.17.0 — перенумерация без дыр; дальше ID не
+> меняются и не переиспользуются, новые атрибуты получают следующий свободный).
+> Перенумерация допустима была только потому, что устройств в эксплуатации нет;
+> с релизом 0.17.0 прошивка, конвертер (v16) и документация меняются одной
+> версией, на стенде — обновить конвертер → OTA → re-pair.
 
-Кластер manufacturer-specific (ID 0xFC00); **атрибуты зарегистрированы БЕЗ
-manufacturer code** (std-паттерн из examples/customized_devices) — z2m читает/
-пишет их по числовым ID без `{manufacturerCode}`. Запись калибровок/базы/порогов
-сразу пересчитывает Metering и сохраняется в NVS. `LeakAck` (любое значение)
-снимает защёлкнутый bit0 в `Status`. `BoardType` и `BatteryVoltageMv` —
-read-only, читаются конвертером при configure и репортятся при подключении
-(join-report) и по BOOT.
+| ID | Атрибут | Тип | Доступ | Смысл |
+|---|---|---|---|---|
+| `0x0000` | PulseCount | uint32 | read + report | импульсы с загрузки LP |
+| `0x0001` | PulsesPerLiter | uint16 | read/write + persist | импульсов на литр |
+| `0x0002` | LeakAfterMinutes | uint16 | read/write + persist | непрерывный поток → протечка; 0 = off; **default 120** |
+| `0x0003` | LeakAck | uint16 | write (действие) | сброс защёлкнутой протечки |
+| `0x0004` | FlowWindowSeconds | uint16 | read/write + persist | окно расхода, 10–3600 с |
+| `0x0005` | SetCurrentVolumeMl | uint48 | write (действие) | «сейчас на счётчике X мл» → устройство само пересчитывает смещение (`base = X − посчитано`) |
+| `0x0006` | BoardType | uint8 | read-only | вариант платы (репортится на join) |
+| `0x0007` | BatteryVoltageMv | uint16 | read + report | напряжение батареи, мВ |
+| `0x0008` | PressureSetPointMbar | uint16 | write (действие) | «сейчас давление X мбар» → снять текущий raw как точку калибровки: 0 = ноль, >0 = опорная |
+| `0x0009` | TempSetPoint | int16 (0.01 °C) | write (действие) | «сейчас температура X» → 1-я точка = смещение, 2-я (ΔT ≥ 2 °C) = ещё и наклон |
+| `0x000A` | ChannelStatus | uint8 | read + report | bit0 датчик присутствует; bit1 ошибка чтения; bit2 ошибка шины; bit3 шумный контакт геркона |
+| `0x000B` | DeviceStatus | uint8 | read + report (EP1) | bit0 LP-ядро перезапускалось страховкой; 1–7 резерв |
+
+Кластер manufacturer-specific (ID 0xFC00); атрибуты зарегистрированы БЕЗ
+manufacturer code (std-паттерн) — z2m читает/пишет по числовым ID.
+Write-действия (`LeakAck`, `SetCurrentVolumeMl`, `PressureSetPointMbar`,
+`TempSetPoint`) в колбэке только ставят флаг/сохраняют значение: чтение I2C
+и NVS делает цикл (сервисное окно, раздел 20). Формула давления — прежняя
+двухточечная, но точки снимает устройство само; математика — `calib_core`
+(pure, host-тесты), defaults — номинал модуля (0x199999/0xFFFFFF/11250) и
+семействный фит температуры (scale −1194, offset +110.06 °C).
 
 ---
 
@@ -700,16 +716,29 @@ read-only, читаются конвертером при configure и репо�
   `configuration.yaml`).
 - `zigbeeModel` = `Vedga Smart Meter`, `vendor` = `Vedga`, `ota: true`.
 - Показывает `water_1`/`water_2` (**м³, 3 знака**), `flow_1/2` (л/ч),
-  `leak_1/2`, `leak_after_hours_1/2`, `flow_window_1/2`, `base_1/2`,
-  `pulses_1/2`, `lp_restarts`, `location_1/2`, `board` (вариант платы),
-  `battery_mv` (точное напряжение батареи в мВ, diagnostic),
-  `battery`/`voltage` (стандартные, напряжение в вольтах).
+  `leak_1/2`, `leak_after_minutes_1/2` (мин, default 120), `flow_window_1/2`,
+  `pulses_1/2`, `location_1/2`, `board` (вариант платы), `battery_mv`
+  (точное напряжение батареи в мВ, diagnostic), `battery`/`voltage`
+  (стандартные, напряжение в вольтах).
+- **Действия (v16, set-point, раздел 20):** `current_1/2` (м³ с циферблата —
+  устройство само пересчитает смещение), `pressure_cal_1/2` (мбар: 0 = снять
+  точку нуля, >0 = опорную точку), `temp_cal_1/2` (°C: 1-я запись = смещение,
+  2-я при другой температуре = ещё и наклон), `leak_ack_1/2`. Работают в
+  **сервисном окне** по BOOT (короткие нажатия BOOT; иначе команда до
+  спящего устройства не доходит).
+- **Диагностика (v16):** `channel_status_1/2` + binary `sensor_present_1/2`,
+  `sensor_error_1/2`, `counter_noisy_1/2`; `device_status` + binary
+  `device_lp_restarted` (EP1).
 - **Отчёты — только изменённое** (плюс полный раз в час и после входа в сеть):
   z2m хранит последние значения, поэтому это штатно; latency последнего
   сообщения = период пробуждения (60 с) + время цикла.
-- Версия конвертера — **15** (в 0.16.0 удалён диагностический
-  `radio_active_permille`: он относился к light-sleep режиму).
-- **Вариант платы** определяется атрибутом `BoardType` (0xFC00/0x0007): конвертер
+- Удалены в v16: `pressure_raw_*`, `temp_raw_*`, `pressure_zero_raw_*`,
+  `pressure_ref_raw_*`, `pressure_ref_mbar_*`, `temp_offset_*`, `temp_scale_*`,
+  `base_*` (→ `current_*`), `leak_after_hours_*` (→ минуты), `lp_restarts`
+  (→ бит `device_status`), `radio_active_permille` (0.16.0).
+- Версия конвертера — **16** (IDs атрибутов 0xFC00 перенумерованы и заморожены;
+  bump версии заставляет z2m заново выполнить configure на устройстве).
+- **Вариант платы** определяется атрибутом `BoardType` (0xFC00/0x0006): конвертер
   маппит `1→devkitc1`, `2→supermini`. При появлении новых ревизий — добавить в
   `BOARD_NAMES` в конвертере.
 - configure (и чтение `board`) выполняется **только при подключении
@@ -2092,3 +2121,149 @@ unjoined → проверка «импульс = полный цикл, засч
   репозитории — **0.16.1** (`0x10010000`).
 
 
+
+---
+
+## 20. Задание: калибровка и диагностика без «сырых» значений, сервисное окно (0.17.0)
+
+Дата: 2026-12-07. Следующая задача после 19 (deep sleep). **Причина:** калибровка
+давления/температуры требовала записи «сырых» значений (`pressure_zero_raw`,
+`pressure_ref_raw`, `temp_scale`, `temp_offset`) — это неудобно и не нужно:
+устройство может снять значения само. Попутно — наведение порядка в статусах.
+
+### 20.1. Сервисное окно по BOOT
+
+Короткое нажатие BOOT (как раньше — «report») открывает **сервисное окно на
+5 минут**: устройство бодрствует с быстрым poll (команды z2m доходят
+гарантированно), датчики перечитываются ~раз в секунду и изменившееся сразу
+отчётывается. Повторное нажатие продлевает окно. Длинные жесты (5/10 с)
+работают как раньше. LED — штатная индикация, отдельная оптимизация позже.
+Энергия: ~2.5 мА·ч на использование.
+
+### 20.2. Атрибуты 0xFC00 — новая нумерация, **IDs замораживаются**
+(дальше ID не меняются и не переиспользуются; новые — следующие свободные)
+
+| ID | Атрибут | Тип / доступ | Смысл |
+|---|---|---|---|
+| 0x0000 | PulseCount | uint32, read+report | импульсы с загрузки LP |
+| 0x0001 | PulsesPerLiter | uint16, r/w+persist | импульсов на литр |
+| 0x0002 | LeakAfterMinutes | uint16, r/w+persist, **default 120** | непрерывный поток → протечка; 0 = off |
+| 0x0003 | LeakAck | uint16, write | сброс защёлкнутой протечки |
+| 0x0004 | FlowWindowSeconds | uint16, r/w+persist | окно расхода, 10–3600 |
+| 0x0005 | SetCurrentVolumeMl | uint48, write | «сейчас на счётчике X» → устройство само пересчитывает смещение |
+| 0x0006 | BoardType | uint8, read (EP1) | вариант платы |
+| 0x0007 | BatteryVoltageMv | uint16, read+report (EP1) | напряжение батареи, мВ |
+| 0x0008 | PressureSetPointMbar | uint16, write (per EP) | «сейчас давление X мбар» → снять текущий raw как точку калибровки |
+| 0x0009 | TempSetPoint | int16 (0.01 °C), write (per EP) | «сейчас температура X» → подогнать калибровку |
+| 0x000A | ChannelStatus | uint8, read+report (per EP) | см. 20.3 |
+| 0x000B | DeviceStatus | uint8, read+report (EP1) | см. 20.3 |
+
+Удалены: PressureRaw, TempRaw, PressureZeroRaw (наружу), PressureRefRaw,
+PressureRefMbar (заменены на PressureSetPoint), TempOffset, TempScale
+(внутри остаются как fitted-параметры), BaseVolumeMl (→ SetCurrentVolumeMl),
+RadioActive (0.16.0), LpRestarts (→ DeviceStatus bit0). **Формула давления** —
+прежняя двухточечная: `P = (raw − zero) × ref_mbar / (ref_raw − zero)`, но
+точки снимает устройство по команде.
+
+### 20.3. Диагностика
+
+**ChannelStatus** (uint8, на каждом EP — счётчик + датчик канала):
+bit0 датчик присутствует; bit1 ошибка чтения датчика; bit2 ошибка шины;
+bit3 шумный контакт геркона (серия дребезга > порога с включения — ранний
+признак деградации контакта/наводок; порог-константа, уточняется по
+наблюдениям). Протечка — в штатном Metering Status, не дублируется.
+
+**DeviceStatus** (uint8, EP1): bit0 LP-ядро перезапускалось страховкой
+(литры за время отказа могли потеряться); 1–7 резерв под будущие ошибки.
+«Сеть известна, но недоступна» и «не в сети» — не включены: без сети статус
+не прочитать, а когда сеть вернётся — биты уже сброшены.
+«Геркон залит замкнут» — не обнаруживаемо: остановка потока на замкнутом
+магните — норма.
+
+В конвертере: числовые `channel_status_1/2`, `device_status` + удобные
+binary: `sensor_present_1/2`, `sensor_error_1/2`, `counter_noisy_1/2`,
+`device_lp_restarted`.
+
+### 20.4. Калибровка (сервисное окно)
+
+1. Нажать BOOT → окно 5 мин.
+2. Счётчики: `current_1/2` (м³ с циферблата) → `water_N` = введённое.
+3. Давление (каждый канал): система без давления → `pressure_cal_N` = 0;
+   подать известное давление → `pressure_cal_N` = показание манометра (мбар).
+   Устройство снимает raw в обеих точках само; наклон = по двум точкам.
+4. Температура: `temp_cal_N` = показание термометра (первая точка —
+   смещение; вторая при другой температуре — ещё и наклон).
+5. Пороги: `leak_after_minutes_1/2` (default 120), `flow_window_1/2`,
+   `location_1/2`, `leak_ack_1/2` при необходимости.
+В том же окне работает `configure` z2m.
+
+### 20.5. Конвертер v16
+
+`current_1/2` (write, м³), `pressure_cal_1/2` (write, мбар), `temp_cal_1/2`
+(write, °C), `leak_after_minutes_1/2` (мин), `channel_status_1/2` (число),
+`device_status` (число), binary `sensor_present_1/2`, `sensor_error_1/2`,
+`counter_noisy_1/2`, `device_lp_restarted`. Удалены: `pressure_raw_*`,
+`temp_raw_*`, `pressure_zero_raw_*`, `pressure_ref_raw_*`,
+`pressure_ref_mbar_*`, `temp_offset_*`, `temp_scale_*`, `base_*`,
+`leak_after_hours_*`, `radio_active_permille`, `lp_restarts`.
+
+### 20.6. Тесты и приёмка
+
+host: `wake_core` — залипание/шумность (где тестируемо), DeviceStatus,
+ChannelStatus-биты, тайминги окна; конвертер: все новые свойства и
+отсутствие удалённых; самотест; стенд с z2m по разделу 14 — полный сценарий
+монтажа в сервисном окне. LpRestarts-счётчик сохраняется в RTC как
+внутреннее состояние (бит DeviceStatus), сам атрибут 0x0012 удалён.
+
+**Статус (2026-12-07): реализовано и принято на стенде в 0.17.0
+(чистая пара, configure, калибровка); литр/«только изменённое»/энергия окна —
+контрольные пункты далее по списку.**
+
+- Прошивка 0.17.0 (`0x11000000`, APP_VERSION 26): новая нумерация 0xFC00
+  (12 атрибутов, IDs заморожены), set-point калибровка (`PressureSetPointMbar`,
+  `TempSetPoint` — колбэк ставит флаг, raw-захват и NVS делает цикл в
+  `sensor_poll`), `SetCurrentVolumeMl`, `LeakAfterMinutes` default 120,
+  `ChannelStatus` (bit3 = шумный геркон по `series_max` ≥
+  `VEDGA_COUNTER_NOISY_SERIES`), `DeviceStatus` (bit0 = LP-перезапуск,
+  репортится в BOARD-группе). Магия `wake_state_t` bumped (0x57414B32) —
+  RTC-состояние старой прошивки отбрасывается.
+- Сервисное окно: короткое нажатие BOOT → флаг в `wake_mgr` →
+  `service_window_run()` — 5 мин (`WAKE_SERVICE_WINDOW_S`) быстрого poll,
+  датчики раз в секунду, отчёт изменений сразу; повторные нажатия продлевают;
+  длинные жесты (5/10 с) не изменились. GPIO9 из deep sleep не будит —
+  нажимать нужно в окно бодрствования (несколько коротких нажатий подряд;
+  попадание видно по голубой вспышке).
+- Новый pure-компонент `components/calib_core` (математика калибровки:
+  двухточечное давление, температурный фит «новейшая точка точно, старшая —
+  с ошибкой усечения ≤ ~0.1 °C», номиналы модуля в `calib_*_defaults`);
+  host-тесты `components/calib_core/host_test/` (12).
+- Конвертер **v16** (`z2m/vedga_smart_meter.mjs`): `current_*`,
+  `pressure_cal_*`, `temp_cal_*`, `leak_after_minutes_*` (default 120),
+  `channel_status_*`, `device_status` + бинарные
+  `sensor_present/sensor_error/counter_noisy/device_lp_restarted`; raw- и
+  fit-свойства удалены. Тесты конвертера переписаны — **25**.
+- Тесты: host **56** (lpc_core 14 + wake_core 30 + calib_core 12),
+  конвертер 25/25. Обе платы собираются, OTA-образы 0.17.0 в `dist/`
+  (0001 DevKitC / 0002 Super Mini).
+- Грабли host-инфраструктуры: elf на Linux-таргете не выходит сам —
+  `exit(UNITY_END())` обязателен (иначе CI виснет до timeout);
+  округление фабричной кривой — к ближайшему (14999.7 → 15000, было
+  усечение); инт-фит «пинует» новейшую точку, старшая — ±усечение.
+- **Стенд, чистый re-pair (07.12, 23:47):** после factory reset → Permit join
+  — интервью и **`Successfully configured (definition v16)`** в штатное
+  15-секундное окно после join (гонка бинда первой попытки не повторилась).
+  `board: "supermini"`, defaults из свежего NVS (`leak_after_minutes: 120`,
+  `flow_window: 60`, локации пустые), счётчики с нуля, диагностика живая
+  (`channel_status_1: 1` холодная / `0` горячая отсутствует), state полностью
+  чистый (старых ключей нет — пара пересоздана). Калибровка в сервисном окне
+  работает (`pressure_cal`/`temp_cal`/`current` — «всё устанавливается»).
+- **Найдено и исправлено в 0.17.0:** factory reset отправлял Leave, но
+  перезагружался через 2 с — рестарт обгонял фиксацию очистки сети, устройство
+  грузилось с прежними ключами и **rejoin'улось без permit-join** (07.12,
+  23:36:30). Фикс: политика `wake_core_factory_reset_plan()` (pure, host-тест)
+  + ожидание завершения leave штатной механикой `net_mgr` (до
+  `WAKE_RESET_GRACE_MS` = 5 с), устройство держится бодрствующим
+  (`app_factory_reset_in_flight`). Покрыты сценарии: живой координатор /
+  force-removed (грейс истекает) / factory-new (leave пропускается).
+- Осталось по приёмке 20: литр → z2m на новой паре, «только изменённое»
+  (steady mask=0x00), замер энергии сервисного окна.

@@ -426,24 +426,6 @@ static void meter_on_pulse(uint32_t index, bool publish)
  *
  * @param arg Unused (FreeRTOS task entry).
  */
-/**
- * Publish the LP core restart counter after the safety net restarted it.
- *
- * The value lives in RTC memory (lpc_link) and is read-only from ZCL. Called
- * from the meter task, which may take the Zigbee lock (it is not a callback).
- */
-void meter_publish_lp_restarts(void)
-{
-    uint16_t restarts = lpc_link_restart_count();
-
-    esp_zigbee_lock_acquire(portMAX_DELAY);
-    for (uint8_t ep = VEDGA_EP_METER1; ep <= VEDGA_EP_METER2; ep++) {
-        ezb_zcl_set_attr_value(ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
-                               VEDGA_ATTR_LP_RESTARTS, EZB_ZCL_STD_MANUF_CODE, &restarts, false);
-    }
-    esp_zigbee_lock_release();
-}
-
 /* ------------------------------------------------------------------------- */
 /* Deep-sleep cycle API (task 19)                                            */
 /* ------------------------------------------------------------------------- */
@@ -551,7 +533,6 @@ void meter_report_ep(uint8_t index)
                       EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID);
     meter_send_report(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_ATTR_METERING_STATUS_ID);
     meter_send_report(m->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_PULSE_COUNT);
-    meter_send_report(m->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_LP_RESTARTS);
     esp_zigbee_lock_release();
 }
 
@@ -672,11 +653,18 @@ void meter_write_attr_cb(uint8_t ep_id, uint16_t attr_id, void *new_value, uint1
             }
             break;
 
-        case VEDGA_ATTR_BASE_VOLUME_ML: {
+        case VEDGA_ATTR_SET_CURRENT_ML: {
+            /* "The meter now reads X" (task 20): recompute the offset so the
+             * reported total equals the entered reading - the operator just
+             * copies the dial, no arithmetic. Underflow (entered less than
+             * already counted) clamps the offset to 0. */
             uint64_t value = 0;
             memcpy(&value, new_value, 6); /* ZCL uint48, little-endian */
-            m->base_ml     = value;
-            publish_total  = true;
+            const uint64_t counted = m->pulses_per_liter
+                ? (uint64_t)m->pulse_count * 1000ULL / m->pulses_per_liter
+                : 0;
+            m->base_ml    = value > counted ? value - counted : 0;
+            publish_total = true;
         } break;
 
         default:

@@ -44,7 +44,6 @@ uint32_t meter_flow_lph(uint8_t index);
 void meter_set_demand(uint8_t index, uint32_t lph);
 
 /** Publish the LP restart counter into the attribute table. */
-void meter_publish_lp_restarts(void);
 
 /** Explicit reports of one endpoint (summation, demand, status, pulses,
  *  restarts); no-op when the device is not joined. */

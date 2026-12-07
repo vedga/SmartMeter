@@ -45,3 +45,15 @@
 
 /** Instantaneous demand: report on >= 5 l/h change (or a drop to zero). */
 #define WAKE_DEMAND_DELTA_LPH 5
+
+/** How long to keep the device awake for an asynchronous leave (network
+ *  reset, factory reset) to complete and the cleared NIB/keys to reach NVS.
+ *  Bounds both a live parent (leave completes fast) and a force-removed one
+ *  (the leave is never answered; the grace expires). */
+#define WAKE_RESET_GRACE_MS 5000
+
+/** Service window opened by a short BOOT press, seconds: the device stays
+ *  awake with a fast poll (z2m commands are guaranteed to arrive) and the
+ *  sensors are re-read ~once a second, so calibration entries show up
+ *  immediately. Repeated presses extend the window (task 20). */
+#define WAKE_SERVICE_WINDOW_S 300

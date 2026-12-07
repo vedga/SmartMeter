@@ -25,8 +25,10 @@
 extern "C" {
 #endif
 
-/** Magic of an initialised wake_state_t ("WAKE"). */
-#define WAKE_CORE_MAGIC 0x57414B45u
+/** Magic of an initialised wake_state_t ("WAK2"): bumped when the layout of
+ *  the state changes (0.17.0 diagnostics/service window) so stale RTC memory
+ *  from a previous firmware is discarded instead of misinterpreted. */
+#define WAKE_CORE_MAGIC 0x57414B32u
 
 /** Device mode: normal (joined or retrying a known network) or unjoined
  *  (steering failed; sleeps until RESET or a new pulse). */
@@ -56,7 +58,7 @@ typedef struct {
     uint32_t pulses[2];
     uint16_t lph[2];      /* InstantaneousDemand, l/h */
     uint8_t  status[2];   /* Metering Status bitmap */
-    uint16_t restarts;    /* LpRestarts */
+    uint8_t  device_status; /* DeviceStatus bitmap (EP1), bit0 = LP restarted */
     /* sensors: sensor_ok=false means "no reading" (absent or failed) */
     bool     sensor_ok[2];
     int16_t  mbar[2];     /* 0.1 kPa */
@@ -87,12 +89,15 @@ typedef struct {
     /* mode */
     uint8_t  mode;
     uint8_t  pad[3];
+    /* service window (BOOT): while now_us < svc_until_us the cycle keeps the
+     * device awake with a fast poll (task 20). */
+    int64_t  svc_until_us;
     /* last-sent snapshots (the report shadow) */
     uint64_t sent_total_ml[2];
     uint32_t sent_pulses[2];
     uint16_t sent_lph[2];
     uint8_t  sent_status[2];
-    uint16_t sent_restarts;
+    uint8_t  sent_device_status;
     int16_t  sent_mbar[2];
     int16_t  sent_temp[2];
     uint8_t  sent_sensor_status[2];
@@ -154,6 +159,36 @@ void wake_core_report_commit(wake_state_t *st, int64_t now_us, uint32_t mask, bo
 
 /** True when new pulses arrived while reporting and the loop may repeat. */
 bool wake_core_loop_again(uint32_t iteration, uint32_t new_pulses, bool joined);
+
+/* --- factory reset (task 20) ------------------------------------------------ */
+
+/** What a factory reset must do about the network. */
+typedef struct {
+    bool     leave;    /* the device believes it is joined: send the leave */
+    uint32_t grace_ms; /* keep the device awake for the leave to complete and
+                        * the cleared NIB/keys to reach NVS; 0 = restart now */
+} wake_factory_plan_t;
+
+/**
+ * Factory-reset network policy (07.12 bench finding): a flat 2-s wait let the
+ * restart overtake the leave/persistence, the device booted still knowing its
+ * network and rejoined WITHOUT permit-join. The wait is bounded by
+ * WAKE_RESET_GRACE_MS, so it also covers the "thinks joined but was
+ * force-removed" case, where the leave is never answered. A factory-new
+ * device has nothing to leave.
+ */
+wake_factory_plan_t wake_core_factory_reset_plan(bool joined);
+
+/* --- service window (task 20) ---------------------------------------------- */
+
+/** Open (or extend) the service window: the cycle keeps the device awake with
+ *  a fast poll for WAKE_SERVICE_WINDOW_S. A repeated call never shortens the
+ *  window. The state is RTC-persistent, but the window only matters within
+ *  one awake session (BOOT cannot wake the device from deep sleep). */
+void wake_core_service_open(wake_state_t *st, int64_t now_us, uint32_t window_s);
+
+/** True while the service window is open. */
+bool wake_core_service_active(const wake_state_t *st, int64_t now_us);
 
 /* --- network outcome (pure part of net_mgr) ------------------------------- */
 

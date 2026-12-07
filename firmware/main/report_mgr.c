@@ -33,15 +33,17 @@ void report_mgr_snapshot(wake_cur_t *cur)
 
         const pressure_values_t *pv = pressure_values(i);
         if (pv) {
-            cur->sensor_ok[i]     = pv->present;
-            cur->mbar[i]          = pv->mbar;
-            cur->temp[i]          = pv->temp;
-            cur->sensor_status[i] = pv->status;
+            cur->sensor_ok[i] = pv->present;
+            cur->mbar[i]      = pv->mbar;
+            cur->temp[i]      = pv->temp;
         }
+        /* ChannelStatus: sensor bits + the noisy-reed bit (task 20). */
+        cur->sensor_status[i] = pressure_channel_status(i);
     }
 
-    cur->restarts   = lpc_link_restart_count();
-    cur->battery_ok = VEDGA_BATTERY_ADC_ENABLED != 0;
+    /* DeviceStatus (EP1): bit0 = the LP safety net restarted the core. */
+    cur->device_status = lpc_link_restart_count() != 0 ? 0x01 : 0x00;
+    cur->battery_ok    = VEDGA_BATTERY_ADC_ENABLED != 0;
     battery_last(&cur->volt_100mv, &cur->pct, &cur->mv);
     cur->board = VEDGA_BOARD_TYPE;
 }
@@ -69,6 +71,22 @@ static void report_board(void)
         };
         ezb_zcl_report_attr_cmd_req(&req);
     }
+    esp_zigbee_lock_release();
+}
+
+/**
+ * Publish DeviceStatus after the LP safety net restarted the core (replaces
+ * the 0.16.x LpRestarts attribute, task 20). The value lives in RTC memory;
+ * the report itself follows from the wake cycle (the BOARD group carries the
+ * change). Callable only when the ZCL model exists.
+ */
+void report_mgr_device_status_now(void)
+{
+    const uint8_t status = lpc_link_restart_count() != 0 ? 0x01 : 0x00;
+
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_zcl_set_attr_value(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
+                           VEDGA_ATTR_DEVICE_STATUS, EZB_ZCL_STD_MANUF_CODE, &status, false);
     esp_zigbee_lock_release();
 }
 

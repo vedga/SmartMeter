@@ -272,6 +272,13 @@ void lpc_link_test_clear(uint8_t ch)
 }
 #endif /* CONFIG_LPC_TEST_HOOKS */
 
+/** Longest bounce series per channel since the LP program was loaded
+ *  (diagnostics: a healthy reed shows 1-3, a bad contact many more). */
+uint32_t lpc_link_series_max(uint8_t ch)
+{
+    return ch < LPC_CHANNEL_COUNT ? SHARED->series_max[ch] : 0;
+}
+
 uint32_t lpc_link_wake_count(void)
 {
     return SHARED->wake_count;
