@@ -45,16 +45,6 @@ menu "Vedga board selection"
 
     endchoice
 
-    config VEDGA_DEEP_SLEEP
-        bool "HPC deep-sleep wake cycle (task 19)"
-        default n
-        help
-            The HPC spends its life in deep sleep and runs one short cycle per
-            wakeup (LP pulse/LP timer/watchdog timer/RESET): persist the new
-            litres, collect the sensors and the battery in parallel with the
-            Zigbee rejoin, report only the changed values, sleep again.
-            Off = the light-sleep firmware of 0.14.0.
-
     config LPC_TEST_HOOKS
         bool "LP pulse-counter test hooks (bench only)"
         default n
@@ -66,7 +56,6 @@ menu "Vedga board selection"
 
     config VEDGA_DEEP_SELFTEST
         bool "Deep-sleep cycle self-test (bench only)"
-        depends on VEDGA_DEEP_SLEEP
         default n
         help
             Runs a scripted integration check of the deep-sleep mechanics

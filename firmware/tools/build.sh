@@ -5,8 +5,7 @@
 # Each board gets its own build directory and generated sdkconfig, so
 # devkitc1 and supermini never overwrite each other's configuration.
 #
-# VEDGA_DEEP=1 adds the deep-sleep cycle variant (task 19): a separate build
-# directory build-<board>-deep with CONFIG_VEDGA_DEEP_SLEEP=y.
+# VEDGA_SELFTEST=1 builds the bench self-test variant (build-<board>-selftest).
 #
 #   ./tools/build.sh <devkitc1|supermini> [idf.py action...]
 #
@@ -15,7 +14,7 @@
 #   ./tools/build.sh devkitc1 flash            # esptool (USB-UART bridge)
 #   ./tools/build.sh supermini openocd-flash   # native USB JTAG, no boot mode needed
 #   ./tools/build.sh supermini build flash monitor
-#   VEDGA_DEEP=1 ./tools/build.sh devkitc1 build flash   # deep-sleep cycle build
+#   VEDGA_SELFTEST=1 ./tools/build.sh devkitc1 build flash   # bench self-test
 #
 # Flashing notes:
 #   - devkitc1: flash/monitor via the CH343 bridge (/dev/ttyACM0).
@@ -50,16 +49,6 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 BUILD_DIR="build-${BOARD}"
-
-# The self-test variant is a deep-sleep build too.
-if [ "${VEDGA_SELFTEST:-0}" = "1" ]; then
-    VEDGA_DEEP=1
-fi
-
-if [ "${VEDGA_DEEP:-0}" = "1" ]; then
-    DEFAULTS="${DEFAULTS};sdkconfig.defaults.deepsleep"
-    BUILD_DIR="build-${BOARD}-deep"
-fi
 
 if [ "${VEDGA_SELFTEST:-0}" = "1" ]; then
     DEFAULTS="${DEFAULTS};sdkconfig.defaults.deepsleep_selftest"

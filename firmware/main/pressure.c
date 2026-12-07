@@ -26,7 +26,6 @@ static const char *TAG = "pressure";
 
 /* JHM1200: same fixed address on both modules -> one bus per pipe. */
 #define SENSOR_I2C_ADDR      0x78
-#define SENSOR_READ_PERIOD   VEDGA_PRESSURE_PERIOD_S /* seconds */
 #define SENSOR_I2C_HZ        100000
 
 /* Command: start a conversion; the status byte's bit5 is "busy". */
@@ -81,25 +80,17 @@ typedef struct {
 
     pressure_values_t snap; /* public snapshot (seeded into the clusters) */
 
-    /* Explicit report policy (device-initiated; no dependency on the
-     * coordinator's Configure Reporting / reporting destination). */
-    int16_t  rep_mbar;
-    int16_t  rep_temp;
-    uint8_t  rep_status;
-    int64_t  rep_last_us;
 } sensor_t;
 
 /* Factory formula (0.01 C) + linear calibration (scale in per-mille). */
 static int16_t temp_from_raw(const sensor_t *s);
 static void    snapshot_update(sensor_t *s, bool present);
-static void    sensor_report_policy(sensor_t *s, int16_t mbar, int16_t temp);
-static void    sensor_report_status_if_changed(sensor_t *s);
+static esp_err_t bus_create(sensor_t *s);
 
 /* Cold line: LP-I2C (the ONLY port whose pins are fixed in silicon: 6/7).
  * Hot line: HP-I2C (any pins, via the GPIO matrix). */
 /* Calibration writes arrive in the Zigbee callback: only mark them here, the
  * NVS write is done by our own task (never in the callback). */
-static TaskHandle_t     s_task;
 static volatile bool    s_cal_dirty[2];
 
 static sensor_t s_sensors[2] = {
@@ -226,10 +217,6 @@ static void publish_invalid(sensor_t *s)
     publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
                  EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &invalid);
     publish_custom(s->ep, VEDGA_ATTR_SENSOR_STATUS, &s->status);
-    if (!VEDGA_DEEP_SLEEP) {
-        /* In the deep-sleep mode the wake cycle decides what to report. */
-        sensor_report_status_if_changed(s);
-    }
     esp_zigbee_lock_release();
     s->published_invalid = true;
 }
@@ -364,42 +351,9 @@ static void send_attr_report(uint8_t ep, uint16_t cluster, uint16_t attr)
  * Uses an explicit Report Attributes command, so it does not depend on the
  * reporting table entry the coordinator creates via Configure Reporting
  * (that entry has no destination after a reboot and silently drops frames). */
-static void sensor_report_policy(sensor_t *s, int16_t mbar, int16_t temp)
-{
-    if (!ezb_bdb_dev_joined()) {
-        return; /* not joined yet: keep the state stale so the next sample reports */
-    }
-    int64_t now = esp_timer_get_time();
-    bool changed = abs((int)mbar - (int)s->rep_mbar) >= 5 ||
-                   abs((int)temp - (int)s->rep_temp) >= 20 ||
-                   s->rep_status != s->status;
-    bool due     = (now - s->rep_last_us) >= 3600LL * 1000 * 1000;
-
-    if (!changed && !due) {
-        return;
-    }
-    s->rep_mbar    = mbar;
-    s->rep_temp    = temp;
-    s->rep_status  = s->status;
-    s->rep_last_us = now;
-
-    send_attr_report(s->ep, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
-                     EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID);
-    send_attr_report(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
-                     EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID);
-    send_attr_report(s->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_SENSOR_STATUS);
-}
 
 /* Presence can change while the sensor is absent (no pressure sample); report
  * the status attribute alone so z2m still sees connect/disconnect events. */
-static void sensor_report_status_if_changed(sensor_t *s)
-{
-    if (s->rep_status == s->status) {
-        return;
-    }
-    s->rep_status = s->status;
-    send_attr_report(s->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_SENSOR_STATUS);
-}
 
 static void sensor_poll(sensor_t *s)
 {
@@ -457,74 +411,14 @@ static void sensor_poll(sensor_t *s)
     publish_custom(s->ep, VEDGA_ATTR_PRESSURE_RAW, &s->raw_p);
     publish_custom(s->ep, VEDGA_ATTR_TEMP_RAW, &s->raw_t);
     publish_custom(s->ep, VEDGA_ATTR_SENSOR_STATUS, &s->status);
-    if (!VEDGA_DEEP_SLEEP) {
-        sensor_report_policy(s, mbar, temp);
-    }
     esp_zigbee_lock_release();
 }
 
-static void pressure_task(void *arg)
-{
-    (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(8000)); /* let the network settle first */
-
-
-    uint32_t cycles = 0;
-    for (;;) {
-        for (int i = 0; i < 2; i++) {
-            sensor_poll(&s_sensors[i]);
-        }
-        pressure_persist_dirty();
-        /* Diagnostic: free stack of this task (words -> bytes). */
-        if (++cycles <= 3) { /* bench diagnostic only */
-            ESP_LOGI(TAG, "stack free: %u bytes", (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
-        }
-        /* Wake on the 60 s period or immediately when calibration is written. */
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(SENSOR_READ_PERIOD * 1000));
-    }
-}
-
-/* Creates one master bus. The LP-I2C pins are fixed in hardware (6/7). */
 /**
- * Keep the I2C pads biased while the HP core is in light sleep.
- *
- * With CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND / CONFIG_PM_SLP_DISABLE_GPIO
- * (both enabled) IDF isolates every pad in its sleep state: input/output and
- * the internal pull-ups are disconnected. On digital pads that made the
- * hot-water bus (HP-I2C, GPIO18/19) float during light sleep - the JHM1200
- * picked up garbage and the channel was reported absent, while the cold
- * channel on the LP-I2C bus (GPIO6/7, LP domain) kept working.
- *
- * gpio_sleep_sel_dis() keeps the ACTIVE pad configuration (pull-up enabled by
- * the I2C driver) during sleep; the explicit sleep pull-up below is a
- * fallback in case sleep-sel gets re-enabled elsewhere.
- *
- * The LP/RTC pads (GPIO6/7) retain their pull-ups during sleep and need no
- * such fix - that is why this helper is skipped for the LP-I2C bus.
- *
- * @param[in,out] s Sensor whose bus pads are adjusted (uses s->port/s->sda/s->scl).
- */
-/**
- * Configure the SLEEP-state pin configuration of both I2C buses: input with
- * pull-up. The I2C driver holds ESP_PM_NO_LIGHT_SLEEP for the duration of
- * every transaction (i2c_common.c), so the bus is never driven while the
- * pads use this configuration - it only matters for the light-sleep windows
- * BETWEEN transactions, where the pads would otherwise switch to the
- * isolated sleep state (no pull-up, esp_sleep_config_gpio_isolate()) and the
- * bus would float, locking up the JHM1200 sensors.
- *
- * The cold-water bus (LP-I2C, GPIO6/7) and the hot-water bus (HP-I2C,
- * GPIO18/19) get the same configuration; it only sets the SLP_* bits of the
- * pads and never touches the active configuration.
- *
- * IMPORTANT: do NOT call gpio_sleep_sel_dis() here. On this IDF 5.5.6 build
- * disabling the sleep switch left the pad stuck in the isolated sleep state
- * after waking, which broke the hot bus while the HP core was fully awake
- * (probe returned ESP_ERR_NOT_FOUND on every operation, bench-verified
- * 2026-12-04).
- *
- * @param[in,out] s Sensor (both channels of the array are configured via
- *                  the caller loop; only s->sda/s->scl are used).
+ * Sleep-state configuration of the I2C pads: the digital pads are isolated by
+ * the sleep machinery, so the bus is given an explicit input+pull-up state
+ * before sleep; otherwise the lines float and the bus stays stuck after the
+ * wakeup. (NEVER gpio_sleep_sel_dis: it crashed the isolated sleep path.)
  */
 static void bus_pins_sleep_config(sensor_t *s)
 {
@@ -535,6 +429,10 @@ static void bus_pins_sleep_config(sensor_t *s)
     }
 }
 
+/**
+ * Create the I2C master bus and add the sensor device. A failure is not
+ * fatal: the sensor is simply marked "bus error" and monitored.
+ */
 static esp_err_t bus_create(sensor_t *s)
 {
     i2c_master_bus_config_t bus_cfg = {
@@ -573,6 +471,12 @@ static esp_err_t bus_create(sensor_t *s)
     return ESP_OK;
 }
 
+/**
+ * Create both I2C buses and load the calibration from NVS. No sensor reads:
+ * the wake cycle reads the sensors in parallel with the Zigbee stack start,
+ * and the ZCL attributes are seeded from this snapshot so a read right after
+ * the join returns the persisted calibration values.
+ */
 esp_err_t pressure_init(void)
 {
     for (int i = 0; i < 2; i++) {
@@ -581,58 +485,27 @@ esp_err_t pressure_init(void)
 
         if (bus_create(s) != ESP_OK) {
             s->present = false;
-            s->status  = VEDGA_SENSOR_BUS_ERR; /* I2C bus itself failed */
+            s->status  = VEDGA_SENSOR_BUS_ERR; /* the I2C bus itself failed */
         }
         snapshot_update(s, false);
     }
     return ESP_OK;
 }
 
-esp_err_t pressure_preload(void)
-{
-    ESP_RETURN_ON_ERROR(pressure_init(), TAG, "sensor init");
-
-    for (int i = 0; i < 2; i++) {
-        sensor_t *s = &s_sensors[i];
-        if (s->status == VEDGA_SENSOR_BUS_ERR) {
-            continue;
-        }
-
-        /* Presence is dynamic; probe once here only to log the initial state. */
-        s->present = sensor_probe(s);
-        s->status  = s->present ? VEDGA_SENSOR_PRESENT : 0;
-        if (s->present && sensor_read(s) == ESP_OK) {
-            s->snap.mbar = raw_to_pressure_mbar(s);
-            s->snap.temp = temp_from_raw(s);
-        } else if (s->present) {
-            s->status |= VEDGA_SENSOR_READ_ERR;
-        }
-        ESP_LOGI(TAG, "%s sensor at 0x%02x: %s", s->name, SENSOR_I2C_ADDR,
-                 s->present ? "connected" : "not connected (monitoring)");
-    }
-
-    for (int i = 0; i < 2; i++) {
-        sensor_t *s = &s_sensors[i];
-        s->snap.present     = s->present;
-        s->snap.status      = s->status;
-        s->snap.raw_p       = s->raw_p;
-        s->snap.raw_t       = s->raw_t;
-        s->snap.cal_zero    = s->cal_zero;
-        s->snap.cal_ref     = s->cal_ref;
-        s->snap.cal_ref_mbar = s->cal_ref_mbar;
-        s->snap.temp_offset = s->temp_offset;
-        s->snap.temp_scale  = s->temp_scale;
-    }
-    return ESP_OK;
-}
-
 /* Deep-sleep cycle (task 19): read both sensors now; reports are decided by
  * the cycle (report_mgr), not by the per-sensor policy here. */
+/**
+ * Read both sensors now (the deep-sleep cycle calls this once per wakeup,
+ * after the buses were created by pressure_init()). The calibration writes
+ * arrive in the Zigbee callback and only set a dirty flag there, so the NVS
+ * persistence happens here, in the task that owns the NVS keys.
+ */
 void pressure_collect_now(void)
 {
     for (int i = 0; i < 2; i++) {
         sensor_poll(&s_sensors[i]);
     }
+    pressure_persist_dirty();
 }
 
 /** Explicit reports of one sensor endpoint (pressure, temperature, status). */
@@ -671,14 +544,6 @@ static void snapshot_update(sensor_t *s, bool present)
     s->snap.cal_ref_mbar = s->cal_ref_mbar;
     s->snap.temp_offset  = s->temp_offset;
     s->snap.temp_scale   = s->temp_scale;
-}
-
-esp_err_t pressure_start(void)
-{
-    if (xTaskCreate(pressure_task, "pressure", 3072, NULL, 3, &s_task) != pdPASS) {
-        return ESP_ERR_NO_MEM;
-    }
-    return ESP_OK;
 }
 
 bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
@@ -727,9 +592,6 @@ bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
          * let the pressure task persist. */
         snapshot_update(s, s->present);
         s_cal_dirty[i] = true;
-        if (s_task) {
-            xTaskNotifyGive(s_task);
-        }
         return true;
     }
     return false;

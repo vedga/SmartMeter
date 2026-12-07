@@ -9,9 +9,7 @@
 #include <stdio.h>
 
 #include "esp_zigbee.h"
-#include "ezbee/zcl/zcl_reporting.h"
 
-#include "sleep_mgr.h"
 
 #if VEDGA_BATTERY_ADC_ENABLED
 #include "esp_adc/adc_oneshot.h"
@@ -116,29 +114,14 @@ static void battery_update(void)
     ESP_LOGI(TAG, "battery: %lu mV, %u%%", (unsigned long)pack_mv, percentage / 2);
     battery_publish(voltage, percentage);
 
-    /* Exact millivolts into the custom cluster (EP1/EP2 copies) + the sleep
-     * quality diagnostic (diagnostic only; 0 = radio sleeps between polls). */
+    /* Exact millivolts into the custom cluster (EP1/EP2 copies). */
     uint16_t mv16 = (uint16_t)pack_mv;
-    uint16_t radio_active = sleep_mgr_radio_active_permille();
     esp_zigbee_lock_acquire(portMAX_DELAY);
     for (uint8_t ep = VEDGA_EP_METER1; ep <= VEDGA_EP_METER2; ep++) {
         ezb_zcl_set_attr_value(ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER, VEDGA_ATTR_BATTERY_MV,
                                EZB_ZCL_STD_MANUF_CODE, &mv16, false);
     }
-    ezb_zcl_set_attr_value(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
-                           VEDGA_ATTR_RADIO_ACTIVE, EZB_ZCL_STD_MANUF_CODE, &radio_active, false);
     esp_zigbee_lock_release();
-}
-
-static void battery_task(void *arg)
-{
-    (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(5000));
-
-    for (;;) {
-        battery_update();
-        vTaskDelay(pdMS_TO_TICKS(5 * 60 * 1000));
-    }
 }
 
 esp_err_t battery_init(void)
@@ -158,13 +141,6 @@ esp_err_t battery_init(void)
     return ESP_OK;
 }
 
-esp_err_t battery_start(void)
-{
-    if (xTaskCreate(battery_task, "battery", 3072, NULL, 3, NULL) != pdPASS) {
-        return ESP_ERR_NO_MEM;
-    }
-    return ESP_OK;
-}
 
 /* --- deep-sleep cycle API (task 19, AGENTS.md section 19) ----------------- */
 
@@ -245,53 +221,12 @@ void battery_measure_print(void)
 #endif
 }
 
-void battery_setup_reporting(void)
-{
-    /* Battery changes slowly; report on change, at least hourly. */
-    const uint16_t min_s = 60;
-    const uint16_t max_s = 3600;
-
-    ezb_zcl_reporting_info_t info =
-        ezb_zcl_reporting_info_find(VEDGA_EP_METER1, EZB_ZCL_CLUSTER_ID_POWER_CONFIG, EZB_ZCL_CLUSTER_SERVER,
-                                    EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, EZB_ZCL_STD_MANUF_CODE);
-    if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
-        ezb_zcl_attr_variable_t delta = {.u8 = 1}; /* 0.1 V */
-        ezb_zcl_reporting_info_update(info, min_s, max_s, &delta);
-        ezb_zcl_reporting_start_attr_report(info);
-    }
-
-    info = ezb_zcl_reporting_info_find(VEDGA_EP_METER1, EZB_ZCL_CLUSTER_ID_POWER_CONFIG, EZB_ZCL_CLUSTER_SERVER,
-                                       EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
-                                       EZB_ZCL_STD_MANUF_CODE);
-    if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
-        ezb_zcl_attr_variable_t delta = {.u8 = 2}; /* 1 % */
-        ezb_zcl_reporting_info_update(info, min_s, max_s, &delta);
-        ezb_zcl_reporting_start_attr_report(info);
-    }
-
-#if VEDGA_BATTERY_MV_REPORT_MAX_S > 0
-    /* Test instrumentation: exact mV periodically (see app_config.h). A max
-     * interval forces a report even without change, giving z2m a curve. */
-    info = ezb_zcl_reporting_info_find(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
-                                       VEDGA_ATTR_BATTERY_MV, EZB_ZCL_STD_MANUF_CODE);
-    if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
-        ezb_zcl_attr_variable_t delta = {.u16 = 5}; /* report on >=5 mV change */
-        ezb_zcl_reporting_info_update(info, 60, VEDGA_BATTERY_MV_REPORT_MAX_S, &delta);
-        ezb_zcl_reporting_start_attr_report(info);
-    }
-#endif
-}
 
 #else /* !VEDGA_BATTERY_ADC_ENABLED */
 
 esp_err_t battery_init(void)
 {
     ESP_LOGI(TAG, "Battery ADC disabled (set VEDGA_BATTERY_ADC_ENABLED in app_config.h)");
-    return ESP_OK;
-}
-
-esp_err_t battery_start(void)
-{
     return ESP_OK;
 }
 
@@ -316,10 +251,6 @@ void battery_last(uint8_t *volt_100mv, uint8_t *pct, uint16_t *mv)
     if (mv) {
         *mv = 0;
     }
-}
-
-void battery_setup_reporting(void)
-{
 }
 
 #endif /* VEDGA_BATTERY_ADC_ENABLED */

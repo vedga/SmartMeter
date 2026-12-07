@@ -5,7 +5,11 @@ via dry-contact (reed) pulse inputs and reports them to **zigbee2mqtt**.
 
 - MCU: ESP32-C6 (Super Mini and DevKitC-1 board variants)
 - Stack: ESP-IDF v5.5 + ESP-Zigbee SDK (`esp-zigbee-lib`, `ezb` API)
-- Role: Zigbee End Device, sleepy (light sleep between polls)
+- Role: Zigbee End Device, sleepy. The HP core sleeps **deeply** between
+  wakeup cycles: one short cycle per wakeup (LP pulse, LP timer, watchdog
+  timer or RESET) — persist the new litres, read the sensors and the battery
+  in parallel with the Zigbee rejoin, report only the changed values, sleep
+  again. The LP (ULP RISC-V) core keeps counting while the HP core sleeps.
 - Sensing: two reed-switch water meters + two optional JHM1200 pressure /
   temperature sensors (cold and hot water)
 - Pulse counting runs on the LP (ULP RISC-V) core, independent of the HP core
@@ -77,6 +81,16 @@ idf.py set-target esp32c6
 idf.py build
 idf.py -p /dev/ttyACM0 flash monitor
 ```
+
+The default build is the deep-sleep cycle. Two bench variants exist
+(`tools/build.sh <board> ...`):
+
+| Variant | Command | Purpose |
+|---|---|---|
+| default | `./tools/build.sh <board> build` | the application (deep sleep cycle) |
+| self-test | `VEDGA_SELFTEST=1 ./tools/build.sh <board> build` | scripted cycle/sleep/pulse checks, verdict in the log (`SELF_TEST_PASS`) |
+
+Tests: `./tools/test.sh host|z2m|target` (see `AGENTS.md` section 17).
 
 If the partition layout changed, erase first:
 
@@ -151,17 +165,19 @@ image tool.
 
 ## Status
 
-Release **v0.13.0** is verified end-to-end: sleepy Zigbee End Device (light
-sleep between polls), reed pulse counting on the LP core, standard Metering +
-custom cluster with device-initiated reporting, two JHM1200 pressure /
-temperature channels (report on change), battery ADC, OTA client with
-rollback, RGB status LED and BOOT-button control (report / network reset /
-factory reset).
+Release **v0.16.0**: the HP core runs the deep-sleep wake cycle described
+above. Verified end-to-end on both boards: pairing / interview / configure in
+zigbee2mqtt, litre -> z2m, changed-only reports (plus an hourly full report),
+pressure/temperature and battery read every cycle, the unjoined mode (5 min
+steering window after RESET or a pulse, then sleep until the next pulse or
+RESET), BOOT-button gestures (report / network reset / factory reset) and OTA
+with rollback. The LP core counts the reed pulses independently of the HP
+core; the counters and the cycle state survive deep sleep.
 
-NOTE: the 0.13.0 install build samples the pressure sensors every 2 s (the
-site has mains power); the next OTA release (0.13.1) returns the period to
-60 s. See `AGENTS.md` for the full specification, known pitfalls and open
-questions.
+Measured on the Super Mini (18650, 60 s period): 0.88 mA floor, 44.8 mA wake
+peak. The floor is dominated by the WS2812 quiescent current and the board
+LDO; the next step (LED power switch and/or a longer period) is tracked in
+`AGENTS.md`.
 
 ## License
 

@@ -60,11 +60,6 @@ typedef struct {
  *  start. */
 esp_err_t pressure_init(void);
 
-/** Create the I2C buses, load the calibration from NVS and take a first
- *  reading. MUST be called before the ZCL clusters are created, so their
- *  initial attribute values are the real ones. Never fails because of a
- *  missing sensor. */
-esp_err_t pressure_preload(void);
 
 /* --- deep-sleep cycle API (task 19, AGENTS.md section 19) ----------------- */
 
@@ -78,8 +73,6 @@ void pressure_report_ep(uint8_t index);
 /** Snapshot of one sensor (index 0 = cold/EP1, 1 = hot/EP2). */
 const pressure_values_t *pressure_values(uint8_t index);
 
-/** Load calibration from NVS and start the sampling task. */
-esp_err_t pressure_start(void);
 
 /** Handle a write to the custom cluster. Returns true if the attribute is a
  *  pressure/temperature one (and was consumed). */

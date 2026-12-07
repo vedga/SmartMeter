@@ -2,7 +2,6 @@
 
 #include "app_config.h"
 #include "ota_file_parser.h"
-#include "sleep_mgr.h"
 #include "status_led.h"
 
 #include "esp_check.h"
@@ -21,6 +20,29 @@ static esp_zb_ota_file_parser_t *s_ota_file_parser;
 static esp_ota_handle_t          s_ota_handle;
 static uint32_t                  s_ota_image_size;
 static uint32_t                  s_ota_last_pct;
+
+/* The deep-sleep wake cycle asks this before entering deep sleep: while an
+ * OTA image is being downloaded the device must stay awake (the parser state
+ * lives in RAM and would be lost on every sleep). */
+static bool s_hold_awake;
+
+void ota_hold_awake(bool hold)
+{
+    if (hold == s_hold_awake) {
+        return;
+    }
+    s_hold_awake = hold;
+    if (hold) {
+        ESP_LOGW(TAG, "OTA download: staying awake");
+    } else {
+        ESP_LOGI(TAG, "OTA download finished: deep sleep allowed again");
+    }
+}
+
+bool ota_is_holding_awake(void)
+{
+    return s_hold_awake;
+}
 
 void ota_setup(uint8_t ep_id)
 {
@@ -67,8 +89,8 @@ static void ota_progress_handler(ezb_zcl_ota_upgrade_client_progress_message_t *
         ret = esp_ota_begin(s_ota_partition, 0, &s_ota_handle);
         ESP_GOTO_ON_ERROR(ret, exit, TAG, "Failed to start OTA: %s", esp_err_to_name(ret));
 
-        /* Do not light-sleep during the download. */
-        sleep_mgr_ota_lock(true);
+        /* The wake cycle must not enter deep sleep during the download. */
+        ota_hold_awake(true);
         break;
 
     case EZB_ZCL_OTA_UPGRADE_PROGRESS_RECEIVING: {
@@ -144,7 +166,7 @@ static void ota_progress_handler(ezb_zcl_ota_upgrade_client_progress_message_t *
     case EZB_ZCL_OTA_UPGRADE_PROGRESS_FINISH:
         ESP_LOGI(TAG, "finish, restarting in %lu s", (unsigned long)message->in.finish.count_down_delay);
         status_led_set_mode(LED_MODE_OTA_SUCCESS);
-        sleep_mgr_ota_lock(false);
+        ota_hold_awake(false);
         /* Show green for a moment, then reboot into the new image. */
         vTaskDelay(pdMS_TO_TICKS(2000));
         esp_restart();
@@ -154,7 +176,7 @@ static void ota_progress_handler(ezb_zcl_ota_upgrade_client_progress_message_t *
         ESP_LOGW(TAG, "aborted: status=0x%02x, cmd=0x%02x", message->info.status,
                  message->in.header ? message->in.header->cmd_id : 0xFF);
         status_led_set_mode(LED_MODE_OTA_ERROR);
-        sleep_mgr_ota_lock(false);
+        ota_hold_awake(false);
         if (s_ota_handle) {
             esp_ota_abort(s_ota_handle);
             s_ota_handle = 0;
@@ -180,7 +202,7 @@ exit:
             esp_zb_free_ota_file_parser(s_ota_file_parser);
             s_ota_file_parser = NULL;
         }
-        sleep_mgr_ota_lock(false);
+        ota_hold_awake(false);
         status_led_set_mode(LED_MODE_OTA_ERROR);
     }
     message->out.result = (ret == ESP_OK) ? EZB_ZCL_STATUS_SUCCESS : EZB_ZCL_STATUS_ABORT;

@@ -1,7 +1,6 @@
 idf_component_register(SRCS "main.c" "meter.c" "battery.c"
                             "ota.c"
                             "ota_file_parser.c"
-                            "sleep_mgr.c"
                             "pressure.c"
                             "storage.c"
                             "status_led.c"

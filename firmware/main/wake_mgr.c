@@ -14,7 +14,7 @@
 #include "net_mgr.h"
 #include "pressure.h"
 #include "report_mgr.h"
-#include "sleep_mgr.h"
+#include "ota.h"
 #include "status_led.h"
 #include "wake_core.h"
 
@@ -119,13 +119,13 @@ static void apply_delta(const uint32_t delta[2])
 static void stay_awake_if_needed(void)
 {
     const bool held = button_is_down();
-    if (!held && !sleep_mgr_ota_locked() && !net_mgr_reset_pending()) {
+    if (!held && !ota_is_holding_awake() && !net_mgr_reset_pending()) {
         return;
     }
 
-    ESP_LOGI(TAG, "staying awake: %s%s%s", sleep_mgr_ota_locked() ? "OTA download " : "",
+    ESP_LOGI(TAG, "staying awake: %s%s%s", ota_is_holding_awake() ? "OTA download " : "",
              held ? "BOOT held " : "", net_mgr_reset_pending() ? "network reset" : "");
-    while (button_is_down() || sleep_mgr_ota_locked() || net_mgr_reset_pending()) {
+    while (button_is_down() || ota_is_holding_awake() || net_mgr_reset_pending()) {
         uint32_t delta[2];
         drain_lp(delta);
         apply_delta(delta);

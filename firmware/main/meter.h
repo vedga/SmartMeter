@@ -18,19 +18,6 @@ extern "C" {
  */
 esp_err_t meter_init(void);
 
-/**
- * Start the meter task: it starts the LP-core pulse counter (the LP core
- * counts reed pulses independently of the HP core), drains the LP counters
- * into the meter states, updates/reports the Zigbee attributes and persists
- * dirty channels to NVS.
- *
- * @return ESP_OK, or ESP_ERR_NO_MEM when the task cannot be created.
- */
-esp_err_t meter_start(void);
-
-/** Configure default reporting intervals; call after the device joined. */
-void meter_setup_reporting(void);
-
 /** Send an immediate volume report for both endpoints plus the battery
  *  values; called on a short BOOT press and at startup (Zigbee lock held). */
 void meter_force_report(void);

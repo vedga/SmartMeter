@@ -1,4 +1,0 @@
-# Deep-sleep wake cycle (task 19): HPC sleeps deeply and runs one cycle per
-# wakeup. Build: tools/build.sh <board> build-deep (or idf.py with this
-# fragment added to SDKCONFIG_DEFAULTS and a separate build directory).
-CONFIG_VEDGA_DEEP_SLEEP=y

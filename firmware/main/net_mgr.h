@@ -84,6 +84,10 @@ bool net_mgr_reset_pending(void);
 void net_mgr_on_signal(ezb_app_signal_type_t type, ezb_bdb_comm_status_t status, bool factory_new);
 void net_mgr_on_leave(void);
 
+/** Apply the sleepy-ZED poll cadence after a successful join (keep-alive
+ *  doubles as the data request for the deep-sleep cycle). Zigbee context. */
+void net_mgr_on_joined(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -213,6 +213,22 @@ void net_mgr_on_signal(ezb_app_signal_type_t type, ezb_bdb_comm_status_t status,
     }
 }
 
+void net_mgr_on_joined(void)
+{
+    /* Keep-alive doubles as the poll cadence for a sleepy ZED: each one is a
+     * data request to the parent that also fetches buffered messages. */
+    ezb_nwk_set_keepalive_interval(VEDGA_POLL_INTERVAL_MS);
+    ezb_nwk_set_fast_poll_interval(VEDGA_FAST_POLL_INTERVAL_MS);
+
+    /* Re-apply the sleepy flag AFTER the join: the NIB restored from NVS can
+     * still carry macRxOnWhenIdle=1 (saved by an always-on build), which makes
+     * the parent skip buffering frames for this end device. */
+    ezb_nwk_set_rx_on_when_idle(!VEDGA_SLEEPY);
+
+    ESP_LOGI(TAG, "joined: poll %u ms, fast poll %u ms, rx_on_when_idle=%d",
+             VEDGA_POLL_INTERVAL_MS, VEDGA_FAST_POLL_INTERVAL_MS, VEDGA_SLEEPY ? 0 : 1);
+}
+
 void net_mgr_on_leave(void)
 {
     /* Left (or was removed from) the network: the stack is factory new now. */

@@ -1,8 +1,8 @@
 /*
  * Orchestrator of the deep-sleep wake cycle (task 19, AGENTS.md section 19).
  *
- * app_main (VEDGA_DEEP_SLEEP=1) ends in wake_mgr_run(); the function runs one
- * full cycle and enters deep sleep:
+ * app_main ends in wake_mgr_run(); the function runs one full cycle and
+ * enters deep sleep:
  *   1. restore the persistent cycle state (RTC memory);
  *   2. drain the LP counters, persist the new litres to NVS;
  *   3. start the Zigbee stack task, read the sensors and the battery in

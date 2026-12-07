@@ -52,11 +52,7 @@ static const char *TAG = "meter";
 /* NVS write policy: never during the flow (a flash write masks interrupts for
  * 30-60 ms and a pulse inside that window would be lost), only 5 s after the
  * last pulse, or at least every 60 s during a continuous flow. */
-#define METER_PERSIST_MS   (60 * 1000)
-#define METER_IDLE_FLUSH_MS 5000
 /* Flow/leak calculation period (sliding window advance). */
-#define METER_TICK_MS      1000
-#define FLOW_RING_MAX_S    VEDGA_FLOW_WINDOW_S_MAX
 
 /*
  * The LP program is embedded by this component (ulp_embed_binary(ulp_lpc ...)
@@ -78,21 +74,11 @@ typedef struct {
     bool        dirty;            /* Counters/settings changed since the last persist. */
     bool        leak_latched;     /* Latched leak alarm (cleared by LeakAck).  */
 
-    /* Sliding window: one pulse counter per second (instantaneous demand). */
-    uint16_t    flow_ring[FLOW_RING_MAX_S];
-    uint16_t    flow_head;
-    uint16_t    flow_accum;
-    int64_t     flow_last_pulse_us;
+    /* Demand and leak state (the flow ring itself lives in wake_core's RTC
+     * state: one bin per wake cycle). */
     int64_t     flow_start_us;
     uint32_t    flow_lph;
     uint8_t     status;
-
-    /* Explicit (device-initiated) reporting state: last reported values. */
-    uint64_t    rep_total_ml;
-    uint32_t    rep_pulses;
-    uint32_t    rep_lph;
-    int64_t     rep_total_us;
-    int64_t     rep_lph_us;
 } meter_state_t;
 
 /* Channel 1 = EP1/GPIO0, channel 2 = EP2/GPIO1. Counters come from NVS in
@@ -163,60 +149,6 @@ static inline uint16_t meter_clamp_window(uint16_t seconds)
         return VEDGA_FLOW_WINDOW_S_MAX;
     }
     return seconds;
-}
-
-/**
- * Compute the instantaneous demand from the sliding per-second pulse window.
- *
- * @param[in] m Channel state; flow_ring[] holds one pulse counter per second.
- * @return Demand in litres per hour, rounded down, 0 when the meter is idle
- *         or pulses_per_liter is 0.
- */
-static uint32_t meter_calc_flow_lph(const meter_state_t *m)
-{
-    uint32_t window = meter_clamp_window(m->flow_window_s);
-    uint32_t sum    = 0;
-    uint16_t idx    = m->flow_head;
-
-    for (uint32_t i = 0; i < window; i++) {
-        sum += m->flow_ring[idx];
-        idx = (idx == 0) ? (FLOW_RING_MAX_S - 1) : (idx - 1);
-    }
-
-    if (!m->pulses_per_liter) {
-        return 0;
-    }
-
-    uint64_t lph = (uint64_t)sum * 3600ULL / ((uint64_t)window * m->pulses_per_liter);
-    return (lph > UINT32_MAX) ? UINT32_MAX : (uint32_t)lph;
-}
-
-/**
- * Age the sliding flow window by `seconds` seconds: shift the ring forward
- * and close the current second's accumulator into it.
- *
- * @param[in,out] m       Channel state.
- * @param[in]     seconds How many 1-second slots to advance (clamped by the
- *                        caller to FLOW_RING_MAX_S).
- */
-static void meter_advance_flow(meter_state_t *m, uint32_t seconds)
-{
-    if (seconds == 0) {
-        return;
-    }
-
-    if (seconds >= FLOW_RING_MAX_S) {
-        memset(m->flow_ring, 0, sizeof(m->flow_ring));
-        m->flow_head   = 0;
-        m->flow_accum  = 0;
-        return;
-    }
-
-    for (uint32_t i = 0; i < seconds; i++) {
-        m->flow_head = (uint16_t)((m->flow_head + 1) % FLOW_RING_MAX_S);
-        m->flow_ring[m->flow_head] = m->flow_accum;
-        m->flow_accum = 0;
-    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -388,7 +320,7 @@ static void meter_load(void)
  * Updates both the standard Metering attribute (CurrentSummationDelivered)
  * and the custom-cluster PulseCount. ezb_zcl_set_attr_value() itself triggers
  * the stack's reporting engine, so a coordinator-configured report goes out
- * from here as well; the explicit Report Attributes in meter_tick() is the
+ * from here as well; the explicit Report Attributes of the wake cycle are the
  * backup path that works even without a coordinator configuration.
  *
  * @param[in] m         Channel state (only m->ep is used).
@@ -467,10 +399,6 @@ static void meter_on_pulse(uint32_t index, bool publish)
 
     m->pulse_count++;
     m->dirty = true;
-    if (m->flow_accum < UINT16_MAX) {
-        m->flow_accum++;
-    }
-    m->flow_last_pulse_us = esp_rtc_get_time_us();
     total_ml              = meter_calc_total_ml(m);
     pulses                = m->pulse_count;
 
@@ -481,129 +409,6 @@ static void meter_on_pulse(uint32_t index, bool publish)
 
     if (publish) {
         meter_publish_values(m, total_ml, pulses);
-    }
-}
-
-/* ------------------------------------------------------------------------- */
-/* Flow / leak tick                                                          */
-/* ------------------------------------------------------------------------- */
-/**
- * Periodic pass (every METER_TICK_MS): advance the flow windows, refresh the
- * instantaneous demand, evaluate the leak condition and send the device
- * initiated reports for volume/demand/status.
- *
- * The leak rule: demand non-zero continuously for leak_after_min minutes
- * latches bit0 of the Metering Status until LeakAck (or the threshold is set
- * to 0). A latched leak is persisted immediately - it must survive a power
- * loss.
- *
- * Reporting cadence (device-initiated, works without the coordinator's
- * Configure Reporting):
- *   - volume: on change, at most once per 2 s while water flows, plus the
- *     final value once the flow stops;
- *   - demand: on a change of >= VEDGA_DEMAND_REPORT_DELTA_LPH, at most every
- *     5 s; the drop to zero is always reported;
- *   - status: immediately on change.
- *
- * @param[in] seconds Seconds elapsed since the previous tick (clamped to the
- *                    flow window by the caller to survive a stalled task).
- */
-static void meter_tick(uint32_t seconds)
-{
-    int64_t  now = esp_rtc_get_time_us();
-    uint32_t demand[METER_COUNT];
-    uint8_t  status[METER_COUNT];
-    bool     demand_changed[METER_COUNT];
-    bool     status_changed[METER_COUNT];
-    uint64_t total[METER_COUNT];
-    uint32_t pulses[METER_COUNT];
-
-    if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {
-        return;
-    }
-
-    for (int i = 0; i < METER_COUNT; i++) {
-        meter_state_t *m = &s_meters[i];
-
-        meter_advance_flow(m, seconds);
-
-        uint32_t lph = meter_calc_flow_lph(m);
-        demand_changed[i] = lph != m->flow_lph;
-        m->flow_lph       = lph;
-
-        if (lph > 0) {
-            if (m->flow_start_us == 0) {
-                m->flow_start_us = now;
-            }
-            if (m->leak_after_min > 0 && !m->leak_latched &&
-                now - m->flow_start_us >= (int64_t)m->leak_after_min * 60 * 1000000LL) {
-                m->leak_latched = true;
-                m->dirty        = true;
-            }
-        } else {
-            m->flow_start_us = 0;
-        }
-
-        uint8_t st = meter_calc_status(m);
-        status_changed[i] = st != m->status;
-        m->status         = st;
-        demand[i]         = lph;
-        status[i]         = st;
-        total[i]          = meter_calc_total_ml(m);
-        pulses[i]         = m->pulse_count;
-    }
-
-    xSemaphoreGive(s_lock);
-
-    bool joined         = ezb_bdb_dev_joined();
-    bool persist_status = false;
-    esp_zigbee_lock_acquire(portMAX_DELAY);
-    for (int i = 0; i < METER_COUNT; i++) {
-        meter_state_t *m = &s_meters[i];
-
-        /* Counter: report when the volume moved, at most once per 2 s while
-         * water flows, and immediately once the flow stops (final value). */
-        if (joined && total[i] != m->rep_total_ml &&
-            (demand[i] == 0 || now - m->rep_total_us >= 2LL * 1000 * 1000)) {
-            m->rep_total_ml = total[i];
-            m->rep_pulses   = pulses[i];
-            m->rep_total_us = now;
-            meter_send_report(m->ep, EZB_ZCL_CLUSTER_ID_METERING,
-                              EZB_ZCL_ATTR_METERING_CURRENT_SUMMATION_DELIVERED_ID);
-            meter_send_report(m->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_PULSE_COUNT);
-        }
-
-        if (demand_changed[i]) {
-            int32_t value = (int32_t)demand[i];
-            ezb_zcl_set_attr_value(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER,
-                                   EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID, EZB_ZCL_STD_MANUF_CODE,
-                                   &value, false);
-
-            /* Flow: report the movement, but at most every 5 s while it
-             * changes; the drop to zero is always reported. */
-            int32_t delta    = (int32_t)demand[i] - (int32_t)m->rep_lph;
-            bool    stopping = demand[i] == 0 && m->rep_lph != 0;
-            if (joined && (stopping || (abs(delta) >= VEDGA_DEMAND_REPORT_DELTA_LPH &&
-                                        now - m->rep_lph_us >= 5LL * 1000 * 1000))) {
-                m->rep_lph    = demand[i];
-                m->rep_lph_us = now;
-                meter_send_report(m->ep, EZB_ZCL_CLUSTER_ID_METERING,
-                                  EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID);
-            }
-        }
-        if (status_changed[i]) {
-            uint8_t value = status[i];
-            ezb_zcl_set_attr_value(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER,
-                                   EZB_ZCL_ATTR_METERING_STATUS_ID, EZB_ZCL_STD_MANUF_CODE, &value, false);
-            meter_send_report(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_ATTR_METERING_STATUS_ID);
-            persist_status = true;
-        }
-    }
-    esp_zigbee_lock_release();
-
-    /* A leak latch is rare and must survive a power loss immediately. */
-    if (persist_status) {
-        meter_persist();
     }
 }
 
@@ -750,71 +555,6 @@ void meter_report_ep(uint8_t index)
     esp_zigbee_lock_release();
 }
 
-static void meter_task(void *arg)
-{
-    (void)arg;
-
-    int64_t last_tick    = esp_rtc_get_time_us();
-    int64_t last_persist = last_tick;
-
-    for (;;) {
-        /* The LP core owns the edge detection and counting; drain the new
-         * pulses here and turn each one into a litre + ZCL update. Deltas
-         * are read every 100 ms; the LP counters keep growing meanwhile, so
-         * no pulse is lost, only the z2m latency is up to one poll. */
-        static int lp_diag_ticks;
-        if (++lp_diag_ticks % 600 == 0) {
-            lpc_link_diag(); /* LP state diagnostic: once a minute */
-        }
-        uint32_t delta[METER_COUNT];
-        if (lpc_link_poll(delta) & LPC_LINK_EV_RESTARTED) {
-            meter_publish_lp_restarts();
-        }
-        for (int i = 0; i < METER_COUNT; i++) {
-            for (uint32_t k = 0; k < delta[i]; k++) {
-                meter_on_pulse((uint32_t)i, true);
-            }
-        }
-        vTaskDelay(pdMS_TO_TICKS(100));
-
-        int64_t now = esp_rtc_get_time_us();
-        if (now - last_tick >= (int64_t)METER_TICK_MS * 1000) {
-            uint32_t seconds = (uint32_t)((now - last_tick) / ((int64_t)METER_TICK_MS * 1000));
-            if (seconds > 60) {
-                /* A long stall (a slow NVS write, debugger halt) means the
-                 * flow window data is stale: flatten it instead of feeding
-                 * seconds of silence into the ring as one instant. */
-                seconds = FLOW_RING_MAX_S;
-            }
-            meter_tick(seconds);
-            last_tick += (int64_t)seconds * METER_TICK_MS * 1000;
-            if (now - last_tick >= (int64_t)METER_TICK_MS * 1000) {
-                last_tick = now;
-            }
-        }
-
-        bool due = false;
-        if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) {
-            for (int i = 0; i < METER_COUNT; i++) {
-                meter_state_t *m = &s_meters[i];
-                if (!m->dirty) {
-                    continue;
-                }
-                if (now - m->flow_last_pulse_us >= (int64_t)METER_IDLE_FLUSH_MS * 1000 ||
-                    now - last_persist >= (int64_t)METER_PERSIST_MS * 1000) {
-                    due = true;
-                    break;
-                }
-            }
-            xSemaphoreGive(s_lock);
-        }
-        if (due) {
-            meter_persist();
-            last_persist = now;
-        }
-    }
-}
-
 /**
  * Load persisted counters/settings and prepare the module state.
  *
@@ -850,19 +590,6 @@ esp_err_t meter_init(void)
     return ESP_OK;
 }
 
-/**
- * Create the meter task, which loops forever draining LP pulse deltas, running
- * the periodic tick and persisting dirty channels.
- *
- * @return ESP_OK, or ESP_ERR_NO_MEM when the task cannot be created.
- */
-esp_err_t meter_start(void)
-{
-    if (xTaskCreate(meter_task, "meter", 4096, NULL, 4, NULL) != pdPASS) {
-        return ESP_ERR_NO_MEM;
-    }
-    return ESP_OK;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Attribute writes                                                          */
@@ -988,63 +715,6 @@ void meter_write_attr_cb(uint8_t ep_id, uint16_t attr_id, void *new_value, uint1
 /* ------------------------------------------------------------------------- */
 /* Reporting                                                                 */
 /* ------------------------------------------------------------------------- */
-/**
- * Refresh the reporting entries of the reportable meter attributes after a
- * (re)join: tighten the intervals/deltas to our policy.
- *
- * The attributes are reportable because main.c marks them on the cluster
- * descriptor (cluster_mark_reportable()); without that the SDK registers
- * CurrentSummationDelivered read-only and Configure Reporting cannot create
- * an entry at all. This function only finds existing entries (created by the
- * stack at registration or by the coordinator) and never creates new ones.
- *
- * Called from the Zigbee BDB signal handler, i.e. already in the Zigbee
- * context - no extra locking is taken here.
- */
-void meter_setup_reporting(void)
-{
-    for (int i = 0; i < METER_COUNT; i++) {
-        meter_state_t *m = &s_meters[i];
-
-        ezb_zcl_reporting_info_t info =
-            ezb_zcl_reporting_info_find(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER,
-                                        EZB_ZCL_ATTR_METERING_CURRENT_SUMMATION_DELIVERED_ID,
-                                        EZB_ZCL_STD_MANUF_CODE);
-        if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
-            ezb_zcl_attr_variable_t delta = {.u48 = VEDGA_SUMMATION_REPORT_DELTA_ML};
-            ezb_err_t u = ezb_zcl_reporting_info_update(info, VEDGA_REPORT_MIN_S, VEDGA_REPORT_MAX_S, &delta);
-            ezb_err_t r = ezb_zcl_reporting_start_attr_report(info);
-            ESP_LOGI(TAG, "rep ep%u sum: found update=%d start=%d", m->ep, (int)u, (int)r);
-        } else {
-            ESP_LOGW(TAG, "rep ep%u sum: NOT FOUND", m->ep);
-        }
-
-        info = ezb_zcl_reporting_info_find(m->ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
-                                           VEDGA_ATTR_PULSE_COUNT, EZB_ZCL_STD_MANUF_CODE);
-        if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
-            ezb_zcl_attr_variable_t delta = {.u32 = 1};
-            ezb_zcl_reporting_info_update(info, VEDGA_REPORT_MIN_S, VEDGA_REPORT_MAX_S, &delta);
-            ezb_zcl_reporting_start_attr_report(info);
-        }
-
-        info = ezb_zcl_reporting_info_find(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER,
-                                           EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID,
-                                           EZB_ZCL_STD_MANUF_CODE);
-        if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
-            ezb_zcl_attr_variable_t delta = {.s24 = VEDGA_DEMAND_REPORT_DELTA_LPH};
-            ezb_zcl_reporting_info_update(info, 60, VEDGA_REPORT_MAX_S, &delta);
-            ezb_zcl_reporting_start_attr_report(info);
-        }
-
-        info = ezb_zcl_reporting_info_find(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER,
-                                           EZB_ZCL_ATTR_METERING_STATUS_ID, EZB_ZCL_STD_MANUF_CODE);
-        if (info != EZB_ZCL_INVALID_REPORTING_INFO) {
-            ezb_zcl_attr_variable_t delta = {.u8 = 1};
-            ezb_zcl_reporting_info_update(info, 60, VEDGA_REPORT_MAX_S, &delta);
-            ezb_zcl_reporting_start_attr_report(info);
-        }
-    }
-}
 
 /**
  * Send an immediate, device-initiated report of the volume (both endpoints)
@@ -1140,11 +810,7 @@ void meter_erase_nvs(void)
             m->leak_latched     = false;
             m->flow_start_us    = 0;
             m->flow_lph         = 0;
-            m->flow_head        = 0;
-            m->flow_accum       = 0;
-            m->flow_last_pulse_us = 0;
             m->status           = 0;
-            memset(m->flow_ring, 0, sizeof(m->flow_ring));
             m->dirty = true;
         }
         xSemaphoreGive(s_lock);

@@ -34,7 +34,6 @@ const ATTR = {
     flowWindowSeconds: 0x0005,
     baseVolumeMl: 0x0006,
     boardType: 0x0007,
-    radioActive: 0x0008,
     batteryMv: 0x0009,
     pressureRaw: 0x000a,
     tempRaw: 0x000b,
@@ -150,9 +149,6 @@ const fzVedgaCustom = {
         if (ep === 1 && data[ATTR.batteryMv] !== undefined) {
             result.battery_mv = Number(data[ATTR.batteryMv]);
         }
-        if (ep === 1 && data[ATTR.radioActive] !== undefined) {
-            result.radio_active_permille = Number(data[ATTR.radioActive]);
-        }
         if (ep === 1 && data[ATTR.lpRestarts] !== undefined) {
             result.lp_restarts = Number(data[ATTR.lpRestarts]);
         }
@@ -259,7 +255,7 @@ const definition = {
      * v11: configure reporting for the custom battery_mv/radio_active/sensor_status
      *      (device-side reporting_info_find+update is not authoritative).
      * v14: LpRestarts (0xFC00/0x0012) diagnostic, DebounceMs (0x0002) removed. */
-    version: '14',
+    version: '15',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -325,9 +321,6 @@ const definition = {
             .withDescription('Board variant (read-only)'),
         e.numeric('battery_mv', ea.STATE).withUnit('mV').withCategory('diagnostic')
             .withDescription('Battery voltage, exact (read-only)'),
-        e.numeric('radio_active_permille', ea.STATE).withUnit('‰').withCategory('diagnostic')
-            .withDescription('Diagnostic: per-mille of 1/min radio probes with the radio actively RX/TX ' +
-                             '(0 = sleeps between polls, ~1000 = radio never sleeps)'),
         e.numeric('lp_restarts', ea.STATE).withCategory('diagnostic')
             .withDescription('Automatic LP core restarts by the safety net (read-only)'),
         e.text('location_1', ea.ALL).withDescription('Meter 1 location'),
@@ -352,7 +345,7 @@ const definition = {
         // response is lost (values stay N/A in the frontend).
         const vedgaCore = [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes, ATTR.flowWindowSeconds,
             ATTR.baseVolumeMl];
-        const vedgaDiag = [ATTR.boardType, ATTR.radioActive, ATTR.batteryMv, ATTR.sensorStatus,
+        const vedgaDiag = [ATTR.boardType, ATTR.batteryMv, ATTR.sensorStatus,
             ATTR.pressureRaw, ATTR.tempRaw, ATTR.lpRestarts];
         const vedgaCal = [ATTR.pressureZeroRaw, ATTR.pressureRefRaw, ATTR.pressureRefMbar, ATTR.tempOffset,
             ATTR.tempScale];
@@ -373,7 +366,6 @@ const definition = {
         // otherwise the device only sends it on demand (BOOT/configure).
         await ep1.configureReporting(VEDGA_CLUSTER, [
             {attribute: {ID: ATTR.batteryMv, type: Zcl.DataType.UINT16}, minimumReportInterval: 60, maximumReportInterval: 900, reportableChange: 5},
-            {attribute: {ID: ATTR.radioActive, type: Zcl.DataType.UINT16}, minimumReportInterval: 300, maximumReportInterval: 3600, reportableChange: 10},
         ]).catch(() => {});
 
         await ep1.configureReporting('genPowerCfg', [

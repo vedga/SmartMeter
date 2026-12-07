@@ -6,12 +6,9 @@
 #include "net_mgr.h"
 #include "ota.h"
 #include "pressure.h"
-#include "sleep_mgr.h"
 #include "storage.h"
 #include "status_led.h"
-#if VEDGA_DEEP_SLEEP
 #include "wake_mgr.h"
-#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,8 +67,6 @@ static const char *TAG = "app";
         .platform_config = VEDGA_PLATFORM_CONFIG(),\
     }
 
-static uint8_t           s_retry_mode;
-static esp_timer_handle_t s_retry_timer;
 
 /* ------------------------------------------------------------------------- */
 /* Button / device control                                                   */
@@ -208,33 +203,6 @@ static void location_persist(void)
     nvs_close(handle);
 }
 
-/* ------------------------------------------------------------------------- */
-/* Retry helper                                                              */
-/* ------------------------------------------------------------------------- */
-static void commissioning_retry_cb(void *arg)
-{
-    (void)arg;
-    esp_zigbee_lock_acquire(portMAX_DELAY);
-    ezb_bdb_start_top_level_commissioning(s_retry_mode);
-    esp_zigbee_lock_release();
-}
-
-static void schedule_commissioning(uint8_t mode)
-{
-    s_retry_mode = mode;
-
-    if (!s_retry_timer) {
-        const esp_timer_create_args_t args = {
-            .callback = commissioning_retry_cb,
-            .name     = "bdb_retry",
-        };
-        ESP_ERROR_CHECK(esp_timer_create(&args, &s_retry_timer));
-    }
-
-    esp_timer_stop(s_retry_timer);
-    esp_timer_start_once(s_retry_timer, 1000 * 1000);
-}
-
 static void device_annce_cb(const ezb_zdo_device_annce_req_result_t *result, void *user_ctx)
 {
     (void)result;
@@ -252,18 +220,8 @@ static void do_report(void)
 
 static void do_net_reset(void)
 {
-#if VEDGA_DEEP_SLEEP
-    /* Deep-sleep mode: net_mgr keeps the cycle awake until the leave. */
+    /* net_mgr keeps the cycle awake until the asynchronous leave finishes. */
     net_mgr_reset_network();
-#else
-    esp_zigbee_lock_acquire(portMAX_DELAY);
-    if (ezb_bdb_dev_joined()) {
-        ezb_bdb_reset_via_local_action();
-    } else {
-        ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
-    }
-    esp_zigbee_lock_release();
-#endif
 }
 
 static void do_factory_reset(void)
@@ -294,11 +252,9 @@ static void button_event_handler(button_event_t event)
         break;
     case BUTTON_EVENT_NETWORK_RESET:
         ESP_LOGI(TAG, "button: network reset");
-#if VEDGA_DEEP_SLEEP
         /* The cycle must stay awake until the asynchronous leave completes;
          * otherwise the NIB survives and the next wake rejoins the network. */
         net_mgr_expect_reset();
-#endif
         cmd = CTRL_NET_RESET;
         break;
     case BUTTON_EVENT_FACTORY_RESET:
@@ -438,10 +394,9 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     uint64_t base_ml    = meter_base_ml(index);
     uint8_t  board_type = VEDGA_BOARD_TYPE; /* read-only board variant id */
     uint16_t battery_mv = 0; /* updated by battery.c via ezb_zcl_set_attr_value */
-    uint16_t radio_active = 0; /* permille, updated by battery.c from sleep_mgr */
     /* Seed everything from the preloaded snapshot: a read right after join
      * must return real values, not the defaults (pressure.c fills this in
-     * during pressure_preload(), before the device is created). */
+     * by pressure_init(), before the device is created). */
     const pressure_values_t *pv = pressure_values(index);
     int32_t  press_raw      = pv ? pv->raw_p : 0;
     uint16_t temp_raw       = pv ? pv->raw_t : 0;
@@ -466,7 +421,6 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
         {VEDGA_ATTR_FLOW_WINDOW_S,      EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &flow_win},
         {VEDGA_ATTR_BASE_VOLUME_ML,     EZB_ZCL_ATTR_TYPE_UINT48, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &base_ml},
         {VEDGA_ATTR_BOARD_TYPE,         EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &board_type},
-        {VEDGA_ATTR_RADIO_ACTIVE,       EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &radio_active},
         {VEDGA_ATTR_BATTERY_MV,         EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv},
         {VEDGA_ATTR_PRESSURE_RAW,       EZB_ZCL_ATTR_TYPE_INT32,  EZB_ZCL_ATTR_ACCESS_READ,                               &press_raw},
         {VEDGA_ATTR_TEMP_RAW,           EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ,                               &temp_raw},
@@ -671,50 +625,10 @@ static void core_action_handler(ezb_zcl_core_action_callback_id_t callback_id, v
     }
 }
 
-static void setup_reporting(void)
-{
-    meter_setup_reporting();
-    battery_setup_reporting();
-}
-
-/* One-shot ReportAttributes of the board info to the coordinator. Sent on
- * every (re)join so z2m gets the board variant without waiting for a poll:
- * the coordinator-side read of the custom cluster is the less reliable path
- * (see AGENTS.md). */
-static void report_board_info(void)
-{
-    const struct {
-        uint8_t  ep;
-        uint16_t attr;
-    } items[] = {
-        {VEDGA_EP_METER1, VEDGA_ATTR_BOARD_TYPE},
-        {VEDGA_EP_METER1, VEDGA_ATTR_LP_RESTARTS},
-        {VEDGA_EP_METER1, VEDGA_ATTR_PULSE_COUNT},
-    };
-
-    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
-        ezb_zcl_cmd_ctrl_t ctrl = {
-            .dst_addr   = EZB_ADDRESS_SHORT(0x0000),
-            .dst_ep     = 1,
-            .src_ep     = items[i].ep,
-            .cluster_id = VEDGA_CLUSTER_ID_CUSTOM,
-            .manuf_code = EZB_ZCL_STD_MANUF_CODE,
-            .fc         = {.direction = 1, .dis_default_rsp = 1},
-        };
-        ezb_zcl_report_attr_cmd_t req = {
-            .cmd_ctrl        = ctrl,
-            .payload.attr_id = items[i].attr,
-        };
-        ezb_err_t err = ezb_zcl_report_attr_cmd_req(&req);
-        ESP_LOGI(TAG, "board info report 0x%04x: 0x%x", items[i].attr, err);
-    }
-}
-
 static bool app_signal_handler(const ezb_app_signal_t *app_signal)
 {
     ezb_app_signal_type_t type = ezb_app_signal_get_type(app_signal);
 
-#if VEDGA_DEEP_SLEEP
     /* Deep-sleep cycle: the handler only records the network outcome for the
      * cycle (net_mgr); the stack's commissioning retries are driven by the
      * orchestrator within its timeouts. */
@@ -730,7 +644,7 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
             *(ezb_bdb_comm_status_t *)ezb_app_signal_get_params(app_signal);
         net_mgr_on_signal(type, status, ezb_bdb_is_factory_new());
         if (status == EZB_BDB_STATUS_SUCCESS && !ezb_bdb_is_factory_new()) {
-            sleep_mgr_on_joined();
+            net_mgr_on_joined();
         }
         return true;
     }
@@ -740,7 +654,7 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
             *(ezb_bdb_comm_status_t *)ezb_app_signal_get_params(app_signal);
         net_mgr_on_signal(type, status, false);
         if (status == EZB_BDB_STATUS_SUCCESS) {
-            sleep_mgr_on_joined();
+            net_mgr_on_joined();
         }
         return true;
     }
@@ -759,85 +673,7 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
         ESP_LOGD(TAG, "signal: %s (0x%02x)", ezb_app_signal_to_string(type), type);
         return true;
     }
-#else
-    switch (type) {
-    case EZB_ZDO_SIGNAL_SKIP_STARTUP:
-        ESP_LOGI(TAG, "initialising Zigbee stack");
-        status_led_set_mode(LED_MODE_STEERING);
-        /* Apply the sleepy flag BEFORE the stack initialises/re-joins: the NIB
-         * restored from NVS carries macRxOnWhenIdle=1, and the MAC capability
-         * sent in the association must say "receiver off when idle". If it says
-         * "always on", the parent never buffers frames for us and every
-         * downstream command (bind/configure/read) times out
-         * ("Delivery failed"), while our own reports still get through. */
-        ezb_nwk_set_rx_on_when_idle(!VEDGA_SLEEPY);
-        ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_INITIALIZATION);
-        break;
 
-    case EZB_BDB_SIGNAL_DEVICE_FIRST_START:
-    case EZB_BDB_SIGNAL_DEVICE_REBOOT: {
-        ezb_bdb_comm_status_t status = *(ezb_bdb_comm_status_t *)ezb_app_signal_get_params(app_signal);
-        if (status == EZB_BDB_STATUS_SUCCESS) {
-            if (ezb_bdb_is_factory_new()) {
-                ESP_LOGI(TAG, "factory new, starting network steering");
-                status_led_set_mode(LED_MODE_STEERING);
-                ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
-            } else {
-                ESP_LOGI(TAG, "reboot, already joined");
-                status_led_set_mode(LED_MODE_JOINED);
-                setup_reporting();
-                report_board_info();
-                sleep_mgr_on_joined();
-            }
-        } else {
-            ESP_LOGW(TAG, "start failed (0x%02x), retrying", status);
-            schedule_commissioning(EZB_BDB_MODE_INITIALIZATION);
-        }
-    } break;
-
-    case EZB_BDB_SIGNAL_STEERING: {
-        ezb_bdb_comm_status_t status = *(ezb_bdb_comm_status_t *)ezb_app_signal_get_params(app_signal);
-        if (status == EZB_BDB_STATUS_SUCCESS) {
-            ezb_extpanid_t ext_pan_id;
-            ezb_nwk_get_extended_panid(&ext_pan_id);
-            ESP_LOGI(TAG, "joined: PAN 0x%04hx (ext 0x%llx), channel %d, short 0x%04hx", ezb_nwk_get_panid(),
-                     ext_pan_id.u64, ezb_nwk_get_current_channel(), ezb_nwk_get_short_address());
-            status_led_set_mode(LED_MODE_JOINED);
-            setup_reporting();
-            report_board_info();
-            sleep_mgr_on_joined();
-        } else {
-            ESP_LOGW(TAG, "steering failed (0x%02x), retrying", status);
-            status_led_set_mode(LED_MODE_STEERING);
-            schedule_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
-        }
-    } break;
-
-    case EZB_ZDO_SIGNAL_LEAVE: {
-        const ezb_zdo_signal_leave_params_t *leave = ezb_app_signal_get_params(app_signal);
-        ESP_LOGW(TAG, "left network (type 0x%02x), re-steering", leave->leave_type);
-        if (s_factory_reset) {
-            /* We are rebooting after a factory reset; keep the red indication
-             * and do not re-steer. */
-            status_led_set_mode(LED_MODE_FACTORY_RESET_ARMED);
-        } else {
-            status_led_set_mode(LED_MODE_STEERING);
-            schedule_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
-        }
-    } break;
-
-    case EZB_NWK_SIGNAL_PERMIT_JOIN_STATUS: {
-        uint8_t duration = *(uint8_t *)ezb_app_signal_get_params(app_signal);
-        ESP_LOGI(TAG, "permit join: %u s", duration);
-    } break;
-
-    default:
-        ESP_LOGD(TAG, "signal: %s (0x%02x)", ezb_app_signal_to_string(type), type);
-        break;
-    }
-
-    return true;
-#endif /* VEDGA_DEEP_SLEEP */
 }
 
 static esp_err_t setup_commissioning(void)
@@ -876,56 +712,12 @@ static void mark_image_valid(void)
 #endif
 }
 
-static void zigbee_task(void *arg)
-{
-    (void)arg;
-
-    esp_zigbee_config_t config = VEDGA_DEFAULT_CONFIG();
-
-    ESP_LOGD(TAG, "esp_zigbee_init");
-    ESP_ERROR_CHECK(esp_zigbee_init(&config));
-    ESP_LOGD(TAG, "setup_commissioning");
-    ESP_ERROR_CHECK(setup_commissioning());
-    /* Read the sensors and load the calibration BEFORE the clusters are
-     * created: their initial attribute values are then the real ones, so the
-     * coordinator sees correct data on its very first read. */
-    ESP_ERROR_CHECK(pressure_preload());
-    ESP_LOGD(TAG, "create_device");
-    ESP_ERROR_CHECK(create_device());
-    ESP_LOGI(TAG, "device created");
-
-    ezb_zcl_core_action_handler_register(core_action_handler);
-
-    ESP_ERROR_CHECK(meter_start());
-    ESP_ERROR_CHECK(battery_start());
-    ESP_ERROR_CHECK(pressure_start());
-    sleep_mgr_init();
-#if CONFIG_ZB_DEBUG_MODE
-    /* TEMP diagnostics: surface ezbee internal traces (Verbose). */
-    esp_log_level_set("*", ESP_LOG_VERBOSE);
-#endif
-
-    ESP_LOGD(TAG, "esp_zigbee_start");
-    ESP_ERROR_CHECK(esp_zigbee_start(false));
-
-    /* The Zigbee stack is up; mark the OTA image as valid so the bootloader
-     * does not roll it back. A firmware that crashes before this point will
-     * be rolled back to the previous slot on the next reset. */
-    mark_image_valid();
-
-    esp_zigbee_launch_mainloop();
-
-    esp_zigbee_deinit();
-    vTaskDelete(NULL);
-}
-
-#if VEDGA_DEEP_SLEEP
 /*
- * Deep-sleep mode (task 19): the stack task only creates the ZCL model and
- * starts the stack. There are no periodic application tasks - the wake cycle
- * (wake_mgr) drives the counters, the sensors and the reports.
+ * The stack task only creates the ZCL model and starts the stack. There are
+ * no periodic application tasks: the wake cycle (wake_mgr) drives the
+ * counters, the sensors and the reports.
  */
-static void zigbee_task_deep(void *arg)
+static void zigbee_task(void *arg)
 {
     (void)arg;
 
@@ -951,12 +743,11 @@ static void zigbee_task_deep(void *arg)
 
 void app_zigbee_start_deep(void)
 {
-    if (xTaskCreate(zigbee_task_deep, "zigbee", 8192, NULL, 5, NULL) != pdPASS) {
+    if (xTaskCreate(zigbee_task, "zigbee", 8192, NULL, 5, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create zigbee task");
         esp_restart();
     }
 }
-#endif /* VEDGA_DEEP_SLEEP */
 
 #if VEDGA_LED_TEST
 /* USB debug console: type "led <mode>" to set a specific LED mode.
@@ -1078,24 +869,6 @@ static void led_test_task(void *arg)
 }
 #endif
 
-#if VEDGA_LED_STRESS
-/* Fires activity pulses right after light-sleep wakes: reproduces the
- * refresh-after-wake pattern that wedged the LED task (see status_led.c).
- * VEDGA_LED_STRESS is debug-only; keep 0 for production images. */
-static void led_stress_task(void *arg)
-{
-    (void)arg;
-    vTaskDelay(pdMS_TO_TICKS(15000)); /* let commissioning settle first */
-    ESP_LOGW(TAG, "led stress: 300 pulses / 150 ms");
-    for (int i = 0; i < 300; i++) {
-        status_led_pulse(0, 48, 48, 100);
-        vTaskDelay(pdMS_TO_TICKS(150));
-    }
-    ESP_LOGW(TAG, "led stress done");
-    vTaskDelete(NULL);
-}
-#endif
-
 void app_main(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -1128,10 +901,10 @@ void app_main(void)
     if (xTaskCreate(led_test_task, "led_test", 4096, NULL, 4, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create led_test task");
     }
-#elif VEDGA_DEEP_SLEEP
-    /* Deep-sleep cycle (task 19): the button/control tasks keep the gestures
-     * working while the device is briefly awake; wake_mgr runs the cycle and
-     * ends in deep sleep (never returns). */
+#else
+    /* The button/control tasks keep the gestures working while the device is
+     * briefly awake; wake_mgr runs the cycle and ends in deep sleep (never
+     * returns). */
     s_ctrl_queue = xQueueCreate(8, sizeof(ctrl_cmd_t));
     if (!s_ctrl_queue) {
         ESP_LOGE(TAG, "Failed to create control queue");
@@ -1144,27 +917,5 @@ void app_main(void)
     ESP_ERROR_CHECK(button_init(button_event_handler));
     status_led_set_mode(LED_MODE_OFF);
     wake_mgr_run();
-#else
-    s_ctrl_queue = xQueueCreate(8, sizeof(ctrl_cmd_t));
-    if (!s_ctrl_queue) {
-        ESP_LOGE(TAG, "Failed to create control queue");
-        esp_restart();
-    }
-    if (xTaskCreate(control_task, "ctrl", 4096, NULL, 3, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create control task");
-        esp_restart();
-    }
-    ESP_ERROR_CHECK(button_init(button_event_handler));
-
-#if VEDGA_LED_STRESS
-    if (xTaskCreate(led_stress_task, "led_stress", 2048, NULL, 2, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create led_stress task");
-    }
-#endif
-
-    if (xTaskCreate(zigbee_task, "zigbee", 8192, NULL, 5, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create zigbee task");
-        esp_restart();
-    }
 #endif
 }

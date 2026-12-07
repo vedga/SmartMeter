@@ -75,8 +75,9 @@ v5.5.
 - Производитель в ZCL Basic: **`Vedga`**.
 - Подключение к существующей сети zigbee2mqtt; при необходимости — внешний
   конвертер z2m (лежит в `firmware/z2m/`).
-- Питание от **2×AA**; на первом этапе энергопотребление не оптимизируем
-  (устройство всегда на приёме). Sleepy-режим — второй этап.
+- Питание от **2×AA** (DevKitC) / **18650** (Super Mini); HP-ядро спит
+  **глубоко** между циклами пробуждения (sleepy ZED), LP-ядро считает импульсы
+  независимо. Энергетика пола сна и LED — отдельная следующая задача (раздел 11).
 - Сухие контакты **без внешних подтяжек** — внутренние pull-up включаются в
   прошивке.
 
@@ -240,28 +241,37 @@ Dockerfile и docker-compose.yml **в репозиторий не входят**
 ├── .github/workflows/build.yml ← CI-сборка прошивки
 └── firmware/                  ← прошивка устройства
     ├── CMakeLists.txt
-    ├── components/            ← lpc_core / lpc_hal / lpc_link (стек LP-счётчика)
+    ├── components/            ← lpc_core / lpc_hal / lpc_link (стек LP-счётчика),
+    │                             wake_core (чистая логика цикла сна, host-тесты)
     ├── test_app/              ← стендовые тесты (отдельный проект, DevKitC-1)
     ├── partitions.csv         ← DevKitC: 8 МБ, factory + ota_0 + ota_1 (1.5 МБ)
     ├── partitions_4mb.csv     ← Super Mini: 4 МБ, factory + ota_0 + ota_1 (1.25 МБ)
     ├── sdkconfig.defaults     ← общие настройки (обе платы)
     ├── sdkconfig.defaults.devkitc1   ← 8 МБ, UART-консоль
     ├── sdkconfig.defaults.supermini  ← 4 МБ, USB Serial/JTAG-консоль
+    ├── sdkconfig.defaults.deepsleep_selftest ← стендовый самотест (bench)
     ├── sdkconfig.mbedtls_minimal
     ├── main/
     │   ├── main.c             ← инициализация стека, ZCL-модель, сигналы
     │   ├── app_config.h       ← ID, строки, версии, атрибуты; включает board-заголовок
     │   ├── boards/            ← описания плат (пины, LED-порядок, image type)
-    │   ├── Kconfig.projbuild  ← выбор платы (VEDGA_BOARD)
-    │   ├── meter.c / .h       ← счёт импульсов, NVS, reporting
-    │   ├── battery.c / .h     ← АЦП батареи (пока отключён)
-    │   ├── ota.c / .h         ← OTA-клиент
+    │   ├── Kconfig.projbuild  ← выбор платы, стендовый самотест, LP-хуки
+    │   ├── wake_mgr.c / .h    ← оркестратор цикла сна (шаги 0–6)
+    │   ├── net_mgr.c / .h     ← исход сети (join / unreachable / окно), poll
+    │   ├── report_mgr.c / .h  ← отчёты только изменённого (тень + часовой полный)
+    │   ├── meter.c / .h       ← счёт импульсов, NVS, отчёты по требованию
+    │   ├── pressure.c / .h    ← JHM1200 на двух шинах, чтение по требованию
+    │   ├── battery.c / .h     ← АЦП батареи (включён на Super Mini)
+    │   ├── ota.c / .h         ← OTA-клиент + флаг «не спать во время загрузки»
+    │   ├── button.c / .h      ← BOOT: жесты, удержание при пробуждении
     │   ├── status_led.c / .h  ← WS2812 + AUX LED (GPIO15, off)
     │   └── ota_file_parser.c / .h
     ├── tools/
     │   ├── build.sh           ← сборка/прошивка варианта платы (build-<board>/)
+    │   ├── test.sh            ← host / z2m / target тесты (раздел 17)
     │   ├── make_ota_image.sh  ← сборка OTA-образа + index-<board>.json
-    │   └── inspect_ota.py     ← печать заголовка OTA-образа (проверка)
+    │   ├── inspect_ota.py     ← печать заголовка OTA-образа (проверка)
+    │   └── usj_host.py / usj_follow.py ← логи Super Mini через libusb
     ├── dist/                  ← (генерируется) OTA-образы, в git не входит
     └── z2m/
         └── vedga_smart_meter.mjs  ← внешний конвертер zigbee2mqtt (ESM)
@@ -284,8 +294,13 @@ cd /workspace/firmware
 ./tools/build.sh supermini flash           # Super Mini: esptool (нужен download mode)
 ```
 
+- **Сборка по умолчанию — цикл deep sleep** (задача 19). Отдельного варианта
+  «light sleep» больше нет: в 0.16.0 удалены `sleep_mgr` и все периодические
+  задачи приложения.
+- Стендовый самотест: `VEDGA_SELFTEST=1 ./tools/build.sh <board> build|flash`
+  (каталог `build-<board>-selftest`, фрагмент `sdkconfig.defaults.deepsleep_selftest`).
 - `idf.py build` без параметров собирает вариант по умолчанию (devkitc1) в
-  `build/` — сохранилось старое поведение.
+  `build/`.
 - OpenOCD для прошивки берёт оффсеты из `build-<board>/flasher_args.json`
   (factory в 4-МБ таблице лежит на 0x20000, не на 0x10000!).
 
@@ -416,6 +431,12 @@ Temperature Measurement `0x0402` на EP1/EP2 (MeasuredValue: 0.1 кПа и
 0.01 °C; Min/Max/Tolerance заполнены), отчёты min 60 с / max 3600 с.
 
 ### 6.1.2. Reporting: стандартные атрибуты Metering/Power Config (фикс 2026-12-04)
+
+> **Актуально для 0.16.0:** в цикле deep sleep отчёты шлются **явно**
+> (`report_mgr` — только изменившиеся значения, полный раз в час), а не
+> движком ZCL-reporting (его min-interval 1 с цикл ~1 с не успевает). Фикс
+> access `REPORTING` ниже по-прежнему нужен: без него z2m не может
+> сконфигурировать свои записи и чтения атрибутов отдают `NOT_FOUND`.
 
 Симптом: `water_N`/`battery` в z2m не обновлялись, `report ... 0x0702/0x0000`
 возвращал `NOT_FOUND`, Configure Reporting не создавал запись.
@@ -557,7 +578,7 @@ esp_timer) удалена.
 | Параметр | Значение |
 |---|---|
 | Тип устройства | Zigbee End Device (ZED) |
-| Режим | **sleepy ZED** (`VEDGA_SLEEPY 1`): `rx_on_when_idle = false`, light sleep между poll'ами; poll/keepalive **3000 мс**, fast poll 200 мс; для отладки `VEDGA_SLEEPY 0` = always-on |
+| Режим | **sleepy ZED в deep sleep** (`VEDGA_SLEEPY 1`): HP спит глубоко между циклами, каждый цикл — один короткий wakeup (импульс LP / таймер LP / сторож-таймер / RESET); `rx_on_when_idle = false`, poll/keepalive **3000 мс**, fast poll 200 мс; `VEDGA_SLEEPY 0` = always-on (отладка) |
 | ED timeout | 64 мин |
 | Каналы | 11–26 (`0x07FFF800`) |
 | PAN | любой (steering) |
@@ -565,29 +586,18 @@ esp_timer) удалена.
 | Distributed security | выключена |
 | Координатор | zigbee2mqtt (внешний) |
 
-> **⚠️ КРИТИЧНО (найдено 2026-12-02, 0.12.3): `rx_on_when_idle` перетирается NIB из NVS при join.**
-> Вызов `ezb_nwk_set_rx_on_when_idle(false)` до `esp_zigbee_start()` (как в примере SDK
-> `sleepy_devices/light_sleep_end_device`) НЕ переживает старт стека: NIB, восстановленный
-> из NVS, при join возвращает `macRxOnWhenIdle=1` (флаг сохранился от эпохи always-on).
-> Пока он 1: радио IEEE 802.15.4 в состоянии RECEIVE непрерывно, `esp_zigbee_sleep_process()`
-> держит свой `ESP_PM_NO_LIGHT_SLEEP` lock (`s_pm_locked=1`), light sleep не наступает
-> **вообще**, и устройство потребляет **~76 мА** вместо ~1 мА (замерено амперметром в разрыве).
-> Симптомы: все «аномально быстрые» тесты разряда (попытки 1–3), падение 4.035→3.905 В за
-> 5.3 ч (~24 мВ/ч), «не сходится» энергобаланс с замером 0.9 мА.
-> Фикс: в `sleep_mgr_on_joined()` (контекст Zigbee-колбэка) заново вызвать
-> `ezb_nwk_set_rx_on_when_idle(!VEDGA_SLEEPY)` **после каждого join** (0.12.3).
-> Диагностика (JTAG, адреса для build-supermini): `s_ieee802154_state` (0x4081e0e0; 0=off,
-> 1=idle, 2=sleep, 3=rx), `s_ieee802154_pib+5` (0x4081d6d1; macRxOnWhenIdle),
-> `s_pm_locked` (0x4081e0c4). Здоровый sleepy: pib=0, radio циклится, lock отпускается.
-> **Вторая половина фикса (0.12.4): флаг надо ставить ДО ассоциации.** Если флаг
-> применить только после join, радио спит (энергия ок), но в **associaton MAC
-> capability** уходит «receiver on when idle» → родитель НЕ буферизует кадры для
-> нас: наши отчёты доходят, а любые команды/configure/bind падают в z2m с
-> `Delivery failed`. Поэтому `ezb_nwk_set_rx_on_when_idle(!VEDGA_SLEEPY)` вызывается
-> в обработчике `EZB_ZDO_SIGNAL_SKIP_STARTUP` (до `EZB_BDB_MODE_INITIALIZATION`) и
-> продублирован в `sleep_mgr_on_joined()`. Проверка: после обновления z2m
-> `configure` проходит, а новый атрибут `radio_active_permille` (0xFC00/0x0008)
-> показывает ~0‰ (0 = радио спит между poll'ами; 1000 = никогда не спит).
+> **⚠️ `rx_on_when_idle` перетирается NIB из NVS при join (найдено 2026-12-02).**
+> Вызов `ezb_nwk_set_rx_on_when_idle(false)` до `esp_zigbee_start()` НЕ переживает
+> старт стека: NIB, восстановленный из NVS, при join возвращает
+> `macRxOnWhenIdle=1` (флаг от эпохи always-on). Последствие: радио в непрерывном
+> RECEIVE, ~76 мА вместо ~1 мА (замерено).
+> **Два места, где флаг выставляется** (оба обязательны):
+> 1. в `EZB_ZDO_SIGNAL_SKIP_STARTUP` (до `EZB_BDB_MODE_INITIALIZATION`) — он уходит
+>    в **association MAC capability**; без этого родитель не буферизует кадры для
+>    нас (отчёты доходят, а команды/configure/bind падают с `Delivery failed`);
+> 2. в `net_mgr_on_joined()` после каждого join (перекрыть NIB).
+> Проверка: `configure` проходит; радио активно только в окнах цикла (в deep
+> sleep его нет вовсе).
 
 ---
 
@@ -597,7 +607,7 @@ esp_timer) удалена.
 
 | № | Вопрос | Ответ |
 |---|---|---|
-| 1 | Роль и режим сна | **ZED, всегда на приёме** (`rx_on_when_idle=true`); sleepy — позже |
+| 1 | Роль и режим сна | **ZED, sleepy, deep sleep между циклами** (решение 2026-12-07, задача 19); всегда-на-приёме — только отладочный `VEDGA_SLEEPY 0` |
 | 2 | Модель данных | **Metering `0x0702` + кастомный кластер Vedga `0xFC00`** |
 | 3 | Эндпоинты | **EP1 и EP2**, по одному счётчику на эндпоинт |
 | 4 | Manufacturer code | **`0x1234`** — временный, до регистрации в CSA |
@@ -629,9 +639,9 @@ OTA Upgrade `0x0019` — **client** на EP1.
 | HWVersion | 1 (DevKitC) / **2 (Super Mini)** |
 | ManufacturerName | `Vedga` |
 | ModelIdentifier | `Vedga Smart Meter` |
-| DateCode | `20261126` |
+| DateCode | `20261207` |
 | PowerSource | Battery (`0x03`) |
-| SWBuildID | `0.14.0` (из `VEDGA_FW_VERSION`, версия релиза) |
+| SWBuildID | `0.16.0` (из `VEDGA_FW_VERSION`, версия релиза) |
 | LocationDescription | `0x0010`, строка ≤16 байт, read/write, persist в NVS (`m1_loc`/`m2_loc`) |
 
 > `ModelIdentifier` должен **точно** совпадать с `zigbeeModel` в конвертере z2m.
@@ -691,9 +701,14 @@ read-only, читаются конвертером при configure и репо�
 - `zigbeeModel` = `Vedga Smart Meter`, `vendor` = `Vedga`, `ota: true`.
 - Показывает `water_1`/`water_2` (**м³, 3 знака**), `flow_1/2` (л/ч),
   `leak_1/2`, `leak_after_hours_1/2`, `flow_window_1/2`, `base_1/2`,
-  `pulses_1/2`, `location_1/2`, `board` (вариант платы), `battery_mv` (точное
-  напряжение батареи в мВ, diagnostic), `battery`/`voltage` (стандартные,
-  напряжение в вольтах).
+  `pulses_1/2`, `lp_restarts`, `location_1/2`, `board` (вариант платы),
+  `battery_mv` (точное напряжение батареи в мВ, diagnostic),
+  `battery`/`voltage` (стандартные, напряжение в вольтах).
+- **Отчёты — только изменённое** (плюс полный раз в час и после входа в сеть):
+  z2m хранит последние значения, поэтому это штатно; latency последнего
+  сообщения = период пробуждения (60 с) + время цикла.
+- Версия конвертера — **15** (в 0.16.0 удалён диагностический
+  `radio_active_permille`: он относился к light-sleep режиму).
 - **Вариант платы** определяется атрибутом `BoardType` (0xFC00/0x0007): конвертер
   маппит `1→devkitc1`, `2→supermini`. При появлении новых ревизий — добавить в
   `BOARD_NAMES` в конвертере.
@@ -737,10 +752,11 @@ read-only, читаются конвертером при configure и репо�
 | Кластер | OTA Upgrade `0x0019`, client, EP1 |
 | Manufacturer code | `0x1234` (временно) |
 | Image type | DevKitC `0x0001` / **Super Mini `0x0002`** (per board, из `main/boards/`) |
-| File version | `0x0D000000` (текущая 0.13.0; повышать при каждом релизе, общий для плат) |
+| File version | `0x10000000` (текущая 0.16.0; повышать при каждом релизе, общий для плат) |
 | Разделы | `factory`, `ota_0`, `ota_1` |
 | Block size (client max) | 223 байта (`ezb_zcl_ota_upgrade_set_download_block_size`) |
 | z2m block size | 50 байт (проверено; 100 байт приводят к abort) |
+| Режим сна при OTA | с первого ответа OTA до конца загрузки устройство **не спит** (флаг в `ota.c`, `ota_is_holding_awake()`): состояние парсера и смещение образа живут в RAM и терялись бы на каждом сне |
 
 Образ для z2m собирается из `build-<board>/vedga_water_meter.bin` инструментом
 `/opt/esp-zigbee-sdk/tools/image_builder_tool/image_builder_tool.py` с теми же
@@ -826,17 +842,9 @@ re-configure.
   вернулось на `ota_0` (v2). Для установки исправленной v3 — flash по USB +
   `erase_region 0xf000 0x2000` (otadata), чтобы загрузиться с `factory`;
   NVS/сеть при этом сохраняются.
- - Текущее состояние: в репозитории **0.14.0 (`0x0E000000`)**, сборки под обе
-   платы, счётчик импульсов переписан на компоненты `components/lpc_*`
-   (раздел «Ядро LPC», задача 18). **На объекте 0.13.0** с периодом датчиков 2 с;
-   0.13.1 (`0x0D010000`, период 60 с) — следующий OTA по плану, 0.14.0 — после
-   стендовой приёмки.
-   Период задаётся `VEDGA_PRESSURE_PERIOD_S` в `main/app_config.h`.
-   OTA-клиент: `set_download_retry(ep, 60, 5000)` (до 5 минут без блоков,
-   повтор запроса через 5 с).
-- Наблюдение по сети: во время OTA поток блоков периодически пропадает на
-  минуты (z2m затем пишет `timeout after 150000ms`). Поднимайте
-  `image_block_request_timeout` до 600000 и оставляйте 50 байт / 50 мс.
+ - Текущее состояние: в репозитории **0.16.0 (`0x10000000`)**, сборки под обе
+   платы, цикл deep sleep (задача 19). На объекте — 0.13.0; 0.13.1 (0x0D010000)
+   и следующий OTA — по плану. История версий — в git-тегах.
 
 ### Статус-светодиод (RGB WS2812, GPIO8)
 
@@ -955,8 +963,17 @@ stdin/vfs).
 
 ## 11. Энергопотребление (этап 2)
 
-Сейчас устройство всегда на приёме — это осознанный компромисс ради отладки.
-На втором этапе:
+**Текущий режим (0.16.0): deep sleep.** HP спит глубоко между циклами; один
+цикл ~2.1 с (boot ~76 мс, стек/rejoin ~0.5 с, прогрев 1.5 с, отчёты) на период
+60 с. Замер (Super Mini, 18650, DMM в разрыве BAT+, MIN/MAX 5–10 мин):
+**MIN 0.88 мА / MAX 44.8 мА**, оценка среднего **~2.4 мА**. Пол сна
+(0.88 мА) — чип + LDO/зарядная цепь + quiescent WS2812; он же был в
+light-sleep замерах (0.89–0.93 мА), т.е. не изменился. Deep-sleep выигрывает
+только после: (а) сокращения бодрствования (прогрев 1.5 -> ~0.4 с),
+(б) удлинения периода (5 мин -> ~1.1 мА) или (в) отключения питания WS2812
+(пол -> ~0.1–0.2 мА). Это следующая задача по энергетике (вне 19).
+
+Историческое (light-sleep эпоха, до 0.16.0) — оставлено как справка:
 
 - sleepy ZED уже включён; пробуждение по герконам — уровневое GPIO-wakeup
   (`gpio_wakeup_enable(pin, level)` + `esp_sleep_enable_gpio_wakeup()`), per-pin
@@ -1034,7 +1051,7 @@ DT-9931 за 60 с — **MIN 3.6 мА / MAX 11.7 мА** (MAX — попадан�
 ### Тест разряда (интеграл = эталон среднего тока)
 
 - **Попытка 3c (старт 03.12, после 0.12.4):** sleepy полностью рабочий
-  (configure в z2m проходит, `radio_active_permille` = 0‰). Старт — с батареи,
+  (configure в z2m проходит). Старт — с батареи,
   кабель вынут, фиксируем мультиметр + `battery_mv` (BOOT). Отличие от 3/3b:
   теперь `battery_mv` репортится **каждые 15 мин** (0.12.4,
   `VEDGA_BATTERY_MV_REPORT_MAX_S=900`) → кривая напряжения видна в истории z2m
@@ -1251,20 +1268,25 @@ DT-9931 за 60 с — **MIN 3.6 мА / MAX 11.7 мА** (MAX — попадан�
 - Старые релизы/теги остаются как история; в их описании — пометка о замене
   («Superseded by vX.Y.Z»), без файлов.
 
-### USB-Serial/JTAG и light sleep (2026-12-03, 0.12.5)
+### USB-Serial/JTAG и deep sleep (0.16.0)
 
-**Проблема:** при входе в light sleep периферия USB-SJ теряет тактирование,
-хост видит отключение — `ttyACM` пропадает/пересоздаётся, openocd/esptool
-ловят только короткие окна, `lsusb` показывает «полуживое» устройство
-(control-запросы падают с `EIO`/`Protocol error`). В ROM download mode сна
-нет, поэтому там всё стабильно.
+**Проблема:** при deep sleep HP-домен обесточен, периферия USB-SJ
+отключается, хост видит отключение — `ttyACM` пропадает/пересоздаётся на
+каждом пробуждении. Openocd/esptool ловят только окна бодрствования
+(~2 с из 60); ядро успевает занять CDC-интерфейс, и длительное
+libusb-чтение зависает на устаревшем хэндле.
 
-**Решение (в прошивке):** `sleep_mgr.c` держит `ESP_PM_NO_LIGHT_SLEEP`, пока
-подключён USB-хост: `usb_serial_jtag_is_connected()`. На старте lock берётся
-безусловно на 10 с (`USB_SETTLE_MS`) — хост успевает перечислить устройство,
-затем одноразовый таймер снимает lock, если хоста нет; далее состояние
-перепроверяется раз в минуту (тем же probe-таймером). На объекте без USB
-поведение не меняется (lock не берётся, расход нулевой).
+**Практика:**
+- прошивка Super Mini: `openocd-flash` в цикле — попадание в окно
+  бодрствования (в среднем раз из ~10–20 попыток при периоде 60 с);
+- логи: `tools/usj_host.py` (для always-on) или `tools/usj_follow.py` —
+  переподключается к устройству на каждом окне (пробует claim с ретраями);
+- DevKitC: UART (CH343) живёт независимо от чипа — логи переживают deep
+  sleep, это отладочная плата по умолчанию.
+
+Историческое (light-sleep эпоха): `sleep_mgr` держал `ESP_PM_NO_LIGHT_SLEEP`,
+пока подключён USB-хост; в 0.16.0 `sleep_mgr` удалён вместе со всем
+light-sleep кодом.
 
 ### ZCL write-колбэк: нельзя публиковать атрибуты (2026-12-03)
 
@@ -1336,7 +1358,8 @@ Namespace `vedga` — только счётчики и настройки. По�
 
 **Где что лежит:**
 
-- Логика и адаптеры — IDF-компоненты в `firmware/components/`.
+- Логика и адаптеры — IDF-компоненты в `firmware/components/` (`lpc_*`,
+  `wake_core`).
 - Тесты компонента — рядом с ним: `test/` — на плату, `host_test/` — на хост.
 - На плату всё собирает один общий тестовый проект `firmware/test_app/`.
 - Тесты конвертера z2m — `firmware/z2m/test/` (Node, встроенный раннер `node --test`).
@@ -1375,11 +1398,18 @@ Namespace `vedga` — только счётчики и настройки. По�
 
 ```bash
 cd firmware
-./tools/test.sh host              # LP counter logic, Linux target (~20 s)
+./tools/test.sh host              # lpc_core + wake_core, Linux target (~40 s)
 ./tools/test.sh z2m               # z2m converter, Node (~5 s)
 ./tools/test.sh target            # DevKitC-1 on the bench (~4 min)
 ./tools/test.sh target supermini  # build + manual flash/read instructions
+
+# Firmware self-test (bench): scripted cycle/sleep/pulse checks, verdict in the log
+VEDGA_SELFTEST=1 ./tools/build.sh devkitc1 build flash
 ```
+
+Текущее покрытие: host **43** (lpc_core 14 + wake_core 29: отчёты/тень/
+инвалидация/flow-кольцо/план сна/предел цикла/сетевая машина), конвертер
+**22**, стенд `ALL_TESTS_PASS`, самотест прошивки `SELF_TEST_PASS`.
 
 ## 18. Задание на разработку: LPC — счётчики, таймеры, протокол с HPC
 
@@ -1534,8 +1564,9 @@ cd firmware
 **Ядро LPC**
 
 > Статус: реализовано в 0.14.0 (компоненты `firmware/components/lpc_*`, задача 18).
-> Проверено host-тестами и стендовым прогоном (`tools/test.sh`); HPC по-прежнему
-> в light sleep и опрашивает LPC каждые 100 мс, глубокий сон — следующая задача.
+> Проверено host-тестами и стендовым прогоном (`tools/test.sh`); с 0.16.0 HPC
+> спит глубоко и забирает счётчики LP один раз за цикл (задача 19), периодической
+> задачи `meter` больше нет.
 
 Термины: **LPC** — LP-ядро (ULP RISC-V), **HPC** — основное ядро. LPC считает импульсы
 герконов (GPIO0, GPIO1) с дебаунсом, ведёт таймеры — для собственных нужд и по
@@ -1930,9 +1961,8 @@ sleep, логи стабильны; Super Mini в deep sleep теряет USB-SJ
 `usj_host.py` с переподключением, прошивка через openocd). Этапы 2+ — Super
 Mini: есть делитель АЦП батареи и датчики давления.
 
-**Сборка варианта:** `VEDGA_DEEP=1 ./tools/build.sh <board> build|flash` —
-отдельный каталог `build-<board>-deep` и фрагмент `sdkconfig.defaults.deepsleep`
-(`CONFIG_VEDGA_DEEP_SLEEP=y`).
+**Сборка:** deep-sleep цикл — **основной режим** (0.16.0), отдельного варианта
+нет: `./tools/build.sh <board> build|flash`.
 
 **Самотест (стенд):** `VEDGA_SELFTEST=1 ./tools/build.sh <board> build|flash`
 — каталог `build-<board>-selftest`, фрагмент `sdkconfig.defaults.deepsleep_selftest`
@@ -1950,15 +1980,23 @@ unjoined → проверка «импульс = полный цикл, засч
   датчики и батарея читаются каждый цикл; отчётываются только изменившиеся
   значения (плюс полный раз в час); RESET → report; не в сети: 5 мин окна,
   затем сон до RESET/расхода; длинные нажатия BOOT работают; OTA проходит.
-- `VEDGA_DEEP_SLEEP=0` — поведение 0.14.0 не изменилось (light sleep).
 - Документация обновлена.
 
-**Статус (2026-12-07): реализовано в 0.15.0 (`0x0F000000`), стендовая приёмка
-на DevKitC-1; сквозной литр через живой z2m и Super Mini — впереди.**
+**Статус (2026-12-07): реализовано и принято на обеих платах; в 0.16.0
+(`0x10000000`) light-sleep путь удалён — deep-sleep цикл единственный.**
 
-- Цикл работает end-to-end: пробуждение по LP-таймеру каждые 2 с (отладка),
-  boot 76 мс, сеть восстанавливается за ~0,5 с, бодрствование ~0,6 с на цикл,
-  между циклами — deep sleep. LP-счётчики и состояние цикла переживают сон
+- **Рефакторинг 0.16.0:** удалён `sleep_mgr` и весь light-sleep код
+  (PM/light-sleep, USB-lock, периодические задачи `meter`/`pressure`/
+  `battery`, движковые таблицы reporting, атрибут `radio_active_permille`);
+  OTA-флаг «не спать» живёт в `ota.c`, настройка poll — в `net_mgr`;
+  `radio_active_permille` (0xFC00/0x0008) удалён из прошивки и конвертера
+  (v15). Документация (README, AGENTS) приведена к deep-sleep реализации.
+
+- Цикл работает end-to-end: пробуждение по LP-таймеру каждые **60 с** (период
+  `WAKE_PERIOD_S`; 2 с — стендовое значение), импульс геркона будит немедленно;
+  boot 30–76 мс, сеть восстанавливается за ~0,5 с, бодрствование ~2,1 с на цикл
+  (из них 1,5 с — прогрев с частым poll), между циклами — deep sleep.
+  LP-счётчики и состояние цикла переживают сон
   (`s_seen` в RTC, LP сохраняется при любом deep-sleep wake
   (`esp_reset_reason == ESP_RST_DEEPSLEEP`), а не только при cause=ULP).
 - **Замеры этапа 0:** E1 — сеть есть: `DEVICE_REBOOT` SUCCESS за ~0,5 с; сети

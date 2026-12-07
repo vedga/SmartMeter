@@ -12,6 +12,13 @@ extern "C" {
 /** Configure OTA client parameters for the given endpoint. */
 void ota_setup(uint8_t ep_id);
 
+/** Keep the device awake while an OTA download is in progress (the parser
+ *  state and the image offset live in RAM). */
+void ota_hold_awake(bool hold);
+
+/** True while an OTA download keeps the device awake. */
+bool ota_is_holding_awake(void);
+
 /** Handle OTA-related ZCL core callbacks. Returns true when handled. */
 bool ota_handle_core_action(ezb_zcl_core_action_callback_id_t callback_id, void *message);
 

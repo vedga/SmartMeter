@@ -25,7 +25,6 @@ const ATTR = {
     flowWindowSeconds: 0x0005,
     baseVolumeMl: 0x0006,
     boardType: 0x0007,
-    radioActive: 0x0008,
     batteryMv: 0x0009,
     pressureRaw: 0x000a,
     pressureZeroRaw: 0x000c,
