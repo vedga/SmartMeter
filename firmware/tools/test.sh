@@ -38,7 +38,9 @@ run_host() {
             cd "$ROOT/components/${suite}/host_test"
             idf.py -DIDF_TARGET=linux -B build build
         ) || return 1
-        "./components/${suite}/host_test/build/${suite}_host_test.elf" || return 1
+        # Absolute path: the script may be started from any directory (CI
+        # runs it from the repository root, not from firmware/).
+        "$ROOT/components/${suite}/host_test/build/${suite}_host_test.elf" || return 1
     done
 }
 
