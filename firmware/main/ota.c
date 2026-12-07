@@ -5,6 +5,7 @@
 #include "status_led.h"
 
 #include "esp_check.h"
+#include "esp_rtc_time.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
@@ -25,6 +26,45 @@ static uint32_t                  s_ota_last_pct;
  * OTA image is being downloaded the device must stay awake (the parser state
  * lives in RAM and would be lost on every sleep). */
 static bool s_hold_awake;
+
+/** How often the cycle asks for a new image. 60 s keeps the bench OTA test
+ *  immediate; a production value (hours) trades OTA latency for energy (the
+ *  query costs one extra awake second only when it is due). */
+#define OTA_QUERY_PERIOD_S 60
+
+/** RTC memory: the throttle spans deep sleep. */
+static RTC_DATA_ATTR int64_t s_last_query_us;
+
+bool ota_poll_upgrade(void)
+{
+    const int64_t now = esp_rtc_get_time_us();
+    if (s_last_query_us != 0 &&
+        now - s_last_query_us < (int64_t)OTA_QUERY_PERIOD_S * 1000000) {
+        return false;
+    }
+    s_last_query_us = now;
+
+    ezb_zcl_ota_upgrade_query_next_image_req_cmd_t req = {
+        .cmd_ctrl = {
+            .dst_addr        = EZB_ADDRESS_SHORT(0x0000),
+            .dst_ep          = 1,
+            .src_ep          = VEDGA_EP_METER1,
+            .dis_default_rsp = true,
+        },
+        .payload = {
+            .fc           = 0,
+            .manuf_code   = VEDGA_MANUFACTURER_CODE,
+            .image_type   = VEDGA_OTA_IMAGE_TYPE,
+            .file_version = VEDGA_OTA_FILE_VERSION,
+            .hw_version   = VEDGA_HW_VERSION,
+        },
+    };
+    const ezb_err_t err = ezb_zcl_ota_upgrade_query_next_image_cmd_req(&req);
+    ESP_LOGI(TAG, "query next image: manuf=0x%04x type=0x%04x version=0x%08lx -> %d",
+             VEDGA_MANUFACTURER_CODE, VEDGA_OTA_IMAGE_TYPE,
+             (unsigned long)VEDGA_OTA_FILE_VERSION, (int)err);
+    return err == EZB_ERR_NONE;
+}
 
 void ota_hold_awake(bool hold)
 {

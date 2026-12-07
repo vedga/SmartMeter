@@ -435,6 +435,17 @@ void wake_mgr_run(void)
         /* Let the stack exchange the key and poll the parent; after a fresh
          * join stay awake long enough for z2m's interview and configure. */
         settle_with_polls(fresh_join ? WAKE_COMMISSION_SETTLE_MS : WAKE_NET_SETTLE_MS);
+
+        /* Ask the coordinator for a newer image (throttled inside ota.c): the
+         * server cannot push an Image Notify to a sleeping device, so the
+         * client polls. A brief wait lets the response arrive; if an upgrade
+         * is offered the OTA lock engages and the cycle then stays awake
+         * until the download finishes. */
+        if (ota_poll_upgrade()) {
+            for (int i = 0; i < 20 && !ota_is_holding_awake(); i++) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+        }
     }
 
     if (net == WAKE_NET_JOINED) {
