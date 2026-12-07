@@ -1,6 +1,8 @@
 #include "pressure.h"
 
 #include "app_config.h"
+#include "esp_check.h"
+#include "esp_rtc_time.h"
 
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
@@ -224,7 +226,10 @@ static void publish_invalid(sensor_t *s)
     publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
                  EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &invalid);
     publish_custom(s->ep, VEDGA_ATTR_SENSOR_STATUS, &s->status);
-    sensor_report_status_if_changed(s);
+    if (!VEDGA_DEEP_SLEEP) {
+        /* In the deep-sleep mode the wake cycle decides what to report. */
+        sensor_report_status_if_changed(s);
+    }
     esp_zigbee_lock_release();
     s->published_invalid = true;
 }
@@ -452,7 +457,9 @@ static void sensor_poll(sensor_t *s)
     publish_custom(s->ep, VEDGA_ATTR_PRESSURE_RAW, &s->raw_p);
     publish_custom(s->ep, VEDGA_ATTR_TEMP_RAW, &s->raw_t);
     publish_custom(s->ep, VEDGA_ATTR_SENSOR_STATUS, &s->status);
-    sensor_report_policy(s, mbar, temp);
+    if (!VEDGA_DEEP_SLEEP) {
+        sensor_report_policy(s, mbar, temp);
+    }
     esp_zigbee_lock_release();
 }
 
@@ -566,7 +573,7 @@ static esp_err_t bus_create(sensor_t *s)
     return ESP_OK;
 }
 
-esp_err_t pressure_preload(void)
+esp_err_t pressure_init(void)
 {
     for (int i = 0; i < 2; i++) {
         sensor_t *s = &s_sensors[i];
@@ -575,6 +582,19 @@ esp_err_t pressure_preload(void)
         if (bus_create(s) != ESP_OK) {
             s->present = false;
             s->status  = VEDGA_SENSOR_BUS_ERR; /* I2C bus itself failed */
+        }
+        snapshot_update(s, false);
+    }
+    return ESP_OK;
+}
+
+esp_err_t pressure_preload(void)
+{
+    ESP_RETURN_ON_ERROR(pressure_init(), TAG, "sensor init");
+
+    for (int i = 0; i < 2; i++) {
+        sensor_t *s = &s_sensors[i];
+        if (s->status == VEDGA_SENSOR_BUS_ERR) {
             continue;
         }
 
@@ -604,6 +624,32 @@ esp_err_t pressure_preload(void)
         s->snap.temp_scale  = s->temp_scale;
     }
     return ESP_OK;
+}
+
+/* Deep-sleep cycle (task 19): read both sensors now; reports are decided by
+ * the cycle (report_mgr), not by the per-sensor policy here. */
+void pressure_collect_now(void)
+{
+    for (int i = 0; i < 2; i++) {
+        sensor_poll(&s_sensors[i]);
+    }
+}
+
+/** Explicit reports of one sensor endpoint (pressure, temperature, status). */
+void pressure_report_ep(uint8_t index)
+{
+    if (index > 1) {
+        return;
+    }
+    const sensor_t *s = &s_sensors[index];
+
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    send_attr_report(s->ep, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
+                     EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID);
+    send_attr_report(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
+                     EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID);
+    send_attr_report(s->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_SENSOR_STATUS);
+    esp_zigbee_lock_release();
 }
 
 const pressure_values_t *pressure_values(uint8_t index)

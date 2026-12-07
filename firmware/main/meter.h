@@ -38,6 +38,31 @@ void meter_force_report(void);
 /** Erase the meter NVS namespace and reset in-RAM state. */
 void meter_erase_nvs(void);
 
+/* --- deep-sleep cycle API (task 19, AGENTS.md section 19) ----------------- */
+
+/** Account the LP deltas drained by the wake cycle and publish the values. */
+void meter_apply_delta(const uint32_t delta[2]);
+
+/** Same accounting without publishing into the ZCL model (the stack is not
+ *  up in the liveness-only cycle of the unjoined mode). */
+void meter_apply_delta_quiet(const uint32_t delta[2]);
+
+/** Persist the dirty channels immediately (the cycle has no timer task). */
+void meter_persist_now(void);
+
+/** Last computed instantaneous demand of one channel, l/h. */
+uint32_t meter_flow_lph(uint8_t index);
+
+/** Store the demand computed by the cycle, run the leak latch, publish. */
+void meter_set_demand(uint8_t index, uint32_t lph);
+
+/** Publish the LP restart counter into the attribute table. */
+void meter_publish_lp_restarts(void);
+
+/** Explicit reports of one endpoint (summation, demand, status, pulses,
+ *  restarts); no-op when the device is not joined. */
+void meter_report_ep(uint8_t index);
+
 /** Accessors used while building the ZCL data model. */
 uint32_t meter_pulse_count(uint8_t index);
 uint64_t meter_total_ml(uint8_t index);

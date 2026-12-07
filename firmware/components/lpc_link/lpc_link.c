@@ -19,7 +19,9 @@
 #include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_rtc_time.h"
 #include "esp_sleep.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -45,12 +47,19 @@ extern uint32_t ulp_lpc_shared[];
 static const uint8_t *s_bin_start;
 static const uint8_t *s_bin_end;
 
-/** Pulses already drained by the HPC (delta baseline of the LP counters). */
-static uint32_t s_seen[LPC_CHANNEL_COUNT];
+/*
+ * Pulses already drained by the HPC (the delta baseline of the LP counters).
+ * RTC memory: after a wakeup from deep sleep the HPC RAM is lost, but the LP
+ * counters go on - the baseline must survive or the first poll would report
+ * every litre counted before the sleep a second time. Initialised on power-on
+ * and reset whenever the LP program itself is reloaded.
+ */
+RTC_DATA_ATTR static uint32_t s_seen[LPC_CHANNEL_COUNT];
 
-/** Liveness: the LP heartbeat bumps wake_count; a stall means a dead LP core. */
-static uint32_t s_last_wake_count;
-static int64_t  s_last_progress_us;
+/** Liveness: the LP heartbeat bumps wake_count; a stall means a dead LP core.
+ *  RTC memory: the check spans deep sleep. */
+RTC_DATA_ATTR static uint32_t s_last_wake_count;
+RTC_DATA_ATTR static int64_t  s_last_progress_us;
 
 /**
  * Automatic restarts since power-on. RTC data memory is initialised from flash
@@ -112,7 +121,7 @@ static esp_err_t lp_load_and_run(void)
     s_seen[0] = 0;
     s_seen[1] = 0;
     s_last_wake_count = SHARED->wake_count;
-    s_last_progress_us = esp_timer_get_time();
+    s_last_progress_us = esp_rtc_get_time_us();
 
     return ESP_OK;
 }
@@ -124,22 +133,20 @@ esp_err_t lpc_link_init(int gpio0, int gpio1, const uint8_t *bin_start, const ui
 
     ESP_RETURN_ON_ERROR(pads_prepare(gpio0, gpio1), TAG, "reed pads");
 
-    /* A wakeup caused by the LP core means it is alive and its counters are
-     * valid: keep them. Any other boot (cold start, panic reset, OTA, watchdog
-     * restart path) starts a fresh LP program. */
-    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-    if (cause != ESP_SLEEP_WAKEUP_ULP) {
+    /* Keep the running LP program (and its counters) when the HPC wakes from
+     * deep sleep: the LP domain stays powered and kept counting meanwhile.
+     * The wakeup source may be the LP core itself (a pulse or an LP timer) or
+     * the independent hardware watchdog timer - both mean the LP state is
+     * valid. Any other boot (cold start, button RESET, panic, OTA) starts a
+     * fresh LP program. */
+    const esp_reset_reason_t reason = esp_reset_reason();
+    if (reason != ESP_RST_DEEPSLEEP) {
         ESP_RETURN_ON_ERROR(lp_load_and_run(), TAG, "start LP core");
     } else {
         s_last_wake_count = SHARED->wake_count;
-        s_last_progress_us = esp_timer_get_time();
-
-        /* Deep-sleep ideology TODO: after such a wake the HPC RAM (s_seen) is
-         * lost, so the first lpc_link_poll() reports all pulses counted since
-         * the LP start - including those the meter task already drained before
-         * the HPC went to sleep. Persist s_seen (RTC memory) before enabling
-         * deep sleep on the HPC. Not reachable in the 0.14.0 firmware, which
-         * only light-sleeps and keeps the RAM. */
+        s_last_progress_us = esp_rtc_get_time_us();
+        ESP_LOGI(TAG, "kept the LP state (deep-sleep wake): wake_count=%lu",
+                 (unsigned long)SHARED->wake_count);
     }
 
     ESP_RETURN_ON_ERROR(esp_sleep_enable_ulp_wakeup(), TAG, "enable ULP wakeup");
@@ -150,14 +157,14 @@ esp_err_t lpc_link_init(int gpio0, int gpio1, const uint8_t *bin_start, const ui
     ESP_RETURN_ON_ERROR(esp_sleep_enable_timer_wakeup((uint64_t)LPC_WATCHDOG_S * 1000000ULL),
                         TAG, "arm watchdog wakeup");
 
-    ESP_LOGI(TAG, "LP link up: cause=%d wake_count=%lu restarts=%lu", (int)cause,
+    ESP_LOGI(TAG, "LP link up: reset_reason=%d wake_count=%lu restarts=%lu", (int)reason,
              (unsigned long)SHARED->wake_count, (unsigned long)s_restarts);
     return ESP_OK;
 }
 
 uint32_t lpc_link_poll(uint32_t delta[LPC_CHANNEL_COUNT])
 {
-    const int64_t now = esp_timer_get_time();
+    const int64_t now = esp_rtc_get_time_us();
     uint32_t events = 0;
 
     /* The heartbeat timer makes wake_count a liveness signal: while the LP
@@ -243,6 +250,11 @@ bool lpc_link_timer_is_active(uint32_t id)
 bool lpc_link_timer_has_fired(uint32_t id)
 {
     return hp_timer_id_ok(id) && SHARED->timer_ms[id] == 0;
+}
+
+uint32_t lpc_link_wake_count(void)
+{
+    return SHARED->wake_count;
 }
 
 uint16_t lpc_link_restart_count(void)

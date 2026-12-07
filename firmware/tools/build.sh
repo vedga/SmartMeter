@@ -5,6 +5,9 @@
 # Each board gets its own build directory and generated sdkconfig, so
 # devkitc1 and supermini never overwrite each other's configuration.
 #
+# VEDGA_DEEP=1 adds the deep-sleep cycle variant (task 19): a separate build
+# directory build-<board>-deep with CONFIG_VEDGA_DEEP_SLEEP=y.
+#
 #   ./tools/build.sh <devkitc1|supermini> [idf.py action...]
 #
 # Examples:
@@ -12,6 +15,7 @@
 #   ./tools/build.sh devkitc1 flash            # esptool (USB-UART bridge)
 #   ./tools/build.sh supermini openocd-flash   # native USB JTAG, no boot mode needed
 #   ./tools/build.sh supermini build flash monitor
+#   VEDGA_DEEP=1 ./tools/build.sh devkitc1 build flash   # deep-sleep cycle build
 #
 # Flashing notes:
 #   - devkitc1: flash/monitor via the CH343 bridge (/dev/ttyACM0).
@@ -46,6 +50,20 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 BUILD_DIR="build-${BOARD}"
+
+if [ "${VEDGA_DEEP:-0}" = "1" ]; then
+    DEFAULTS="${DEFAULTS};sdkconfig.defaults.deepsleep"
+    BUILD_DIR="build-${BOARD}-deep"
+fi
+
+# A fresh build directory has no target configured (it would default to
+# esp32): run set-target first so the requested action uses the right chip.
+if [ ! -f "build-${BOARD}${VEDGA_DEEP:+-deep}/CMakeCache.txt" ] && [ "${1}" != "openocd-flash" ]; then
+    idf.py -B "build-${BOARD}${VEDGA_DEEP:+-deep}" \
+        -D "SDKCONFIG=build-${BOARD}${VEDGA_DEEP:+-deep}/sdkconfig" \
+        -D "SDKCONFIG_DEFAULTS=${DEFAULTS}" \
+        set-target esp32c6 >/dev/null
+fi
 
 if [ "$1" = "openocd-flash" ]; then
     BIN="${BUILD_DIR}/vedga_water_meter.bin"

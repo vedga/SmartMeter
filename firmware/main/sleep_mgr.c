@@ -158,18 +158,26 @@ void sleep_mgr_on_joined(void)
 
 void sleep_mgr_ota_lock(bool hold)
 {
-    if (!s_ota_lock) {
-        return;
-    }
     if (hold && !s_ota_locked) {
-        ESP_ERROR_CHECK(esp_pm_lock_acquire(s_ota_lock));
+        /* Without sleep_mgr_init() (deep-sleep mode) there is no PM lock; the
+         * flag alone keeps the wake cycle from entering deep sleep. */
+        if (s_ota_lock) {
+            ESP_ERROR_CHECK(esp_pm_lock_acquire(s_ota_lock));
+        }
         s_ota_locked = true;
         ESP_LOGI(TAG, "OTA session: staying awake");
     } else if (!hold && s_ota_locked) {
-        esp_pm_lock_release(s_ota_lock);
+        if (s_ota_lock) {
+            esp_pm_lock_release(s_ota_lock);
+        }
         s_ota_locked = false;
         ESP_LOGI(TAG, "OTA session ended: light sleep resumed");
     }
+}
+
+bool sleep_mgr_ota_locked(void)
+{
+    return s_ota_locked;
 }
 
 #else /* !VEDGA_SLEEPY */
@@ -186,6 +194,11 @@ void sleep_mgr_on_joined(void)
 void sleep_mgr_ota_lock(bool hold)
 {
     (void)hold;
+}
+
+bool sleep_mgr_ota_locked(void)
+{
+    return false;
 }
 
 uint16_t sleep_mgr_radio_active_permille(void)

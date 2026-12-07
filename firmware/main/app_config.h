@@ -14,13 +14,13 @@
 /* ZCL character strings are length-prefixed. */
 #define VEDGA_MANUFACTURER_NAME "\x05" "Vedga"
 #define VEDGA_MODEL_IDENTIFIER  "\x11" "Vedga Smart Meter"
-#define VEDGA_DATE_CODE         "\x08" "20261126"
+#define VEDGA_DATE_CODE         "\x08" "20261207"
 
 /* Plain firmware version string (for logs); keep in sync with the length prefix. */
-#define VEDGA_FW_VERSION  "0.14.0"
+#define VEDGA_FW_VERSION  "0.15.0"
 #define VEDGA_SW_BUILD_ID "\x06" VEDGA_FW_VERSION
 
-#define VEDGA_APP_VERSION 22
+#define VEDGA_APP_VERSION 23
 
 /* ------------------------------------------------------------------------- */
 /* Board selection (pins, LED layout, console, OTA image type)               */
@@ -55,6 +55,19 @@
  * production. */
 #ifndef VEDGA_LED_STRESS
 #define VEDGA_LED_STRESS 0
+#endif
+
+/* ------------------------------------------------------------------------- */
+/* Deep-sleep wake cycle (task 19)                                           */
+/* ------------------------------------------------------------------------- */
+/* 1 = the HPC uses the deep-sleep cycle (AGENTS.md section 19): one short
+ * cycle per wakeup, deep sleep between them. 0 = the light-sleep firmware. */
+#ifndef VEDGA_DEEP_SLEEP
+#if CONFIG_VEDGA_DEEP_SLEEP
+#define VEDGA_DEEP_SLEEP 1
+#else
+#define VEDGA_DEEP_SLEEP 0
+#endif
 #endif
 
 /* ------------------------------------------------------------------------- */
@@ -98,7 +111,7 @@
 /* ZCL file version: [app release][app build][stack release][stack build].
  * 0.12.5 -> app 0.12 / build 5; stack 0.0 / build 0. Must increase monotonically.
  * VEDGA_OTA_IMAGE_TYPE (per board) comes from the board header above. */
-#define VEDGA_OTA_FILE_VERSION  0x0E000000u
+#define VEDGA_OTA_FILE_VERSION  0x0F000000u
 
 /* ------------------------------------------------------------------------- */
 /* Endpoints                                                                 */

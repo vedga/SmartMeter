@@ -91,6 +91,10 @@ bool lpc_link_timer_has_fired(uint32_t id);
 /** @brief Number of automatic LP core restarts since power-on. */
 uint16_t lpc_link_restart_count(void);
 
+/** @brief LP program runs since it was loaded (diagnostics and the deep-sleep
+ *         self-test: it must keep moving while the HPC sleeps). */
+uint32_t lpc_link_wake_count(void);
+
 /**
  * @brief Wake a halted LP core ("kick").
  *

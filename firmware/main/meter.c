@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "app_config.h"
+#include "esp_rtc_time.h"
 #include "pressure.h"
 #include "storage.h"
 
@@ -450,7 +451,7 @@ static void meter_send_report(uint8_t ep, uint16_t cluster, uint16_t attr)
  *
  * @param[in] index Channel index, 0 or 1; out-of-range values are ignored.
  */
-static void meter_on_pulse(uint32_t index)
+static void meter_on_pulse(uint32_t index, bool publish)
 {
     if (index >= METER_COUNT) {
         return;
@@ -469,7 +470,7 @@ static void meter_on_pulse(uint32_t index)
     if (m->flow_accum < UINT16_MAX) {
         m->flow_accum++;
     }
-    m->flow_last_pulse_us = esp_timer_get_time();
+    m->flow_last_pulse_us = esp_rtc_get_time_us();
     total_ml              = meter_calc_total_ml(m);
     pulses                = m->pulse_count;
 
@@ -478,7 +479,9 @@ static void meter_on_pulse(uint32_t index)
     ESP_LOGD(TAG, "meter %u: pulses=%lu total=%llu ml", index + 1, (unsigned long)pulses,
              (unsigned long long)total_ml);
 
-    meter_publish_values(m, total_ml, pulses);
+    if (publish) {
+        meter_publish_values(m, total_ml, pulses);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -507,7 +510,7 @@ static void meter_on_pulse(uint32_t index)
  */
 static void meter_tick(uint32_t seconds)
 {
-    int64_t  now = esp_timer_get_time();
+    int64_t  now = esp_rtc_get_time_us();
     uint32_t demand[METER_COUNT];
     uint8_t  status[METER_COUNT];
     bool     demand_changed[METER_COUNT];
@@ -624,7 +627,7 @@ static void meter_tick(uint32_t seconds)
  * The value lives in RTC memory (lpc_link) and is read-only from ZCL. Called
  * from the meter task, which may take the Zigbee lock (it is not a callback).
  */
-static void meter_publish_lp_restarts(void)
+void meter_publish_lp_restarts(void)
 {
     uint16_t restarts = lpc_link_restart_count();
 
@@ -636,11 +639,122 @@ static void meter_publish_lp_restarts(void)
     esp_zigbee_lock_release();
 }
 
+/* ------------------------------------------------------------------------- */
+/* Deep-sleep cycle API (task 19)                                            */
+/* ------------------------------------------------------------------------- */
+
+/** Account the drained LP deltas (one litre per pulse) and publish the new
+ *  summation/pulse attributes. Called by the wake-cycle orchestrator. */
+void meter_apply_delta(const uint32_t delta[METER_COUNT])
+{
+    for (int i = 0; i < METER_COUNT; i++) {
+        for (uint32_t k = 0; k < delta[i]; k++) {
+            meter_on_pulse((uint32_t)i, true);
+        }
+    }
+}
+
+/** Account the deltas WITHOUT touching the Zigbee attribute table (no stack
+ *  this boot, e.g. the liveness-only cycle of the unjoined mode). The
+ *  counters and NVS are updated; the next full cycle publishes/reports. */
+void meter_apply_delta_quiet(const uint32_t delta[METER_COUNT])
+{
+    for (int i = 0; i < METER_COUNT; i++) {
+        for (uint32_t k = 0; k < delta[i]; k++) {
+            meter_on_pulse((uint32_t)i, false);
+        }
+    }
+}
+
+/** Persist the dirty channels right now (the cycle has no timer task). */
+void meter_persist_now(void)
+{
+    meter_persist();
+}
+
+/** Last computed instantaneous demand of one channel, l/h. */
+uint32_t meter_flow_lph(uint8_t index)
+{
+    return index < METER_COUNT ? s_meters[index].flow_lph : 0;
+}
+
+/**
+ * Store a demand value computed by the cycle (wake_core's flow ring), update
+ * the leak latch and publish the demand/status attributes.
+ *
+ * The leak rule is the same as in the light-sleep tick: demand non-zero
+ * continuously for leak_after_min minutes latches bit0 of the Metering Status
+ * until LeakAck. The timestamps come from the RTC clock, so the latch works
+ * across deep sleep.
+ */
+void meter_set_demand(uint8_t index, uint32_t lph)
+{
+    if (index >= METER_COUNT) {
+        return;
+    }
+    meter_state_t *m = &s_meters[index];
+    const int64_t  now = esp_rtc_get_time_us();
+    bool           latched = false;
+
+    if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) {
+        m->flow_lph = lph;
+        if (lph > 0) {
+            if (m->flow_start_us == 0) {
+                m->flow_start_us = now;
+            }
+            if (m->leak_after_min > 0 && !m->leak_latched &&
+                now - m->flow_start_us >= (int64_t)m->leak_after_min * 60 * 1000000LL) {
+                m->leak_latched = true;
+                m->dirty        = true;
+                latched         = true;
+            }
+        } else {
+            m->flow_start_us = 0;
+        }
+        m->status = meter_calc_status(m);
+        xSemaphoreGive(s_lock);
+    }
+
+    int32_t value  = (int32_t)lph;
+    uint8_t status = m->status;
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_zcl_set_attr_value(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER,
+                           EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID, EZB_ZCL_STD_MANUF_CODE,
+                           &value, false);
+    ezb_zcl_set_attr_value(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_CLUSTER_SERVER,
+                           EZB_ZCL_ATTR_METERING_STATUS_ID, EZB_ZCL_STD_MANUF_CODE, &status, false);
+    esp_zigbee_lock_release();
+
+    if (latched) {
+        meter_persist(); /* the latch must survive a power loss */
+    }
+}
+
+/** Send the explicit reports of one meter endpoint (summation, demand,
+ *  status, pulses, LP restarts). Silently skips when not joined. */
+void meter_report_ep(uint8_t index)
+{
+    if (index >= METER_COUNT) {
+        return;
+    }
+    meter_state_t *m = &s_meters[index];
+
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    meter_send_report(m->ep, EZB_ZCL_CLUSTER_ID_METERING,
+                      EZB_ZCL_ATTR_METERING_CURRENT_SUMMATION_DELIVERED_ID);
+    meter_send_report(m->ep, EZB_ZCL_CLUSTER_ID_METERING,
+                      EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID);
+    meter_send_report(m->ep, EZB_ZCL_CLUSTER_ID_METERING, EZB_ZCL_ATTR_METERING_STATUS_ID);
+    meter_send_report(m->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_PULSE_COUNT);
+    meter_send_report(m->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_LP_RESTARTS);
+    esp_zigbee_lock_release();
+}
+
 static void meter_task(void *arg)
 {
     (void)arg;
 
-    int64_t last_tick    = esp_timer_get_time();
+    int64_t last_tick    = esp_rtc_get_time_us();
     int64_t last_persist = last_tick;
 
     for (;;) {
@@ -658,12 +772,12 @@ static void meter_task(void *arg)
         }
         for (int i = 0; i < METER_COUNT; i++) {
             for (uint32_t k = 0; k < delta[i]; k++) {
-                meter_on_pulse((uint32_t)i);
+                meter_on_pulse((uint32_t)i, true);
             }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
 
-        int64_t now = esp_timer_get_time();
+        int64_t now = esp_rtc_get_time_us();
         if (now - last_tick >= (int64_t)METER_TICK_MS * 1000) {
             uint32_t seconds = (uint32_t)((now - last_tick) / ((int64_t)METER_TICK_MS * 1000));
             if (seconds > 60) {
@@ -820,14 +934,14 @@ void meter_write_attr_cb(uint8_t ep_id, uint16_t attr_id, void *new_value, uint1
         case VEDGA_ATTR_LEAK_ACK:
             /* Writing any value acknowledges (clears) the latched leak flag. */
             m->leak_latched = false;
-            m->flow_start_us = (m->flow_lph > 0) ? esp_timer_get_time() : 0;
+            m->flow_start_us = (m->flow_lph > 0) ? esp_rtc_get_time_us() : 0;
             publish_status   = true;
             break;
 
         case VEDGA_ATTR_FLOW_WINDOW_S:
             m->flow_window_s = meter_clamp_window(*(uint16_t *)new_value);
             if (m->flow_lph > 0) {
-                m->flow_start_us = esp_timer_get_time();
+                m->flow_start_us = esp_rtc_get_time_us();
             }
             break;
 

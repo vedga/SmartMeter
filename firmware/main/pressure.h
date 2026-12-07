@@ -55,11 +55,25 @@ typedef struct {
     int16_t  temp_scale;
 } pressure_values_t;
 
+/** Create the I2C buses and load the calibration (no sensor reads). Used by
+ *  the deep-sleep cycle, which reads the sensors in parallel with the stack
+ *  start. */
+esp_err_t pressure_init(void);
+
 /** Create the I2C buses, load the calibration from NVS and take a first
  *  reading. MUST be called before the ZCL clusters are created, so their
  *  initial attribute values are the real ones. Never fails because of a
  *  missing sensor. */
 esp_err_t pressure_preload(void);
+
+/* --- deep-sleep cycle API (task 19, AGENTS.md section 19) ----------------- */
+
+/** Read both sensors now (bounded by the driver timeouts), publish the
+ *  attributes. Reporting is left to the wake cycle. */
+void pressure_collect_now(void);
+
+/** Explicit reports of one sensor endpoint (pressure, temperature, status). */
+void pressure_report_ep(uint8_t index);
 
 /** Snapshot of one sensor (index 0 = cold/EP1, 1 = hot/EP2). */
 const pressure_values_t *pressure_values(uint8_t index);

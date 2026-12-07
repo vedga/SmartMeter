@@ -22,6 +22,10 @@ void sleep_mgr_on_joined(void);
 /** Suppress light sleep while an OTA download is running. */
 void sleep_mgr_ota_lock(bool hold);
 
+/** True while an OTA session keeps the device awake (the deep-sleep wake
+ *  cycle must not enter deep sleep then). */
+bool sleep_mgr_ota_locked(void);
+
 /** Sleep quality diagnostic: permille of 1/min probe samples taken since boot
  *  in which the IEEE 802.15.4 radio was actively RX/TX. 0 = the radio sleeps
  *  between polls (healthy); ~1000 = radio never sleeps (rx_on_when_idle=1 or

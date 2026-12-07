@@ -2,7 +2,7 @@
 #
 # Test runner of the project (AGENTS.md section 17).
 #
-#   ./tools/test.sh host                 LP counter logic on the host (Linux target)
+#   ./tools/test.sh host                 LP counter and wake-cycle logic (Linux target)
 #   ./tools/test.sh z2m                  z2m external converter (Node)
 #   ./tools/test.sh target [board] [port]
 #                                        on-target tests on a connected board
@@ -32,11 +32,14 @@ find_node() {
 run_host() {
     # shellcheck disable=SC1091
     . "$IDF_PATH/export.sh" >/dev/null
-    (
-        cd "$ROOT/components/lpc_core/host_test"
-        idf.py -DIDF_TARGET=linux -B build build
-        ./build/lpc_core_host_test.elf
-    )
+    for suite in lpc_core wake_core; do
+        echo "== host tests: ${suite} =="
+        (
+            cd "$ROOT/components/${suite}/host_test"
+            idf.py -DIDF_TARGET=linux -B build build
+        ) || return 1
+        "./components/${suite}/host_test/build/${suite}_host_test.elf" || return 1
+    done
 }
 
 run_z2m() {

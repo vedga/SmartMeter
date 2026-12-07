@@ -23,6 +23,11 @@ static const char *TAG = "battery";
 
 static adc_oneshot_unit_handle_t s_adc;
 
+/* Last measurement (consumed by the deep-sleep cycle snapshot). */
+static uint8_t  s_last_volt;
+static uint8_t  s_last_pct;
+static uint16_t s_last_mv;
+
 /* State-of-charge from pack voltage.
  *
  * 2x AA: linear between EMPTY and FULL (alkaline sags under load, the meter
@@ -104,6 +109,10 @@ static void battery_update(void)
     uint8_t voltage = (uint8_t)((pack_mv + 50u) / 100u);
     uint8_t percentage = battery_percentage(pack_mv);
 
+    s_last_volt = voltage;
+    s_last_pct  = percentage;
+    s_last_mv   = (uint16_t)pack_mv;
+
     ESP_LOGI(TAG, "battery: %lu mV, %u%%", (unsigned long)pack_mv, percentage / 2);
     battery_publish(voltage, percentage);
 
@@ -155,6 +164,54 @@ esp_err_t battery_start(void)
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+/* --- deep-sleep cycle API (task 19, AGENTS.md section 19) ----------------- */
+
+/** Measure now and publish the attributes (no reports: the cycle decides). */
+void battery_measure_now(void)
+{
+    battery_update();
+}
+
+/** Send the explicit battery reports (voltage, percentage, exact mV). */
+void battery_report_now(void)
+{
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    ezb_zcl_cmd_ctrl_t ctrl = {
+        .dst_addr   = EZB_ADDRESS_SHORT(0x0000),
+        .dst_ep     = 1,
+        .src_ep     = VEDGA_EP_METER1,
+        .cluster_id = EZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+        .manuf_code = EZB_ZCL_STD_MANUF_CODE,
+        .fc         = {.direction = 1, .dis_default_rsp = 1},
+    };
+    ezb_zcl_report_attr_cmd_t req = {
+        .cmd_ctrl        = ctrl,
+        .payload.attr_id = EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
+    };
+    ezb_zcl_report_attr_cmd_req(&req);
+    req.payload.attr_id = EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID;
+    ezb_zcl_report_attr_cmd_req(&req);
+    ctrl.cluster_id     = VEDGA_CLUSTER_ID_CUSTOM;
+    req.cmd_ctrl        = ctrl;
+    req.payload.attr_id = VEDGA_ATTR_BATTERY_MV;
+    ezb_zcl_report_attr_cmd_req(&req);
+    esp_zigbee_lock_release();
+}
+
+/** Last measured values (voltage 0.1 V, percentage 0.5 %, exact mV). */
+void battery_last(uint8_t *volt_100mv, uint8_t *pct, uint16_t *mv)
+{
+    if (volt_100mv) {
+        *volt_100mv = s_last_volt;
+    }
+    if (pct) {
+        *pct = s_last_pct;
+    }
+    if (mv) {
+        *mv = s_last_mv;
+    }
 }
 
 /* Debug helper (LED test console, `bat` command): read the ADC right now and
@@ -236,6 +293,29 @@ esp_err_t battery_init(void)
 esp_err_t battery_start(void)
 {
     return ESP_OK;
+}
+
+/* --- deep-sleep cycle API (disabled ADC): nothing to measure/report -------- */
+
+void battery_measure_now(void)
+{
+}
+
+void battery_report_now(void)
+{
+}
+
+void battery_last(uint8_t *volt_100mv, uint8_t *pct, uint16_t *mv)
+{
+    if (volt_100mv) {
+        *volt_100mv = 0;
+    }
+    if (pct) {
+        *pct = 0;
+    }
+    if (mv) {
+        *mv = 0;
+    }
 }
 
 void battery_setup_reporting(void)

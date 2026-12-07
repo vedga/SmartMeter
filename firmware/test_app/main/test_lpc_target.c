@@ -475,6 +475,12 @@ static uint32_t stage_open_sleep_check(void)
     if (SHARED->pulse[1] != s_pulses_before) fails++;
     if (SHARED->last_level[0] != 1 || SHARED->last_level[1] != 1) fails++; /* pull-ups back */
 
+    /* The delta baseline (s_seen) lives in RTC memory: the first poll after
+     * the sleep must not report the pulses already drained before it. */
+    uint32_t delta[LPC_CHANNEL_COUNT];
+    (void)lpc_link_poll(delta);
+    if (delta[0] != 0 || delta[1] != 0) fails++;
+
     printf("DEEPSLEEP_OPEN_RESULT %s\n", fails ? "FAIL" : "PASS");
     return (uint32_t)fails;
 }

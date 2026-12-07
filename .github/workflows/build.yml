@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   host-tests:
-    name: Host tests (LP counter logic)
+    name: Host tests (LP counter and wake-cycle logic)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     container: espressif/idf:release-v5.5
@@ -27,9 +27,7 @@ jobs:
         shell: bash
         run: |
           . "${IDF_PATH:-/opt/esp/idf}/export.sh"
-          cd firmware/components/lpc_core/host_test
-          idf.py -DIDF_TARGET=linux -B build build
-          ./build/lpc_core_host_test.elf
+          ./firmware/tools/test.sh host
 
   z2m-tests:
     name: z2m converter tests

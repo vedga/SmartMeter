@@ -11,6 +11,8 @@
  */
 #pragma once
 
+#include <stdbool.h>
+
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -29,6 +31,10 @@ typedef void (*button_handler_t)(button_event_t event);
 /** Configure the BOOT button and start the poll task.
  *  @p handler runs in the button task; it must not block. */
 esp_err_t button_init(button_handler_t handler);
+
+/** True while the button is physically pressed (active low). Valid after
+ *  button_init(); used by the wake cycle to stay awake during a hold. */
+bool button_is_down(void);
 
 #ifdef __cplusplus
 }

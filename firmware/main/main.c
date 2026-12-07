@@ -3,11 +3,15 @@
 #include "button.h"
 #include "lpc_link.h"
 #include "meter.h"
+#include "net_mgr.h"
 #include "ota.h"
 #include "pressure.h"
 #include "sleep_mgr.h"
 #include "storage.h"
 #include "status_led.h"
+#if VEDGA_DEEP_SLEEP
+#include "wake_mgr.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -248,6 +252,10 @@ static void do_report(void)
 
 static void do_net_reset(void)
 {
+#if VEDGA_DEEP_SLEEP
+    /* Deep-sleep mode: net_mgr keeps the cycle awake until the leave. */
+    net_mgr_reset_network();
+#else
     esp_zigbee_lock_acquire(portMAX_DELAY);
     if (ezb_bdb_dev_joined()) {
         ezb_bdb_reset_via_local_action();
@@ -255,6 +263,7 @@ static void do_net_reset(void)
         ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
     }
     esp_zigbee_lock_release();
+#endif
 }
 
 static void do_factory_reset(void)
@@ -285,6 +294,11 @@ static void button_event_handler(button_event_t event)
         break;
     case BUTTON_EVENT_NETWORK_RESET:
         ESP_LOGI(TAG, "button: network reset");
+#if VEDGA_DEEP_SLEEP
+        /* The cycle must stay awake until the asynchronous leave completes;
+         * otherwise the NIB survives and the next wake rejoins the network. */
+        net_mgr_expect_reset();
+#endif
         cmd = CTRL_NET_RESET;
         break;
     case BUTTON_EVENT_FACTORY_RESET:
@@ -700,6 +714,52 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
 {
     ezb_app_signal_type_t type = ezb_app_signal_get_type(app_signal);
 
+#if VEDGA_DEEP_SLEEP
+    /* Deep-sleep cycle: the handler only records the network outcome for the
+     * cycle (net_mgr); the stack's commissioning retries are driven by the
+     * orchestrator within its timeouts. */
+    switch (type) {
+    case EZB_ZDO_SIGNAL_SKIP_STARTUP:
+        ezb_nwk_set_rx_on_when_idle(!VEDGA_SLEEPY);
+        ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_INITIALIZATION);
+        return true;
+
+    case EZB_BDB_SIGNAL_DEVICE_FIRST_START:
+    case EZB_BDB_SIGNAL_DEVICE_REBOOT: {
+        const ezb_bdb_comm_status_t status =
+            *(ezb_bdb_comm_status_t *)ezb_app_signal_get_params(app_signal);
+        net_mgr_on_signal(type, status, ezb_bdb_is_factory_new());
+        if (status == EZB_BDB_STATUS_SUCCESS && !ezb_bdb_is_factory_new()) {
+            sleep_mgr_on_joined();
+        }
+        return true;
+    }
+
+    case EZB_BDB_SIGNAL_STEERING: {
+        const ezb_bdb_comm_status_t status =
+            *(ezb_bdb_comm_status_t *)ezb_app_signal_get_params(app_signal);
+        net_mgr_on_signal(type, status, false);
+        if (status == EZB_BDB_STATUS_SUCCESS) {
+            sleep_mgr_on_joined();
+        }
+        return true;
+    }
+
+    case EZB_ZDO_SIGNAL_LEAVE:
+        net_mgr_on_leave();
+        return true;
+
+    case EZB_NWK_SIGNAL_PERMIT_JOIN_STATUS: {
+        uint8_t duration = *(uint8_t *)ezb_app_signal_get_params(app_signal);
+        ESP_LOGI(TAG, "permit join: %u s", duration);
+        return true;
+    }
+
+    default:
+        ESP_LOGD(TAG, "signal: %s (0x%02x)", ezb_app_signal_to_string(type), type);
+        return true;
+    }
+#else
     switch (type) {
     case EZB_ZDO_SIGNAL_SKIP_STARTUP:
         ESP_LOGI(TAG, "initialising Zigbee stack");
@@ -777,6 +837,7 @@ static bool app_signal_handler(const ezb_app_signal_t *app_signal)
     }
 
     return true;
+#endif /* VEDGA_DEEP_SLEEP */
 }
 
 static esp_err_t setup_commissioning(void)
@@ -796,12 +857,28 @@ static esp_err_t setup_commissioning(void)
     return ESP_OK;
 }
 
+/** Confirm a freshly OTA-installed image (disable the bootloader rollback). */
+static void mark_image_valid(void)
+{
+    const esp_partition_t *run_part = esp_ota_get_running_partition();
+    const bool running_partition_is_ota = run_part && strcmp(run_part->label, "factory") != 0;
+
+#if !VEDGA_OTA_SKIP_MARK_VALID
+    if (running_partition_is_ota) {
+        esp_ota_mark_app_valid_cancel_rollback();
+        ESP_LOGI(TAG, "OTA image marked valid");
+    } else {
+        ESP_LOGI(TAG, "Running from factory, nothing to mark valid");
+    }
+#else
+    (void)running_partition_is_ota;
+    ESP_LOGW(TAG, "OTA mark-valid SKIPPED (VEDGA_OTA_SKIP_MARK_VALID=1)");
+#endif
+}
+
 static void zigbee_task(void *arg)
 {
     (void)arg;
-
-    const esp_partition_t *run_part = esp_ota_get_running_partition();
-    bool running_partition_is_ota = run_part && strcmp(run_part->label, "factory") != 0;
 
     esp_zigbee_config_t config = VEDGA_DEFAULT_CONFIG();
 
@@ -834,22 +911,52 @@ static void zigbee_task(void *arg)
     /* The Zigbee stack is up; mark the OTA image as valid so the bootloader
      * does not roll it back. A firmware that crashes before this point will
      * be rolled back to the previous slot on the next reset. */
-#if !VEDGA_OTA_SKIP_MARK_VALID
-    if (running_partition_is_ota) {
-        esp_ota_mark_app_valid_cancel_rollback();
-        ESP_LOGI(TAG, "OTA image marked valid");
-    } else {
-        ESP_LOGI(TAG, "Running from factory, nothing to mark valid");
-    }
-#else
-    ESP_LOGW(TAG, "OTA mark-valid SKIPPED (VEDGA_OTA_SKIP_MARK_VALID=1)");
-#endif
+    mark_image_valid();
 
     esp_zigbee_launch_mainloop();
 
     esp_zigbee_deinit();
     vTaskDelete(NULL);
 }
+
+#if VEDGA_DEEP_SLEEP
+/*
+ * Deep-sleep mode (task 19): the stack task only creates the ZCL model and
+ * starts the stack. There are no periodic application tasks - the wake cycle
+ * (wake_mgr) drives the counters, the sensors and the reports.
+ */
+static void zigbee_task_deep(void *arg)
+{
+    (void)arg;
+
+    esp_zigbee_config_t config = VEDGA_DEFAULT_CONFIG();
+
+    ESP_ERROR_CHECK(esp_zigbee_init(&config));
+    ESP_ERROR_CHECK(setup_commissioning());
+    /* Buses + calibration only: the sensors are read by the cycle, in
+     * parallel with the stack start (no blocking preload). */
+    ESP_ERROR_CHECK(pressure_init());
+    ESP_ERROR_CHECK(create_device());
+    ezb_zcl_core_action_handler_register(core_action_handler);
+    ESP_ERROR_CHECK(esp_zigbee_start(false));
+    mark_image_valid();
+
+    net_mgr_stack_started();
+
+    esp_zigbee_launch_mainloop();
+
+    esp_zigbee_deinit();
+    vTaskDelete(NULL);
+}
+
+void app_zigbee_start_deep(void)
+{
+    if (xTaskCreate(zigbee_task_deep, "zigbee", 8192, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create zigbee task");
+        esp_restart();
+    }
+}
+#endif /* VEDGA_DEEP_SLEEP */
 
 #if VEDGA_LED_TEST
 /* USB debug console: type "led <mode>" to set a specific LED mode.
@@ -1021,6 +1128,22 @@ void app_main(void)
     if (xTaskCreate(led_test_task, "led_test", 4096, NULL, 4, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create led_test task");
     }
+#elif VEDGA_DEEP_SLEEP
+    /* Deep-sleep cycle (task 19): the button/control tasks keep the gestures
+     * working while the device is briefly awake; wake_mgr runs the cycle and
+     * ends in deep sleep (never returns). */
+    s_ctrl_queue = xQueueCreate(8, sizeof(ctrl_cmd_t));
+    if (!s_ctrl_queue) {
+        ESP_LOGE(TAG, "Failed to create control queue");
+        esp_restart();
+    }
+    if (xTaskCreate(control_task, "ctrl", 4096, NULL, 3, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create control task");
+        esp_restart();
+    }
+    ESP_ERROR_CHECK(button_init(button_event_handler));
+    status_led_set_mode(LED_MODE_OFF);
+    wake_mgr_run();
 #else
     s_ctrl_queue = xQueueCreate(8, sizeof(ctrl_cmd_t));
     if (!s_ctrl_queue) {

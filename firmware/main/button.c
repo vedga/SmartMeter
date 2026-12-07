@@ -5,6 +5,7 @@
 
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -18,6 +19,11 @@ static const char *TAG = "button";
 
 static button_handler_t s_handler;
 
+bool button_is_down(void)
+{
+    return gpio_get_level(VEDGA_GPIO_BUTTON) == 0;
+}
+
 static void button_task(void *arg)
 {
     (void)arg;
@@ -27,9 +33,13 @@ static void button_task(void *arg)
     int     armed_stage = 0;
 
     /* If held at boot, wait for release first (avoid an accidental reset from
-     * holding BOOT while powering up). */
-    while (gpio_get_level(VEDGA_GPIO_BUTTON) == 0) {
-        vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+     * holding BOOT while powering up). A deep-sleep wake is not a power-up:
+     * there the user holds BOOT on purpose to trigger a gesture while the
+     * device is briefly awake (AGENTS.md task 19), so the hold counts. */
+    if (esp_reset_reason() != ESP_RST_DEEPSLEEP) {
+        while (gpio_get_level(VEDGA_GPIO_BUTTON) == 0) {
+            vTaskDelay(pdMS_TO_TICKS(POLL_MS));
+        }
     }
 
     for (;;) {
