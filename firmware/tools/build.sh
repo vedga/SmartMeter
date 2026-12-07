@@ -51,16 +51,26 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 BUILD_DIR="build-${BOARD}"
 
+# The self-test variant is a deep-sleep build too.
+if [ "${VEDGA_SELFTEST:-0}" = "1" ]; then
+    VEDGA_DEEP=1
+fi
+
 if [ "${VEDGA_DEEP:-0}" = "1" ]; then
     DEFAULTS="${DEFAULTS};sdkconfig.defaults.deepsleep"
     BUILD_DIR="build-${BOARD}-deep"
 fi
 
+if [ "${VEDGA_SELFTEST:-0}" = "1" ]; then
+    DEFAULTS="${DEFAULTS};sdkconfig.defaults.deepsleep_selftest"
+    BUILD_DIR="build-${BOARD}-selftest"
+fi
+
 # A fresh build directory has no target configured (it would default to
 # esp32): run set-target first so the requested action uses the right chip.
-if [ ! -f "build-${BOARD}${VEDGA_DEEP:+-deep}/CMakeCache.txt" ] && [ "${1}" != "openocd-flash" ]; then
-    idf.py -B "build-${BOARD}${VEDGA_DEEP:+-deep}" \
-        -D "SDKCONFIG=build-${BOARD}${VEDGA_DEEP:+-deep}/sdkconfig" \
+if [ ! -f "${BUILD_DIR}/CMakeCache.txt" ] && [ "${1}" != "openocd-flash" ]; then
+    idf.py -B "${BUILD_DIR}" \
+        -D "SDKCONFIG=${BUILD_DIR}/sdkconfig" \
         -D "SDKCONFIG_DEFAULTS=${DEFAULTS}" \
         set-target esp32c6 >/dev/null
 fi

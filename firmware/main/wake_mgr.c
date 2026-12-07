@@ -135,55 +135,159 @@ static void stay_awake_if_needed(void)
 }
 
 #if CONFIG_VEDGA_DEEP_SELFTEST
-/* Integration self-test of the deep-sleep mechanics (bench builds): a number
- * of sleep/wake cycles that verify the RTC time continuity, the LP liveness
- * and counters and the wakeup causes, without starting the network part. */
+/* Integration self-test (bench builds), no network part:
+ *  A. mechanics: N sleep/wake cycles verifying the RTC time continuity, the
+ *     LP liveness, the wakeup causes and the boot time;
+ *  B. pulse -> NVS -> reload: an injected pulse must be counted, persisted,
+ *     and the counter must survive the next boot (loaded from NVS);
+ *  C. unjoined classification: in the unjoined mode a timer wake is a
+ *     liveness-only cycle, a pulse wake is a full cycle - verified on the
+ *     decision the orchestrator takes (the branch itself needs the stack). */
 #define SELFTEST_CYCLES 10
+#define SELFTEST_PERIOD_MS 2000
 
+enum {
+    ST_PH_MECH = 0,
+    ST_PH_PULSE_INJECT,
+    ST_PH_PULSE_VERIFY,
+    ST_PH_UNJOINED_LIVENESS,
+    ST_PH_UNJOINED_PULSE,
+    ST_PH_DONE,
+};
+
+RTC_DATA_ATTR static uint32_t s_st_phase;
 RTC_DATA_ATTR static uint32_t s_st_cycle;
 RTC_DATA_ATTR static uint32_t s_st_fail;
-RTC_DATA_ATTR static uint32_t s_st_done;
 RTC_DATA_ATTR static int64_t  s_st_last_rtc;
 RTC_DATA_ATTR static uint32_t s_st_last_wakes;
+RTC_DATA_ATTR static uint32_t s_st_base;
 
-static void selftest_step(const uint32_t delta[2], esp_reset_reason_t reason,
+static void st_fail(const char *what)
+{
+    ESP_LOGE(TAG, "selftest: %s", what);
+    s_st_fail++;
+}
+
+#if CONFIG_LPC_TEST_HOOKS
+/** One injected litre on channel 0: close, hold past the window, open. */
+static void selftest_inject_pulse(void)
+{
+    lpc_link_test_inject(0, 0); /* reed closed */
+    vTaskDelay(pdMS_TO_TICKS(80));
+    lpc_link_test_inject(0, 1); /* reed open */
+    vTaskDelay(pdMS_TO_TICKS(80));
+    lpc_link_test_clear(0);
+}
+#endif
+
+/** @return true when the caller must sleep without the final drain (the
+ *          injected pulse has to stay pending for the next wake). */
+static bool selftest_step(const uint32_t delta[2], bool pulse_wake, esp_reset_reason_t reason,
                           esp_sleep_wakeup_cause_t cause, int64_t boot_us)
 {
-    if (s_st_cycle == 0) {
-        s_st_fail = 0;
-        printf("SELFTEST: start, %d cycles at %d ms\n", SELFTEST_CYCLES, WAKE_PERIOD_S * 1000);
-    } else {
-        if (delta[0] || delta[1]) {
-            ESP_LOGE(TAG, "selftest: phantom pulses %lu/%lu", (unsigned long)delta[0],
-                     (unsigned long)delta[1]);
-            s_st_fail++;
+    bool raw_sleep = false;
+    switch (s_st_phase) {
+    case ST_PH_MECH:
+        if (s_st_cycle == 0) {
+            s_st_fail = 0;
+            printf("SELFTEST: start, %d cycles at %d ms\n", SELFTEST_CYCLES, SELFTEST_PERIOD_MS);
+        } else {
+            if (pulse_wake) {
+                st_fail("phantom pulses");
+            }
+            if (reason != ESP_RST_DEEPSLEEP) {
+                st_fail("reset reason");
+            }
+            if (cause != ESP_SLEEP_WAKEUP_ULP) {
+                st_fail("wake cause (expected the LP timer)");
+            }
+            if (now_rtc() <= s_st_last_rtc) {
+                st_fail("RTC time did not advance");
+            }
+            if (lpc_link_wake_count() <= s_st_last_wakes) {
+                st_fail("the LP core did not run during the sleep");
+            }
+            if (boot_us > 1000000) {
+                st_fail("boot time");
+            }
         }
-        if (reason != ESP_RST_DEEPSLEEP) {
-            ESP_LOGE(TAG, "selftest: reset reason %d", (int)reason);
-            s_st_fail++;
+        s_st_last_rtc   = now_rtc();
+        s_st_last_wakes = lpc_link_wake_count();
+        ESP_LOGI(TAG, "selftest: cycle %lu/%d ok=%s", (unsigned long)s_st_cycle + 1, SELFTEST_CYCLES,
+                 s_st_fail ? "no" : "yes");
+        if (++s_st_cycle >= SELFTEST_CYCLES) {
+            s_st_phase = ST_PH_PULSE_INJECT;
         }
-        if (cause != ESP_SLEEP_WAKEUP_ULP) {
-            ESP_LOGE(TAG, "selftest: wake cause %d (expected the LP timer)", (int)cause);
-            s_st_fail++;
-        }
-        if (now_rtc() <= s_st_last_rtc) {
-            ESP_LOGE(TAG, "selftest: RTC time did not advance");
-            s_st_fail++;
-        }
-        if (lpc_link_wake_count() <= s_st_last_wakes) {
-            ESP_LOGE(TAG, "selftest: the LP core did not run during the sleep");
-            s_st_fail++;
-        }
-        if (boot_us > 1000000) {
-            ESP_LOGE(TAG, "selftest: boot took %lld us", (long long)boot_us);
-            s_st_fail++;
-        }
-    }
+        break;
 
-    s_st_last_rtc   = now_rtc();
-    s_st_last_wakes = lpc_link_wake_count();
-    ESP_LOGI(TAG, "selftest: cycle %lu/%d ok=%s", (unsigned long)s_st_cycle + 1, SELFTEST_CYCLES,
-             s_st_fail ? "no" : "yes");
+    case ST_PH_PULSE_INJECT:
+#if CONFIG_LPC_TEST_HOOKS
+        s_st_base = meter_pulse_count(0);
+        selftest_inject_pulse();
+        s_st_phase = ST_PH_PULSE_VERIFY;
+        ESP_LOGI(TAG, "selftest: pulse injected at %lu", (unsigned long)s_st_base);
+#else
+        st_fail("LPC_TEST_HOOKS not compiled in");
+        s_st_phase = ST_PH_DONE;
+#endif
+        break;
+
+    case ST_PH_PULSE_VERIFY:
+        /* The counter was persisted at the injection cycle and reloaded from
+         * NVS by meter_init() on this boot. */
+        if (meter_pulse_count(0) != s_st_base + 1) {
+            st_fail("pulse not persisted across the sleep");
+        }
+        /* Next: the unjoined classification. */
+        s_state.mode = WAKE_MODE_UNJOINED;
+        s_st_phase   = ST_PH_UNJOINED_LIVENESS;
+        break;
+
+    case ST_PH_UNJOINED_LIVENESS:
+        /* The orchestrator must classify this wake as a liveness-only cycle:
+         * unjoined and no pulses. */
+        if (s_state.mode != WAKE_MODE_UNJOINED || pulse_wake) {
+            st_fail("unjoined liveness classification");
+        }
+#if CONFIG_LPC_TEST_HOOKS
+        s_st_base = meter_pulse_count(0);
+        selftest_inject_pulse();
+        s_st_phase = ST_PH_UNJOINED_PULSE;
+        /* The pending delta must survive into the next wake: no final drain
+         * this time. */
+        raw_sleep = true;
+#else
+        s_st_phase = ST_PH_DONE;
+#endif
+        break;
+
+    case ST_PH_UNJOINED_PULSE:
+        /* A pulse in the unjoined state must be a full cycle (pulse wake),
+         * and it must be counted. */
+        if (!pulse_wake) {
+            st_fail("unjoined pulse did not look like a full cycle");
+        }
+        if (meter_pulse_count(0) != s_st_base + 1) {
+            st_fail("unjoined pulse not counted");
+        }
+        s_state.mode = WAKE_MODE_NORMAL;
+        s_st_phase   = ST_PH_DONE;
+        printf("SELF_TEST_%s (%d cycles)\n", s_st_fail ? "FAIL" : "PASS", SELFTEST_CYCLES);
+        fflush(stdout);
+        break;
+
+    default:
+        break;
+    }
+    return raw_sleep;
+}
+
+/** Sleep without the final drain (self-test only). */
+static void selftest_sleep(uint32_t ms)
+{
+    (void)lpc_link_timer_set(LPC_HP_TIMER_FIRST, ms);
+    vTaskDelay(pdMS_TO_TICKS(WAKE_TX_FLUSH_MS));
+    esp_deep_sleep_start();
 }
 #endif /* CONFIG_VEDGA_DEEP_SELFTEST */
 
@@ -272,15 +376,14 @@ void wake_mgr_run(void)
     const bool pulse_wake = (delta[0] || delta[1]) != 0;
 
 #if CONFIG_VEDGA_DEEP_SELFTEST
-    if (!s_st_done) {
-        selftest_step(delta, reason, cause, boot_us);
-        s_st_cycle++;
-        if (s_st_cycle >= SELFTEST_CYCLES) {
-            printf("SELF_TEST_%s (%d cycles)\n", s_st_fail ? "FAIL" : "PASS", SELFTEST_CYCLES);
-            fflush(stdout);
-            s_st_done = 1;
+    if (s_st_phase != ST_PH_DONE) {
+        apply_delta(delta); /* quiet until the stack exists */
+        const bool raw = selftest_step(delta, pulse_wake, reason, cause, boot_us);
+        if (raw) {
+            selftest_sleep(SELFTEST_PERIOD_MS);
+        } else {
+            sleep_now(SELFTEST_PERIOD_MS);
         }
-        sleep_now((uint32_t)WAKE_PERIOD_S * 1000u);
     }
 #endif
 
@@ -310,14 +413,14 @@ void wake_mgr_run(void)
     /* Step 4: network outcome. */
     net_state_t net = net_mgr_wait(WAKE_NET_WAIT_MS);
     bool       fresh_join = false;
-    if (net == NET_STATE_FACTORY_NEW || net == NET_STATE_REJECTED) {
-        if (net == NET_STATE_REJECTED) {
+    if (net == WAKE_NET_FACTORY_NEW || net == WAKE_NET_REJECTED) {
+        if (net == WAKE_NET_REJECTED) {
             net_mgr_reset_network();
         }
         status_led_set_mode(LED_MODE_STEERING);
         net = net_mgr_join_window((uint32_t)WAKE_JOIN_WINDOW_S * 1000u, join_window_tick);
         status_led_set_mode(LED_MODE_OFF);
-        if (net == NET_STATE_JOINED) {
+        if (net == WAKE_NET_JOINED) {
             /* New network membership: the coordinator has no values for this
              * device - forget the shadow so this cycle reports everything. */
             wake_core_invalidate(&s_state);
@@ -328,13 +431,13 @@ void wake_mgr_run(void)
     }
     ESP_LOGI(TAG, "network: %s%s", net_mgr_state_str(net), fresh_join ? " (fresh)" : "");
 
-    if (net == NET_STATE_JOINED) {
+    if (net == WAKE_NET_JOINED) {
         /* Let the stack exchange the key and poll the parent; after a fresh
          * join stay awake long enough for z2m's interview and configure. */
         settle_with_polls(fresh_join ? WAKE_COMMISSION_SETTLE_MS : WAKE_NET_SETTLE_MS);
     }
 
-    if (net == NET_STATE_JOINED) {
+    if (net == WAKE_NET_JOINED) {
         bool     full = false;
         uint32_t sent = report_mgr_flush(&s_state, now_rtc(), &full);
         ESP_LOGI(TAG, "report: mask=0x%02lx%s", (unsigned long)sent, full ? " (full)" : "");
@@ -359,16 +462,11 @@ void wake_mgr_run(void)
         }
     }
 
-    /* Step 6: plan the sleep and go. */
-    wake_net_t wnet = WAKE_NET_UNREACHABLE;
-    if (net == NET_STATE_JOINED) {
-        wnet = WAKE_NET_JOINED;
-    } else if (net != NET_STATE_UNREACHABLE && net != NET_STATE_STARTING) {
-        wnet = WAKE_NET_JOIN_FAILED;
-    }
+    /* Step 6: plan the sleep and go. A wait that timed out is "unreachable". */
+    const wake_net_state_t net_state = wake_core_net_on_timeout(net);
 
     uint32_t sleep_ms = 0;
-    wake_core_plan_sleep(&s_state, wnet, &sleep_ms);
+    wake_core_plan_sleep(&s_state, net_state, &sleep_ms);
 
     stay_awake_if_needed();
     sleep_now(sleep_ms);

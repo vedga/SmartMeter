@@ -155,12 +155,55 @@ void wake_core_report_commit(wake_state_t *st, int64_t now_us, uint32_t mask, bo
 /** True when new pulses arrived while reporting and the loop may repeat. */
 bool wake_core_loop_again(uint32_t iteration, uint32_t new_pulses, bool joined);
 
-/** Network outcome of a cycle. */
+/* --- network outcome (pure part of net_mgr) ------------------------------- */
+
+/** Network state of the cycle. */
 typedef enum {
-    WAKE_NET_JOINED       = 0, /* on the network, reachable */
-    WAKE_NET_UNREACHABLE  = 1, /* knows the network, the network is not there */
-    WAKE_NET_JOIN_FAILED  = 2, /* steering window expired: not on a network */
-} wake_net_t;
+    WAKE_NET_IDLE = 0,        /* the stack has not started yet */
+    WAKE_NET_STARTING,        /* stack started, no outcome yet */
+    WAKE_NET_JOINED,          /* on the network, reachable */
+    WAKE_NET_UNREACHABLE,     /* knows the network, the network is not there */
+    WAKE_NET_FACTORY_NEW,     /* not on a network: steering needed */
+    WAKE_NET_REJECTED,        /* membership refused (TC rejoin) / left */
+    WAKE_NET_JOIN_FAILED,     /* the steering window expired */
+} wake_net_state_t;
+
+/** Stack signal kinds that change the network state (mapped from ezbee). */
+typedef enum {
+    WAKE_NET_SIG_FIRST_START = 0, /* EZB_BDB_SIGNAL_DEVICE_FIRST_START */
+    WAKE_NET_SIG_REBOOT,          /* EZB_BDB_SIGNAL_DEVICE_REBOOT */
+    WAKE_NET_SIG_STEERING,        /* EZB_BDB_SIGNAL_STEERING */
+    WAKE_NET_SIG_LEAVE,           /* EZB_ZDO_SIGNAL_LEAVE */
+} wake_net_sig_t;
+
+/** Status of a stack signal (mapped from EZB_BDB_STATUS_*). */
+typedef enum {
+    WAKE_NET_STATUS_SUCCESS = 0,
+    WAKE_NET_STATUS_NO_NETWORK,    /* EZB_BDB_STATUS_NO_NETWORK */
+    WAKE_NET_STATUS_TCLK_FAILURE,  /* EZB_BDB_STATUS_TCLK_EX_FAILURE */
+    WAKE_NET_STATUS_OTHER,
+} wake_net_status_t;
+
+/** Apply a stack signal to the network state. Factory-new is reported by the
+ *  stack in the start signals (ezb_bdb_is_factory_new()). */
+wake_net_state_t wake_core_net_on_signal(wake_net_state_t cur, wake_net_sig_t sig,
+                                         wake_net_status_t status, bool factory_new);
+
+/** The wait for an outcome expired: an unresolved state becomes unreachable. */
+wake_net_state_t wake_core_net_on_timeout(wake_net_state_t cur);
+
+/** True for the states that end the wait (an outcome is known). */
+bool wake_core_net_resolved(wake_net_state_t state);
+
+/** Actions of one cycle derived from the network outcome. */
+typedef struct {
+    bool start_join_window; /* run the steering window (factory new/rejected) */
+    bool reset_network;     /* local network reset first (membership rejected) */
+    bool report;            /* the device may send reports */
+} wake_net_plan_t;
+
+/** Decide the cycle actions from the network outcome. */
+void wake_core_net_plan(wake_net_state_t state, wake_net_plan_t *plan);
 
 /**
  * Plan the next sleep.
@@ -170,7 +213,7 @@ typedef enum {
  * @param[out]    sleep_ms Periodic wake interval; 0 = wake only on pulses,
  *                         the watchdog timer and RESET (unjoined mode).
  */
-void wake_core_plan_sleep(wake_state_t *st, wake_net_t net, uint32_t *sleep_ms);
+void wake_core_plan_sleep(wake_state_t *st, wake_net_state_t net, uint32_t *sleep_ms);
 
 #ifdef __cplusplus
 }

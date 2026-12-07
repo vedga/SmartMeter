@@ -36,13 +36,13 @@ void net_mgr_init(void)
     if (!s_events) {
         s_events = xEventGroupCreate();
     }
-    s_state = NET_STATE_IDLE;
+    s_state = WAKE_NET_IDLE;
 }
 
 void net_mgr_stack_started(void)
 {
-    if (s_state == NET_STATE_IDLE) {
-        s_state = NET_STATE_STARTING;
+    if (s_state == WAKE_NET_IDLE) {
+        s_state = WAKE_NET_STARTING;
     }
     if (s_events) {
         xEventGroupSetBits(s_events, NET_BIT_STARTED);
@@ -67,19 +67,19 @@ net_state_t net_mgr_state(void)
 const char *net_mgr_state_str(net_state_t state)
 {
     switch (state) {
-    case NET_STATE_IDLE:
+    case WAKE_NET_IDLE:
         return "idle";
-    case NET_STATE_STARTING:
+    case WAKE_NET_STARTING:
         return "starting";
-    case NET_STATE_JOINED:
+    case WAKE_NET_JOINED:
         return "joined";
-    case NET_STATE_UNREACHABLE:
+    case WAKE_NET_UNREACHABLE:
         return "unreachable";
-    case NET_STATE_FACTORY_NEW:
+    case WAKE_NET_FACTORY_NEW:
         return "factory-new";
-    case NET_STATE_REJECTED:
+    case WAKE_NET_REJECTED:
         return "rejected";
-    case NET_STATE_JOIN_FAILED:
+    case WAKE_NET_JOIN_FAILED:
         return "join-failed";
     default:
         return "?";
@@ -97,9 +97,7 @@ static void resolve(net_state_t state)
 
 net_state_t net_mgr_wait(uint32_t timeout_ms)
 {
-    if (s_events &&
-        s_state != NET_STATE_JOINED && s_state != NET_STATE_UNREACHABLE &&
-        s_state != NET_STATE_FACTORY_NEW && s_state != NET_STATE_REJECTED) {
+    if (s_events && !wake_core_net_resolved(s_state)) {
         xEventGroupWaitBits(s_events, NET_BIT_RESOLVED, pdFALSE, pdTRUE,
                             pdMS_TO_TICKS(timeout_ms));
     }
@@ -111,16 +109,16 @@ net_state_t net_mgr_join_window(uint32_t window_ms, void (*tick)(void))
     const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(window_ms);
 
     for (;;) {
-        if (s_state == NET_STATE_JOINED) {
-            return NET_STATE_JOINED;
+        if (s_state == WAKE_NET_JOINED) {
+            return WAKE_NET_JOINED;
         }
-        if (s_state == NET_STATE_REJECTED) {
+        if (s_state == WAKE_NET_REJECTED) {
             net_mgr_reset_network();
-            s_state = NET_STATE_STARTING;
+            s_state = WAKE_NET_STARTING;
         }
         if (xTaskGetTickCount() >= deadline) {
-            s_state = NET_STATE_JOIN_FAILED;
-            return NET_STATE_JOIN_FAILED;
+            s_state = WAKE_NET_JOIN_FAILED;
+            return WAKE_NET_JOIN_FAILED;
         }
 
         ESP_LOGI(TAG, "steering (%s)", net_mgr_state_str(s_state));
@@ -144,7 +142,7 @@ net_state_t net_mgr_join_window(uint32_t window_ms, void (*tick)(void))
 
 bool net_mgr_joined(void)
 {
-    return s_state == NET_STATE_JOINED;
+    return s_state == WAKE_NET_JOINED;
 }
 
 void net_mgr_expect_reset(void)
@@ -173,45 +171,45 @@ void net_mgr_reset_network(void)
     esp_zigbee_lock_release();
 }
 
+/** Map the ezbee status onto the pure status. */
+static wake_net_status_t map_status(ezb_bdb_comm_status_t status)
+{
+    switch (status) {
+    case EZB_BDB_STATUS_SUCCESS:
+        return WAKE_NET_STATUS_SUCCESS;
+    case EZB_BDB_STATUS_NO_NETWORK:
+        return WAKE_NET_STATUS_NO_NETWORK;
+    case EZB_BDB_STATUS_TCLK_EX_FAILURE:
+        return WAKE_NET_STATUS_TCLK_FAILURE;
+    default:
+        return WAKE_NET_STATUS_OTHER;
+    }
+}
+
 void net_mgr_on_signal(ezb_app_signal_type_t type, ezb_bdb_comm_status_t status, bool factory_new)
 {
+    wake_net_sig_t sig;
+
     switch (type) {
     case EZB_BDB_SIGNAL_DEVICE_FIRST_START:
+        sig = WAKE_NET_SIG_FIRST_START;
+        break;
     case EZB_BDB_SIGNAL_DEVICE_REBOOT:
-        if (status == EZB_BDB_STATUS_SUCCESS) {
-            resolve(factory_new ? NET_STATE_FACTORY_NEW : NET_STATE_JOINED);
-        } else if (status == EZB_BDB_STATUS_NO_NETWORK) {
-            /* The configured network was not found: the coordinator is off or
-             * out of range. Keep the NIB and retry next cycle. */
-            resolve(NET_STATE_UNREACHABLE);
-        } else if (status == EZB_BDB_STATUS_TCLK_EX_FAILURE) {
-            /* The network is audible but the Trust Center refused the rejoin:
-             * the device was removed from the network while it was asleep. */
-            resolve(NET_STATE_REJECTED);
-        } else {
-            ESP_LOGW(TAG, "start status 0x%02x: treating as unreachable", (unsigned)status);
-            resolve(NET_STATE_UNREACHABLE);
-        }
+        sig = WAKE_NET_SIG_REBOOT;
         break;
-
     case EZB_BDB_SIGNAL_STEERING:
-        if (status == EZB_BDB_STATUS_SUCCESS) {
-            resolve(NET_STATE_JOINED);
-        } else if (s_state != NET_STATE_JOIN_FAILED) {
-            /* An attempt failed; the join window retries. */
-            s_state = NET_STATE_STARTING;
-            if (s_events) {
-                xEventGroupSetBits(s_events, NET_BIT_RESOLVED);
-            }
-        }
+        sig = WAKE_NET_SIG_STEERING;
         break;
-
     case EZB_ZDO_SIGNAL_LEAVE:
         net_mgr_on_leave();
-        break;
-
+        return;
     default:
-        break;
+        return;
+    }
+
+    const wake_net_state_t next = wake_core_net_on_signal(s_state, sig, map_status(status), factory_new);
+    if (next != s_state) {
+        resolve(next);
     }
 }
 
@@ -219,5 +217,5 @@ void net_mgr_on_leave(void)
 {
     /* Left (or was removed from) the network: the stack is factory new now. */
     s_reset_pending = false;
-    resolve(NET_STATE_REJECTED);
+    resolve(WAKE_NET_REJECTED);
 }

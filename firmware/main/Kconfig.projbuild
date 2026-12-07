@@ -55,6 +55,15 @@ menu "Vedga board selection"
             Zigbee rejoin, report only the changed values, sleep again.
             Off = the light-sleep firmware of 0.14.0.
 
+    config LPC_TEST_HOOKS
+        bool "LP pulse-counter test hooks (bench only)"
+        default n
+        help
+            Compiles the level-injection hooks into the LP program (the HPC
+            can drive the pulse state machine without jumper wires). Used by
+            the on-target test app and by the deep-sleep self-test. Keep off
+            for release builds.
+
     config VEDGA_DEEP_SELFTEST
         bool "Deep-sleep cycle self-test (bench only)"
         depends on VEDGA_DEEP_SLEEP

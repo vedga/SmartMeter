@@ -247,13 +247,71 @@ bool wake_core_loop_again(uint32_t iteration, uint32_t new_pulses, bool joined)
     return iteration + 1 < WAKE_CYCLE_MAX_LOOP;
 }
 
-void wake_core_plan_sleep(wake_state_t *st, wake_net_t net, uint32_t *sleep_ms)
+wake_net_state_t wake_core_net_on_signal(wake_net_state_t cur, wake_net_sig_t sig,
+                                         wake_net_status_t status, bool factory_new)
 {
-    if (net == WAKE_NET_JOIN_FAILED) {
-        st->mode   = WAKE_MODE_UNJOINED;
-        *sleep_ms  = 0; /* wake only on pulses, the watchdog and RESET */
+    switch (sig) {
+    case WAKE_NET_SIG_FIRST_START:
+    case WAKE_NET_SIG_REBOOT:
+        if (status == WAKE_NET_STATUS_SUCCESS) {
+            return factory_new ? WAKE_NET_FACTORY_NEW : WAKE_NET_JOINED;
+        }
+        if (status == WAKE_NET_STATUS_NO_NETWORK) {
+            /* The configured network was not found: coordinator off/out of
+             * range. Keep the NIB and retry next cycle. */
+            return WAKE_NET_UNREACHABLE;
+        }
+        if (status == WAKE_NET_STATUS_TCLK_FAILURE) {
+            /* Network audible but the Trust Center refused the rejoin: the
+             * device was removed from the network while it was asleep. */
+            return WAKE_NET_REJECTED;
+        }
+        return WAKE_NET_UNREACHABLE;
+
+    case WAKE_NET_SIG_STEERING:
+        if (status == WAKE_NET_STATUS_SUCCESS) {
+            return WAKE_NET_JOINED;
+        }
+        /* A failed attempt: the join window retries; keep the state unless a
+         * window already concluded. */
+        return cur == WAKE_NET_JOIN_FAILED ? cur : WAKE_NET_STARTING;
+
+    case WAKE_NET_SIG_LEAVE:
+        return WAKE_NET_REJECTED;
+
+    default:
+        return cur;
+    }
+}
+
+wake_net_state_t wake_core_net_on_timeout(wake_net_state_t cur)
+{
+    return wake_core_net_resolved(cur) ? cur : WAKE_NET_UNREACHABLE;
+}
+
+bool wake_core_net_resolved(wake_net_state_t state)
+{
+    return state == WAKE_NET_JOINED || state == WAKE_NET_UNREACHABLE ||
+           state == WAKE_NET_FACTORY_NEW || state == WAKE_NET_REJECTED ||
+           state == WAKE_NET_JOIN_FAILED;
+}
+
+void wake_core_net_plan(wake_net_state_t state, wake_net_plan_t *plan)
+{
+    plan->start_join_window = (state == WAKE_NET_FACTORY_NEW || state == WAKE_NET_REJECTED);
+    plan->reset_network     = (state == WAKE_NET_REJECTED);
+    plan->report            = (state == WAKE_NET_JOINED);
+}
+
+void wake_core_plan_sleep(wake_state_t *st, wake_net_state_t net, uint32_t *sleep_ms)
+{
+    if (net == WAKE_NET_JOINED || net == WAKE_NET_UNREACHABLE) {
+        st->mode  = WAKE_MODE_NORMAL;
+        *sleep_ms = (uint32_t)WAKE_PERIOD_S * 1000u;
         return;
     }
-    st->mode  = WAKE_MODE_NORMAL;
-    *sleep_ms = (uint32_t)WAKE_PERIOD_S * 1000u;
+    /* Not on a network (window failed, factory new, rejected): wake only on
+     * pulses, the watchdog and RESET. */
+    st->mode  = WAKE_MODE_UNJOINED;
+    *sleep_ms = 0;
 }

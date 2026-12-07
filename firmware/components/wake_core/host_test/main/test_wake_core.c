@@ -315,6 +315,103 @@ static void test_hourly_full_report(void)
     TEST_ASSERT_FALSE(full);
 }
 
+/* --- network outcome ------------------------------------------------------ */
+
+/* Start/rejoin signals: the whole status table, factory-new or not. */
+static void test_net_start_signals(void)
+{
+    const wake_net_sig_t sigs[] = {WAKE_NET_SIG_FIRST_START, WAKE_NET_SIG_REBOOT};
+
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        TEST_ASSERT_EQUAL_UINT32(WAKE_NET_JOINED,
+                                 wake_core_net_on_signal(WAKE_NET_STARTING, sigs[i],
+                                                         WAKE_NET_STATUS_SUCCESS, false));
+        TEST_ASSERT_EQUAL_UINT32(WAKE_NET_FACTORY_NEW,
+                                 wake_core_net_on_signal(WAKE_NET_STARTING, sigs[i],
+                                                         WAKE_NET_STATUS_SUCCESS, true));
+        TEST_ASSERT_EQUAL_UINT32(WAKE_NET_UNREACHABLE,
+                                 wake_core_net_on_signal(WAKE_NET_STARTING, sigs[i],
+                                                         WAKE_NET_STATUS_NO_NETWORK, false));
+        TEST_ASSERT_EQUAL_UINT32(WAKE_NET_REJECTED,
+                                 wake_core_net_on_signal(WAKE_NET_STARTING, sigs[i],
+                                                         WAKE_NET_STATUS_TCLK_FAILURE, false));
+        TEST_ASSERT_EQUAL_UINT32(WAKE_NET_UNREACHABLE,
+                                 wake_core_net_on_signal(WAKE_NET_STARTING, sigs[i],
+                                                         WAKE_NET_STATUS_OTHER, false));
+    }
+}
+
+/* Steering: success joins, a failed attempt returns to starting, and a
+ * concluded window stays concluded. */
+static void test_net_steering(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(WAKE_NET_JOINED,
+                             wake_core_net_on_signal(WAKE_NET_STARTING, WAKE_NET_SIG_STEERING,
+                                                     WAKE_NET_STATUS_SUCCESS, false));
+    TEST_ASSERT_EQUAL_UINT32(WAKE_NET_STARTING,
+                             wake_core_net_on_signal(WAKE_NET_STARTING, WAKE_NET_SIG_STEERING,
+                                                     WAKE_NET_STATUS_NO_NETWORK, false));
+    TEST_ASSERT_EQUAL_UINT32(WAKE_NET_JOIN_FAILED,
+                             wake_core_net_on_signal(WAKE_NET_JOIN_FAILED, WAKE_NET_SIG_STEERING,
+                                                     WAKE_NET_STATUS_OTHER, false));
+}
+
+/* Leave always means "membership is gone". */
+static void test_net_leave(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(WAKE_NET_REJECTED,
+                             wake_core_net_on_signal(WAKE_NET_JOINED, WAKE_NET_SIG_LEAVE,
+                                                     WAKE_NET_STATUS_SUCCESS, false));
+}
+
+/* The wait timeout turns an unresolved state into "unreachable". */
+static void test_net_timeout(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(WAKE_NET_UNREACHABLE, wake_core_net_on_timeout(WAKE_NET_STARTING));
+    TEST_ASSERT_EQUAL_UINT32(WAKE_NET_UNREACHABLE, wake_core_net_on_timeout(WAKE_NET_IDLE));
+    TEST_ASSERT_EQUAL_UINT32(WAKE_NET_JOINED, wake_core_net_on_timeout(WAKE_NET_JOINED));
+    TEST_ASSERT_EQUAL_UINT32(WAKE_NET_UNREACHABLE, wake_core_net_on_timeout(WAKE_NET_UNREACHABLE));
+    TEST_ASSERT_EQUAL_UINT32(WAKE_NET_JOIN_FAILED, wake_core_net_on_timeout(WAKE_NET_JOIN_FAILED));
+}
+
+/* Which states end the wait. */
+static void test_net_resolved(void)
+{
+    TEST_ASSERT_FALSE(wake_core_net_resolved(WAKE_NET_IDLE));
+    TEST_ASSERT_FALSE(wake_core_net_resolved(WAKE_NET_STARTING));
+    TEST_ASSERT_TRUE(wake_core_net_resolved(WAKE_NET_JOINED));
+    TEST_ASSERT_TRUE(wake_core_net_resolved(WAKE_NET_UNREACHABLE));
+    TEST_ASSERT_TRUE(wake_core_net_resolved(WAKE_NET_FACTORY_NEW));
+    TEST_ASSERT_TRUE(wake_core_net_resolved(WAKE_NET_REJECTED));
+    TEST_ASSERT_TRUE(wake_core_net_resolved(WAKE_NET_JOIN_FAILED));
+}
+
+/* The actions of one cycle follow from the outcome. */
+static void test_net_plan(void)
+{
+    wake_net_plan_t p;
+
+    wake_core_net_plan(WAKE_NET_JOINED, &p);
+    TEST_ASSERT_FALSE(p.start_join_window);
+    TEST_ASSERT_FALSE(p.reset_network);
+    TEST_ASSERT_TRUE(p.report);
+
+    wake_core_net_plan(WAKE_NET_UNREACHABLE, &p);
+    TEST_ASSERT_FALSE(p.start_join_window);
+    TEST_ASSERT_FALSE(p.reset_network);
+    TEST_ASSERT_FALSE(p.report);
+
+    wake_core_net_plan(WAKE_NET_FACTORY_NEW, &p);
+    TEST_ASSERT_TRUE(p.start_join_window);
+    TEST_ASSERT_FALSE(p.reset_network);
+    TEST_ASSERT_FALSE(p.report);
+
+    wake_core_net_plan(WAKE_NET_REJECTED, &p);
+    TEST_ASSERT_TRUE(p.start_join_window);
+    TEST_ASSERT_TRUE(p.reset_network);
+    TEST_ASSERT_FALSE(p.report);
+}
+
 /* --- flow ring ------------------------------------------------------------ */
 
 /* One pulse in a 60 s window with 2 s bins gives 60 l/h. */
@@ -461,6 +558,10 @@ static void test_sleep_plan(void)
     TEST_ASSERT_EQUAL_UINT32(0, sleep_ms);
     TEST_ASSERT_EQUAL_UINT8(WAKE_MODE_UNJOINED, st.mode);
 
+    wake_core_plan_sleep(&st, WAKE_NET_FACTORY_NEW, &sleep_ms);
+    TEST_ASSERT_EQUAL_UINT32(0, sleep_ms);
+    TEST_ASSERT_EQUAL_UINT8(WAKE_MODE_UNJOINED, st.mode);
+
     wake_core_plan_sleep(&st, WAKE_NET_JOINED, &sleep_ms);
     TEST_ASSERT_EQUAL_UINT32(WAKE_PERIOD_S * 1000u, sleep_ms);
     TEST_ASSERT_EQUAL_UINT8(WAKE_MODE_NORMAL, st.mode);
@@ -497,6 +598,12 @@ void app_main(void)
     RUN_TEST(test_flow_reconfigure_clears);
     RUN_TEST(test_liveness_progress_and_timeout);
     RUN_TEST(test_loop_again);
+    RUN_TEST(test_net_start_signals);
+    RUN_TEST(test_net_steering);
+    RUN_TEST(test_net_leave);
+    RUN_TEST(test_net_timeout);
+    RUN_TEST(test_net_resolved);
+    RUN_TEST(test_net_plan);
     RUN_TEST(test_sleep_plan);
 
     exit(UNITY_END());

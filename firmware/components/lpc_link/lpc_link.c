@@ -252,6 +252,26 @@ bool lpc_link_timer_has_fired(uint32_t id)
     return hp_timer_id_ok(id) && SHARED->timer_ms[id] == 0;
 }
 
+#if CONFIG_LPC_TEST_HOOKS
+void lpc_link_test_inject(uint8_t ch, uint32_t level)
+{
+    if (ch >= LPC_CHANNEL_COUNT) {
+        return;
+    }
+    SHARED->test_level[ch] = level;
+    SHARED->test_inject |= 1u << ch;
+    lpc_link_kick();
+}
+
+void lpc_link_test_clear(uint8_t ch)
+{
+    if (ch >= LPC_CHANNEL_COUNT) {
+        return;
+    }
+    SHARED->test_inject &= ~(1u << ch);
+}
+#endif /* CONFIG_LPC_TEST_HOOKS */
+
 uint32_t lpc_link_wake_count(void)
 {
     return SHARED->wake_count;

@@ -106,6 +106,15 @@ void lpc_link_kick(void);
 /** @brief Log the shared block (diagnostics, once a minute from the meter task). */
 void lpc_link_diag(void);
 
+#if CONFIG_LPC_TEST_HOOKS
+/** Test build only: make channel @p ch read @p level (1 = open) instead of the
+ *  pad, and wake the LP core so it processes the change. */
+void lpc_link_test_inject(uint8_t ch, uint32_t level);
+
+/** Test build only: return the channel to reading the real pad. */
+void lpc_link_test_clear(uint8_t ch);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

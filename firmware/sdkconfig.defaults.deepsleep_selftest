@@ -1,0 +1,5 @@
+# Deep-sleep self-test build (bench only): the cycle runs scripted checks
+# instead of the application and the LP program carries the level-injection
+# hooks. Build: VEDGA_SELFTEST=1 ./tools/build.sh <board> build|flash.
+CONFIG_VEDGA_DEEP_SELFTEST=y
+CONFIG_LPC_TEST_HOOKS=y

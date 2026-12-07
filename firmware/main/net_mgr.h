@@ -20,15 +20,12 @@
 extern "C" {
 #endif
 
-typedef enum {
-    NET_STATE_IDLE = 0,      /* the stack has not started yet */
-    NET_STATE_STARTING,      /* stack started, no outcome yet */
-    NET_STATE_JOINED,        /* on the network, reachable */
-    NET_STATE_UNREACHABLE,   /* knows the network, the network is not there */
-    NET_STATE_FACTORY_NEW,   /* not on a network: steering needed */
-    NET_STATE_REJECTED,      /* membership refused (TC rejoin) / left: reset */
-    NET_STATE_JOIN_FAILED,   /* the steering window expired */
-} net_state_t;
+/* The outcome values and their pure transition rules live in wake_core (host
+ * tested); this module maps the ezbee signals onto them and synchronises the
+ * orchestrator. */
+#include "wake_core.h"
+
+typedef wake_net_state_t net_state_t;
 
 /** Create the synchronisation objects. Call once in the cycle start. */
 void net_mgr_init(void);
