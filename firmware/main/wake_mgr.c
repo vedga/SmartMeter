@@ -66,10 +66,10 @@ static const char *TAG = "wake";
  *  wake_core_reset() on a cold start). */
 RTC_DATA_ATTR static wake_state_t s_state;
 
-/** Service-window request from the control task (short BOOT press). A plain
- *  volatile flag: the control task must not touch s_state directly (a 64-bit
- *  RTC write is not atomic on RV32), and the wake cycle consumes the request
- *  at its own safe points. */
+/** Service-window request: set by a user-initiated boot (power-on / RESET) or
+ *  a fresh join. A plain volatile flag: the wake cycle consumes the request at
+ *  its own safe points (a 64-bit RTC write is not atomic on RV32, so the flag
+ *  is not written directly into s_state). */
 static volatile bool s_svc_requested;
 
 /** The Zigbee model exists in this boot (the stack task was started). The
@@ -467,6 +467,13 @@ void wake_mgr_run(void)
     if (cold) {
         wake_core_reset(&s_state);
     }
+
+    /* A user-initiated boot — power-on or the EN/RESET button (both report
+     * ESP_RST_POWERON on the ESP32-C6) — opens the service window once the
+     * device is (re)joined, so the operator can configure it right away.
+     * Deep-sleep wakes (LPC pulse/timer/watchdog) and software resets (OTA)
+     * do not. */
+    const bool user_boot = (reason == ESP_RST_POWERON);
     wake_core_flow_configure(&s_state, WAKE_PERIOD_S);
     net_mgr_init();
 
@@ -526,12 +533,18 @@ void wake_mgr_run(void)
             wake_core_invalidate(&s_state);
             fresh_join = true;
             /* First join (factory-new or rejected->rejoin) opens the service
-             * window so the operator can configure/calibrate right away. A
-             * rejoin after RESET/power-on/OTA does NOT open it. */
+             * window so the operator can configure/calibrate right away. */
             s_svc_requested = true;
         }
     } else {
         status_led_set_mode(LED_MODE_OFF);
+    }
+
+    /* A rejoin after a user-initiated boot (power-on / RESET button) opens the
+     * service window too. Deep-sleep wakes (LPC pulse/timer/watchdog) and
+     * software resets (OTA) do not. */
+    if (net == WAKE_NET_JOINED && user_boot) {
+        s_svc_requested = true;
     }
     ESP_LOGI(TAG, "network: %s%s", net_mgr_state_str(net), fresh_join ? " (fresh)" : "");
 
