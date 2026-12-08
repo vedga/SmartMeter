@@ -39,17 +39,6 @@ const ATTR = {
     tempSetPoint: 0x0009,
     channelStatus: 0x000a,
     deviceStatus: 0x000b,
-    /* Experimental range 0x0100-0x01ff (task 22, debug builds): NOT part of
-     * the frozen production IDs; may change or disappear freely. */
-    rippleWindowMs: 0x0100,
-    rippleThresholdMbar: 0x0101,
-    rippleForce: 0x0102,
-    rippleMbar: 0x0103,
-    ripplePct: 0x0104,
-    rippleInfo: 0x0105,
-    reedEdges: 0x0106,
-    reedUnstable: 0x0107,
-    reedPulse: 0x0108,
 };
 
 // Basic cluster HWVersion -> board variant (interview reads genBasic 0-7,
@@ -171,29 +160,6 @@ const fzVedgaCustom = {
             result[`sensor_present_${ep}`] = (st & 0x01) !== 0;
             result[`sensor_error_${ep}`] = (st & 0x06) !== 0;
             result[`counter_noisy_${ep}`] = (st & 0x08) !== 0;
-            result[`ripple_anomaly_${ep}`] = (st & 0x10) !== 0;
-        }
-        if (data[ATTR.rippleMbar] !== undefined) {
-            const v = Number(data[ATTR.rippleMbar]);
-            result[`ripple_mbar_${ep}`] = v === 0xffff ? null : v;
-        }
-        if (data[ATTR.ripplePct] !== undefined) {
-            const v = Number(data[ATTR.ripplePct]);
-            result[`ripple_pct_${ep}`] = v === 0xffff ? null : v / 100;
-        }
-        if (data[ATTR.rippleInfo] !== undefined) {
-            const v = Number(data[ATTR.rippleInfo]);
-            result[`ripple_samples_${ep}`] = v & 0xff;
-            result[`ripple_crossings_${ep}`] = (v >> 8) & 0xff;
-        }
-        if (data[ATTR.reedEdges] !== undefined) {
-            result[`reed_edges_${ep}`] = Number(data[ATTR.reedEdges]);
-        }
-        if (data[ATTR.reedUnstable] !== undefined) {
-            result[`reed_unstable_${ep}`] = Number(data[ATTR.reedUnstable]);
-        }
-        if (data[ATTR.reedPulse] !== undefined) {
-            result[`reed_pulse_${ep}`] = Number(data[ATTR.reedPulse]);
         }
         if (data[ATTR.pulseCount] !== undefined) {
             result[`pulses_${ep}`] = Number(data[ATTR.pulseCount]);
@@ -217,8 +183,7 @@ const tzVedgaCustom = {
     // at the next sample (~1 s in the service window) as the calibration
     // point. No raw values cross the air.
     key: ['leak_after_minutes', 'flow_window', 'current', 'leak_ack',
-          'pressure_cal', 'temp_cal', 'ripple_window', 'ripple_threshold', 'ripple_force',
-          'liters_per_pulse'],
+          'pressure_cal', 'temp_cal', 'liters_per_pulse'],
     convertSet: async (entity, key, value, meta) => {
         if (key.startsWith('leak_after_minutes')) {
             const minutes = Math.max(0, Math.round(Number(value)));
@@ -242,14 +207,6 @@ const tzVedgaCustom = {
         } else if (key.startsWith('temp_cal')) {
             const c01 = Math.round(Number(value) * 100);
             await writeCustom(entity, ATTR.tempSetPoint, c01, Zcl.DataType.INT16);
-        } else if (key.startsWith('ripple_window')) {
-            const ms = Math.max(50, Math.min(5000, Math.round(Number(value))));
-            await writeCustom(entity, ATTR.rippleWindowMs, ms, Zcl.DataType.UINT16);
-        } else if (key.startsWith('ripple_threshold')) {
-            const mbar = Math.max(1, Math.min(30000, Math.round(Number(value))));
-            await writeCustom(entity, ATTR.rippleThresholdMbar, mbar, Zcl.DataType.UINT16);
-        } else if (key.startsWith('ripple_force')) {
-            await writeCustom(entity, ATTR.rippleForce, Number(value) ? 1 : 0, Zcl.DataType.UINT8);
         }
         return {state: {[key]: value}};
     },
@@ -297,8 +254,12 @@ const definition = {
      * v18: 1 impulse per 10 litres — PulsesPerLiter (uint16) replaced by
      *       MillilitersPerPulse (uint32, 0x0001, default 10000), exposed as
      *       liters_per_pulse; volume to 4 decimals; pressure_bar + pressure_cal
-     *       in bar. */
-    version: '18',
+     *       in bar.
+     * v19: task 22 concluded — the JHM1200 cannot detect the 15-150 Hz
+     *       pulsation (fixed ~8 ms no-read window caps the burst at ~80 Hz).
+     *       Removed the ripple and reed attributes (0x0100-0x0108) and the
+     *       ChannelStatus bit4 anomaly. */
+    version: '19',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -370,44 +331,6 @@ const definition = {
             .withDescription('Device status bits (1 = LP core was restarted)'),
         e.binary('device_lp_restarted', ea.STATE, true, false).withCategory('diagnostic')
             .withDescription('LP core was restarted by the safety net since power-on'),
-        e.numeric('ripple_window', ea.SET).withUnit('ms').withValueMin(50).withValueMax(5000)
-            .withCategory('config').withDescription('Experimental (task 22): ripple burst window'),
-        e.numeric('ripple_threshold', ea.SET).withUnit('mbar').withValueMin(1).withValueMax(30000)
-            .withCategory('config').withDescription('Experimental (task 22): ripple anomaly threshold'),
-        e.binary('ripple_force', ea.SET, true, false).withCategory('config')
-            .withDescription('Experimental (task 22): 1 = measure ripple even without flow'),
-        e.numeric('ripple_mbar_1', ea.STATE).withUnit('mbar').withCategory('diagnostic')
-            .withDescription('Meter 1: pressure ripple range (last measurement)'),
-        e.numeric('ripple_mbar_2', ea.STATE).withUnit('mbar').withCategory('diagnostic')
-            .withDescription('Meter 2: pressure ripple range (last measurement)'),
-        e.numeric('ripple_pct_1', ea.STATE).withUnit('%').withCategory('diagnostic')
-            .withDescription('Meter 1: pressure ripple range, % of mean'),
-        e.numeric('ripple_pct_2', ea.STATE).withUnit('%').withCategory('diagnostic')
-            .withDescription('Meter 2: pressure ripple range, % of mean'),
-        e.numeric('ripple_samples_1', ea.STATE).withCategory('diagnostic')
-            .withDescription('Meter 1: samples collected in the last ripple window'),
-        e.numeric('ripple_samples_2', ea.STATE).withCategory('diagnostic')
-            .withDescription('Meter 2: samples collected in the last ripple window'),
-        e.numeric('ripple_crossings_1', ea.STATE).withCategory('diagnostic')
-            .withDescription('Meter 1: residual sign changes (shape: >=2..3 = saw)'),
-        e.numeric('ripple_crossings_2', ea.STATE).withCategory('diagnostic')
-            .withDescription('Meter 2: residual sign changes (shape: >=2..3 = saw)'),
-        e.binary('ripple_anomaly_1', ea.STATE, true, false).withCategory('diagnostic')
-            .withDescription('Meter 1: pressure pulsation anomaly (last measurement)'),
-        e.binary('ripple_anomaly_2', ea.STATE, true, false).withCategory('diagnostic')
-            .withDescription('Meter 2: pressure pulsation anomaly (last measurement)'),
-        e.numeric('reed_edges_1', ea.STATE).withCategory('diagnostic')
-            .withDescription('Meter 1: raw reed edges (LP)'),
-        e.numeric('reed_edges_2', ea.STATE).withCategory('diagnostic')
-            .withDescription('Meter 2: raw reed edges (LP)'),
-        e.numeric('reed_unstable_1', ea.STATE).withCategory('diagnostic')
-            .withDescription('Meter 1: reed transitions dropped by the debounce'),
-        e.numeric('reed_unstable_2', ea.STATE).withCategory('diagnostic')
-            .withDescription('Meter 2: reed transitions dropped by the debounce'),
-        e.numeric('reed_pulse_1', ea.STATE).withCategory('diagnostic')
-            .withDescription('Meter 1: pulses counted by the LP'),
-        e.numeric('reed_pulse_2', ea.STATE).withCategory('diagnostic')
-            .withDescription('Meter 2: pulses counted by the LP'),
         e.text('location_1', ea.ALL).withDescription('Meter 1 location'),
         e.text('location_2', ea.ALL).withDescription('Meter 2 location'),
     ],
@@ -433,13 +356,11 @@ const definition = {
         for (const ep of [ep1, ep2]) {
             await ep.read(VEDGA_CLUSTER, vedgaCore).catch(() => {});
             await ep.read(VEDGA_CLUSTER, [ATTR.channelStatus]).catch(() => {});
-            await ep.read(VEDGA_CLUSTER, [ATTR.rippleMbar, ATTR.ripplePct, ATTR.rippleInfo]).catch(() => {});
         }
-        /* EP1-only attributes: board variant, exact battery voltage, the
-         * device-wide status, and the experimental ripple config. */
+        /* EP1-only attributes: board variant, exact battery voltage, and the
+         * device-wide status. */
         await ep1.read(VEDGA_CLUSTER, [ATTR.boardType, ATTR.batteryMv]).catch(() => {});
         await ep1.read(VEDGA_CLUSTER, [ATTR.deviceStatus]).catch(() => {});
-        await ep1.read(VEDGA_CLUSTER, [ATTR.rippleWindowMs, ATTR.rippleThresholdMbar, ATTR.rippleForce]).catch(() => {});
 
         // Sensor clusters (0x0403 / 0x0402): initial values, 0x8000 = absent.
         await ep1.read('msPressureMeasurement', ['measuredValue']).catch(() => {});

@@ -37,23 +37,13 @@ const ATTR = {
     tempSetPoint: 0x0009,
     channelStatus: 0x000a,
     deviceStatus: 0x000b,
-    rippleWindowMs: 0x0100,
-    rippleThresholdMbar: 0x0101,
-    rippleForce: 0x0102,
-    rippleMbar: 0x0103,
-    ripplePct: 0x0104,
-    rippleInfo: 0x0105,
-    reedEdges: 0x0106,
-    reedUnstable: 0x0107,
-    reedPulse: 0x0108,
 };
 /* Attributes the firmware registers as write-only actions. */
 const WRITE_ONLY = ['leakAck', 'setCurrentVolumeMl', 'pressureSetPointMbar', 'tempSetPoint'];
 /* Attributes that only exist on EP1. */
-const EP1_ONLY = ['boardType', 'batteryMv', 'deviceStatus',
-    'rippleWindowMs', 'rippleThresholdMbar', 'rippleForce'];
+const EP1_ONLY = ['boardType', 'batteryMv', 'deviceStatus'];
 /* Reported by the device (send_attr_report), not read in configure. */
-const REPORT_ONLY = ['reedEdges', 'reedUnstable', 'reedPulse'];
+const REPORT_ONLY = [];
 
 function fromZigbee(cluster) {
     const entry = definition.fromZigbee.find((c) => c.cluster === cluster);
@@ -88,8 +78,8 @@ test('endpoint map keeps the _1/_2 suffix routing', () => {
     assert.deepEqual(definition.endpoint({}), {default: 1, '1': 1, '2': 2});
 });
 
-test('converter version is v18 (1 impulse per 10 litres)', () => {
-    assert.equal(definition.version, '18');
+test('converter version is v19 (ripple experiment removed)', () => {
+    assert.equal(definition.version, '19');
 });
 
 test('custom-cluster fromZigbee matches the decimal cluster name', () => {
@@ -146,31 +136,11 @@ test('per-endpoint attributes are published for both meters', () => {
 
 test('channel status is split into number and derived binaries', () => {
     assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x01}),
-        {channel_status_1: 1, sensor_present_1: true, sensor_error_1: false, counter_noisy_1: false,
-         ripple_anomaly_1: false});
+        {channel_status_1: 1, sensor_present_1: true, sensor_error_1: false, counter_noisy_1: false});
     assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x02}),
-        {channel_status_1: 2, sensor_present_1: false, sensor_error_1: true, counter_noisy_1: false,
-         ripple_anomaly_1: false});
+        {channel_status_1: 2, sensor_present_1: false, sensor_error_1: true, counter_noisy_1: false});
     assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x0f}, 2),
-        {channel_status_2: 15, sensor_present_2: true, sensor_error_2: true, counter_noisy_2: true,
-         ripple_anomaly_2: false});
-    assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x10}),
-        {channel_status_1: 16, sensor_present_1: false, sensor_error_1: false, counter_noisy_1: false,
-         ripple_anomaly_1: true});
-});
-
-test('ripple attributes are decoded per endpoint', () => {
-    assert.deepEqual(convert('64512', {[ATTR.rippleMbar]: 0xffff}),
-        {ripple_mbar_1: null});
-    assert.deepEqual(convert('64512', {[ATTR.rippleMbar]: 242, [ATTR.ripplePct]: 3954}, 2),
-        {ripple_mbar_2: 242, ripple_pct_2: 39.54});
-    assert.deepEqual(convert('64512', {[ATTR.rippleInfo]: 0x0511}),
-        {ripple_samples_1: 17, ripple_crossings_1: 5});
-});
-
-test('reed diagnostics are decoded per endpoint', () => {
-    assert.deepEqual(convert('64512', {[ATTR.reedEdges]: 150, [ATTR.reedUnstable]: 80, [ATTR.reedPulse]: 9}, 2),
-        {reed_edges_2: 150, reed_unstable_2: 80, reed_pulse_2: 9});
+        {channel_status_2: 15, sensor_present_2: true, sensor_error_2: true, counter_noisy_2: true});
 });
 
 test('pulse weight (mlPerPulse) is exposed as litres per pulse', () => {
@@ -242,18 +212,6 @@ test('temp_cal is converted to 0.01 C units (INT16)', async () => {
     assert.deepEqual(calls[1].attrs[ATTR.tempSetPoint], {value: -525, type: Zcl.DataType.INT16});
 });
 
-test('ripple config writes use the documented types and clamps', async () => {
-    const {calls, entity} = fakeWriter();
-    await toZigbee('ripple_window').convertSet(entity, 'ripple_window', 20, {});
-    await toZigbee('ripple_window').convertSet(entity, 'ripple_window', 9000, {});
-    await toZigbee('ripple_threshold').convertSet(entity, 'ripple_threshold', 100, {});
-    await toZigbee('ripple_force').convertSet(entity, 'ripple_force', true, {});
-    assert.equal(calls[0].attrs[ATTR.rippleWindowMs].value, 50);
-    assert.equal(calls[1].attrs[ATTR.rippleWindowMs].value, 5000);
-    assert.deepEqual(calls[2].attrs[ATTR.rippleThresholdMbar], {value: 100, type: Zcl.DataType.UINT16});
-    assert.deepEqual(calls[3].attrs[ATTR.rippleForce], {value: 1, type: Zcl.DataType.UINT8});
-});
-
 test('leak_ack write stays UINT16', async () => {
     const {calls, entity} = fakeWriter();
     await toZigbee('leak_ack').convertSet(entity, 'leak_ack_1', 'ack', {});
@@ -279,6 +237,21 @@ test('removed v15 properties are gone from exposes and toZigbee keys', () => {
     }
     for (const key of ['base', 'leak_after_hours', 'pressure_zero_raw', 'pressure_ref_raw',
         'pressure_ref_mbar', 'temp_offset', 'temp_scale']) {
+        assert.ok(!definition.toZigbee.some((t) => t.key.includes(key)), `${key} is not writable`);
+    }
+});
+
+test('removed v19 properties (task 22 ripple experiment) are gone', () => {
+    const gone = ['ripple_window', 'ripple_threshold', 'ripple_force',
+        'ripple_mbar_1', 'ripple_mbar_2', 'ripple_pct_1', 'ripple_pct_2',
+        'ripple_samples_1', 'ripple_samples_2', 'ripple_crossings_1', 'ripple_crossings_2',
+        'ripple_anomaly_1', 'ripple_anomaly_2',
+        'reed_edges_1', 'reed_edges_2', 'reed_unstable_1', 'reed_unstable_2',
+        'reed_pulse_1', 'reed_pulse_2'];
+    for (const prop of gone) {
+        assert.ok(!definition.exposes.some((e) => e.property === prop), `${prop} is not exposed`);
+    }
+    for (const key of ['ripple_window', 'ripple_threshold', 'ripple_force']) {
         assert.ok(!definition.toZigbee.some((t) => t.key.includes(key)), `${key} is not writable`);
     }
 });
@@ -344,9 +317,9 @@ test('configure splits the custom-cluster reads (ZCL frame overflow)', async () 
     await definition.configure(device, coordinator, console);
 
     const custom = calls.filter((c) => c.kind === 'read' && c.cluster === VEDGA_CLUSTER);
-    /* Per endpoint: core + channelStatus + ripple outputs; EP1 additionally
-     * board/battery, the device status and the ripple config. */
-    assert.equal(custom.length, 9);
+    /* Per endpoint: core + channelStatus; EP1 additionally board/battery and
+     * the device status. */
+    assert.equal(custom.length, 6);
     for (const group of custom) {
         assert.ok(group.attrs.length <= 8, `group of ${group.attrs.length} attributes`);
     }

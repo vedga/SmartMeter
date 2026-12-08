@@ -40,14 +40,12 @@ static const char *TAG = "pressure";
 
 /* Command: start a conversion; the status byte's bit5 is "busy". */
 #define SENSOR_CMD_CONVERT   0xAC
-/* Get_Raw (0xA0..0xA7): a single raw ADC measurement with no auto-zero. The
- * low 3 bits select the OSR (like Get_Cal_S), so 0xA7 = OSR 1x is the fastest
- * and noisiest — what the ripple burst wants. The absolute pressure still
- * comes from the 0xAC read, so the missing auto-zero (a fixed offset) is
- * irrelevant: the ripple is the range of detrended residuals, which is
- * offset-independent. The raw frame carries a 24-bit pressure; the temperature
- * bytes are not meaningful here. */
-#define SENSOR_CMD_RAW       0xA7
+/* Get_Cal_S (0xB7): the same auto-zeroed measurement as 0xAC but with the
+ * command-defined OSR (pressure 1x, the fastest). The OTP-OSR 0xAC takes
+ * ~200 ms; 0xB7 drops it to ~4 ms, so the ripple burst can sample fast enough
+ * for the 15..150 Hz pulsation band (the fixed ~8 ms "no-read" window after
+ * each command caps the rate at ~80 Hz — see AGENTS.md task 22). */
+#define SENSOR_CMD_FAST      0xB7
 #define SENSOR_BUSY_BIT      0x20
 
 /* Default mapping from the manufacturer's example for the 0..1 MPa (10 bar)
@@ -636,48 +634,30 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
 {
     const int64_t deadline = esp_timer_get_time() + (int64_t)s_rip_window_ms * 1000;
     uint16_t n = 0;
-    uint8_t  step = 0; /* 0 = ok, 1 = 0xAC tx, 2 = busy, 3 = frame read */
-    uint8_t  first_status = 0;
-    bool     have_status  = false;
+    uint8_t  step = 0; /* 0 = ok, 1 = cmd tx, 2 = busy poll, 3 = frame read */
     const uint8_t idx = (uint8_t)(s - s_sensors);
 
     ESP_LOGI(TAG, "%s burst: window=%u ms", s->name, s_rip_window_ms);
     while (esp_timer_get_time() < deadline && n < RIPPLE_MAX_SAMPLES) {
-        uint8_t cmd = SENSOR_CMD_RAW;
+        uint8_t cmd = SENSOR_CMD_FAST;
         esp_err_t err = i2c_master_transmit(s->dev, &cmd, 1, 50);
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "%s burst: 0xAC tx failed at n=%u: %s", s->name, n, esp_err_to_name(err));
+            ESP_LOGW(TAG, "%s burst: cmd tx failed at n=%u: %s", s->name, n, esp_err_to_name(err));
             step = 1;
             goto fail;
         }
-        /* The sensor answers no read for ~8 ms after the convert command
-         * (datasheet, the same pause the single read takes). This is NOT
-         * waiting for the conversion - that is caught by the busy poll below.
-         * Polling immediately NACKs and used to abort the whole burst. */
-        vTaskDelay(pdMS_TO_TICKS(8));
+        /* Poll the BUSY bit immediately (no fixed pause): retry on NACK (the
+         * ~8 ms "no-read" window right after the command) and on BUSY (the
+         * conversion) until bit5 clears. */
         const int64_t conv_deadline = esp_timer_get_time() + 1000000;
         bool ready = false;
         while (esp_timer_get_time() < conv_deadline) {
             uint8_t status = 0;
             err = i2c_master_receive(s->dev, &status, 1, 50);
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "%s burst: busy poll failed at n=%u: %s", s->name, n, esp_err_to_name(err));
-                step = 2;
-                goto fail;
-            }
-            if (!have_status) {
-                first_status = status; /* the very first busy-poll byte */
-                have_status  = true;
-            }
-            if ((status & SENSOR_BUSY_BIT) == 0) {
+            if (err == ESP_OK && (status & SENSOR_BUSY_BIT) == 0) {
                 ready = true;
                 break;
             }
-            /* The conversion is ~190 ms (full auto-zeroed cycle); polling
-             * back-to-back would flood the bus (~500 reads) for nothing. Match
-             * sensor_read's proven 10 ms cadence — the sample rate is already
-             * dominated by the conversion time, so this costs nothing. */
-            vTaskDelay(pdMS_TO_TICKS(10));
         }
         if (!ready) {
             ESP_LOGW(TAG, "%s ripple burst: BUSY stuck, aborted at %u samples", s->name, n);
@@ -697,16 +677,11 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
 
 fail:
     ESP_LOGI(TAG, "%s burst done: n=%u step=%u", s->name, n, step);
-    /* Diagnostic (z2m, no USB): on failure encode step + n into RippleInfo so
-     * ripple_crossings = step and ripple_samples = n are visible in the state:
-     *   1 = 0xAC tx NACK, 2 = busy poll, 3 = frame read, 0 = too few samples. */
+    /* On failure encode step + n into RippleInfo (ripple_crossings = step,
+     * ripple_samples = n): 1 = cmd tx NACK, 2 = busy poll, 3 = frame read,
+     * 0 = too few samples. */
     if (step != 0 || n < RIPPLE_MIN_SAMPLES) {
         s_rip_info[idx] = (uint16_t)(((uint16_t)step << 8) | (uint16_t)(n & 0xFF));
-        /* Diagnostic (z2m, no USB): mirror the FIRST busy-poll status byte
-         * (0x24 = busy, 0x04 = ready, 0x00 = zero) into ripple_mbar so we can
-         * see whether the LP-I2C poll actually waits for the conversion or
-         * reads "ready" immediately (stale samples). */
-        s_rip_mbar[idx] = first_status;
     }
     return ripple_process(s_burst_raw, n, s_scratch_y, s_scratch_r,
                           s->cal.zero_raw, s->cal.ref_raw, s->cal.ref_mbar,
@@ -719,9 +694,8 @@ static void publish_burst(sensor_t *s, const ripple_result_t *r)
 {
     const uint8_t idx = (uint8_t)(s - s_sensors);
 
-    /* Get_Raw has no auto-zero, so the sample mean is offset; the 0xAC read
-     * stays authoritative for pressure/temperature. Publish only the ripple
-     * range + shape and the ChannelStatus anomaly bit. */
+    /* Publish only the ripple range + shape and the ChannelStatus anomaly bit;
+     * the 0xAC read stays authoritative for pressure/temperature. */
     s_rip_mbar[idx] = r->ripple_mbar;
     s_rip_pct[idx]  = r->ripple_pct;
     s_rip_info[idx] = (uint16_t)(((uint16_t)r->crossings << 8) | (uint16_t)(r->samples & 0xFF));
