@@ -629,6 +629,8 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
     const int64_t deadline = esp_timer_get_time() + (int64_t)s_rip_window_ms * 1000;
     uint16_t n = 0;
     uint8_t  step = 0; /* 0 = ok, 1 = 0xAC tx, 2 = busy, 3 = frame read */
+    uint8_t  first_status = 0;
+    bool     have_status  = false;
     const uint8_t idx = (uint8_t)(s - s_sensors);
 
     ESP_LOGI(TAG, "%s burst: window=%u ms", s->name, s_rip_window_ms);
@@ -654,6 +656,10 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
                 ESP_LOGW(TAG, "%s burst: busy poll failed at n=%u: %s", s->name, n, esp_err_to_name(err));
                 step = 2;
                 goto fail;
+            }
+            if (!have_status) {
+                first_status = status; /* the very first busy-poll byte */
+                have_status  = true;
             }
             if ((status & SENSOR_BUSY_BIT) == 0) {
                 ready = true;
@@ -689,9 +695,11 @@ fail:
      *   1 = 0xAC tx NACK, 2 = busy poll, 3 = frame read, 0 = too few samples. */
     if (step != 0 || n < RIPPLE_MIN_SAMPLES) {
         s_rip_info[idx] = (uint16_t)(((uint16_t)step << 8) | (uint16_t)(n & 0xFF));
-        /* Diagnostic: report the actual window (ms) via the mbar mirror, so a
-         * zero window is visible in z2m (ripple_mbar = window). */
-        s_rip_mbar[idx] = s_rip_window_ms;
+        /* Diagnostic (z2m, no USB): mirror the FIRST busy-poll status byte
+         * (0x24 = busy, 0x04 = ready, 0x00 = zero) into ripple_mbar so we can
+         * see whether the LP-I2C poll actually waits for the conversion or
+         * reads "ready" immediately (stale samples). */
+        s_rip_mbar[idx] = first_status;
     }
     return ripple_process(s_burst_raw, n, s_scratch_y, s_scratch_r,
                           s->cal.zero_raw, s->cal.ref_raw, s->cal.ref_mbar,
