@@ -75,8 +75,13 @@
 
 /* Pressure ripple experiment (task 22, debug builds): default burst window
  * and anomaly threshold. Threshold is absolute (mbar) — the % is diagnostic;
- * tune it to ~5-10x the measured noise floor (E2'). */
-#define PRESS_RIPPLE_WINDOW_MS  200
+ * tune it to ~5-10x the measured noise floor (E2').
+ *
+ * Window: the JHM1200 0xAC command runs a full auto-zeroed measurement
+ * (AZBM+BM+AZTM+TM) that takes ~190 ms, so the ripple sample rate is ~5/s.
+ * The original 200 ms default fits only 1 sample (< RIPPLE_MIN_SAMPLES=8);
+ * 2000 ms yields ~10 samples, the minimum viable burst. */
+#define PRESS_RIPPLE_WINDOW_MS  2000
 #define PRESS_RIPPLE_MIN_MBAR   30
 
 /* Reed contact diagnostics: a bounce series longer than this many level

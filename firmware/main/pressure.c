@@ -651,6 +651,11 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
                 ready = true;
                 break;
             }
+            /* The conversion is ~190 ms (full auto-zeroed cycle); polling
+             * back-to-back would flood the bus (~500 reads) for nothing. Match
+             * sensor_read's proven 10 ms cadence — the sample rate is already
+             * dominated by the conversion time, so this costs nothing. */
+            vTaskDelay(pdMS_TO_TICKS(10));
         }
         if (!ready) {
             ESP_LOGW(TAG, "%s ripple burst: BUSY stuck, aborted at %u samples", s->name, n);
