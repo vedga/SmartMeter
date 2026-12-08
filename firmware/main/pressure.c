@@ -40,6 +40,12 @@ static const char *TAG = "pressure";
 
 /* Command: start a conversion; the status byte's bit5 is "busy". */
 #define SENSOR_CMD_CONVERT   0xAC
+/* Get_Cal_S (0xB7): same measurement as 0xAC but with the command-defined OSR
+ * (temperature 4x, pressure 1x per the datasheet). Pressure OSR 1x drops the
+ * conversion from ~210 ms to ~2 ms — the ripple burst needs a sample rate well
+ * above the 15..150 Hz pulsation band, which the OTP-OSR 0xAC (~5 Hz) cannot
+ * provide. Noisier, but the ripple math only needs the range. */
+#define SENSOR_CMD_CONVERT_FAST 0xB7
 #define SENSOR_BUSY_BIT      0x20
 
 /* Default mapping from the manufacturer's example for the 0..1 MPa (10 bar)
@@ -635,7 +641,7 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
 
     ESP_LOGI(TAG, "%s burst: window=%u ms", s->name, s_rip_window_ms);
     while (esp_timer_get_time() < deadline && n < RIPPLE_MAX_SAMPLES) {
-        uint8_t cmd = SENSOR_CMD_CONVERT;
+        uint8_t cmd = SENSOR_CMD_CONVERT_FAST;
         esp_err_t err = i2c_master_transmit(s->dev, &cmd, 1, 50);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "%s burst: 0xAC tx failed at n=%u: %s", s->name, n, esp_err_to_name(err));
