@@ -1,5 +1,6 @@
 /*
- * Water meter: two reed-switch channels (GPIO0 / GPIO1), one litre per pulse.
+ * Water meter: two reed-switch channels (GPIO0 / GPIO1); the pulse weight is
+ * configured in millilitres per pulse (default 10 litres per pulse).
  *
  * Division of labour:
  *   - The LP core (components/lpc_core) counts pulses: it wakes on the reed
@@ -68,7 +69,7 @@ typedef struct {
                                   /* pulses come from the LP core).         */
     uint32_t    pulse_count;      /* Confirmed pulses, persisted in NVS.    */
     uint64_t    base_ml;          /* Initial reading in ml (z2m-writeable). */
-    uint16_t    pulses_per_liter;
+    uint32_t    ml_per_pulse;     /* Millilitres per pulse (10 l/pulse = 10000). */
     uint16_t    leak_after_min;   /* Flow duration that latches the leak flag. */
     uint16_t    flow_window_s;    /* Instantaneous-demand averaging window.    */
     bool        dirty;            /* Counters/settings changed since the last persist. */
@@ -87,14 +88,14 @@ static meter_state_t s_meters[METER_COUNT] = {
     {
         .ep               = VEDGA_EP_METER1,
         .gpio             = VEDGA_GPIO_METER1,
-        .pulses_per_liter = VEDGA_PULSES_PER_LITER_DEFAULT,
+        .ml_per_pulse     = VEDGA_ML_PER_PULSE_DEFAULT,
         .leak_after_min   = VEDGA_LEAK_AFTER_MINUTES_DEFAULT,
         .flow_window_s    = VEDGA_FLOW_WINDOW_S_DEFAULT,
     },
     {
         .ep               = VEDGA_EP_METER2,
         .gpio             = VEDGA_GPIO_METER2,
-        .pulses_per_liter = VEDGA_PULSES_PER_LITER_DEFAULT,
+        .ml_per_pulse     = VEDGA_ML_PER_PULSE_DEFAULT,
         .leak_after_min   = VEDGA_LEAK_AFTER_MINUTES_DEFAULT,
         .flow_window_s    = VEDGA_FLOW_WINDOW_S_DEFAULT,
     },
@@ -108,7 +109,7 @@ static SemaphoreHandle_t s_lock;
 /**
  * Compute the total registered volume in millilitres.
  *
- * total_ml = base_ml + pulse_count * 1000 / pulses_per_liter
+ * total_ml = base_ml + pulse_count * ml_per_pulse
  *
  * @param[in] m Channel state (read-only, must hold the current counters).
  * @return Total volume in ml; base_ml is the operator-entered initial
@@ -117,9 +118,7 @@ static SemaphoreHandle_t s_lock;
 static inline uint64_t meter_calc_total_ml(const meter_state_t *m)
 {
     uint64_t ml = m->base_ml;
-    if (m->pulses_per_liter) {
-        ml += (uint64_t)m->pulse_count * 1000ULL / m->pulses_per_liter;
-    }
+    ml += (uint64_t)m->pulse_count * m->ml_per_pulse;
     return ml;
 }
 
@@ -167,9 +166,9 @@ uint64_t meter_total_ml(uint8_t index)
     return index < METER_COUNT ? meter_calc_total_ml(&s_meters[index]) : 0;
 }
 
-uint16_t meter_pulses_per_liter(uint8_t index)
+uint32_t meter_ml_per_pulse(uint8_t index)
 {
-    return index < METER_COUNT ? s_meters[index].pulses_per_liter : VEDGA_PULSES_PER_LITER_DEFAULT;
+    return index < METER_COUNT ? s_meters[index].ml_per_pulse : VEDGA_ML_PER_PULSE_DEFAULT;
 }
 
 uint16_t meter_leak_after_min(uint8_t index)
@@ -235,8 +234,8 @@ static void meter_persist_locked(void)
         ok = ok && nvs_set_u32(handle, key, m->pulse_count) == ESP_OK;
         snprintf(key, sizeof(key), "m%d_base", i + 1);
         ok = ok && nvs_set_u64(handle, key, m->base_ml) == ESP_OK;
-        snprintf(key, sizeof(key), "m%d_ppl", i + 1);
-        ok = ok && nvs_set_u16(handle, key, m->pulses_per_liter) == ESP_OK;
+        snprintf(key, sizeof(key), "m%d_mlpp", i + 1);
+        ok = ok && nvs_set_u32(handle, key, m->ml_per_pulse) == ESP_OK;
         snprintf(key, sizeof(key), "m%d_leak", i + 1);
         ok = ok && nvs_set_u16(handle, key, m->leak_after_min) == ESP_OK;
         snprintf(key, sizeof(key), "m%d_win", i + 1);
@@ -270,7 +269,7 @@ static void meter_persist(void)
  * Load counters and settings from NVS into the channel states.
  *
  * Missing keys silently keep the defaults; a nonsensical persisted value
- * (pulses_per_liter == 0 would divide by zero) is replaced by the default.
+ * (ml_per_pulse == 0 would divide by zero) is replaced by the default.
  *
  * Called once from meter_init(), before the Zigbee device is created, so the
  * attribute table is seeded with the restored values.
@@ -291,8 +290,8 @@ static void meter_load(void)
         nvs_get_u32(handle, key, &m->pulse_count);
         snprintf(key, sizeof(key), "m%d_base", i + 1);
         nvs_get_u64(handle, key, &m->base_ml);
-        snprintf(key, sizeof(key), "m%d_ppl", i + 1);
-        nvs_get_u16(handle, key, &m->pulses_per_liter);
+        snprintf(key, sizeof(key), "m%d_mlpp", i + 1);
+        nvs_get_u32(handle, key, &m->ml_per_pulse);
         snprintf(key, sizeof(key), "m%d_leak", i + 1);
         nvs_get_u16(handle, key, &m->leak_after_min);
         snprintf(key, sizeof(key), "m%d_win", i + 1);
@@ -300,8 +299,8 @@ static void meter_load(void)
         snprintf(key, sizeof(key), "m%d_lflag", i + 1);
         nvs_get_u8(handle, key, &lflag);
 
-        if (m->pulses_per_liter == 0) {
-            m->pulses_per_liter = VEDGA_PULSES_PER_LITER_DEFAULT;
+        if (m->ml_per_pulse == 0) {
+            m->ml_per_pulse = VEDGA_ML_PER_PULSE_DEFAULT;
         }
         m->flow_window_s = meter_clamp_window(m->flow_window_s);
         m->leak_latched  = lflag != 0;
@@ -474,7 +473,7 @@ uint32_t meter_flow_lph(uint8_t index)
  * until LeakAck. The timestamps come from the RTC clock, so the latch works
  * across deep sleep.
  */
-void meter_set_demand(uint8_t index, uint32_t lph)
+void meter_set_demand(uint8_t index, uint32_t pph)
 {
     if (index >= METER_COUNT) {
         return;
@@ -482,8 +481,11 @@ void meter_set_demand(uint8_t index, uint32_t lph)
     meter_state_t *m = &s_meters[index];
     const int64_t  now = esp_rtc_get_time_us();
     bool           latched = false;
+    uint32_t       lph     = 0;
 
     if (xSemaphoreTake(s_lock, portMAX_DELAY) == pdTRUE) {
+        /* The flow ring counts pulses; convert to l/h with the pulse weight. */
+        lph         = (uint32_t)((uint64_t)pph * m->ml_per_pulse / 1000u);
         m->flow_lph = lph;
         if (lph > 0) {
             if (m->flow_start_us == 0) {
@@ -577,7 +579,7 @@ esp_err_t meter_init(void)
 /* ------------------------------------------------------------------------- */
 /**
  * Handler for ZCL writes into the custom cluster (0xFC00) that belong to a
- * meter: pulses-per-litre, leak threshold/ack, flow window, base
+ * meter: millilitres-per-pulse, leak threshold/ack, flow window, base
  * volume. Pressure/temperature calibration is forwarded to pressure.c.
  *
  * Context: the Zigbee stack calls this from its own task while it already
@@ -624,10 +626,10 @@ void meter_write_attr_cb(uint8_t ep_id, uint16_t attr_id, void *new_value, uint1
         }
 
         switch (attr_id) {
-        case VEDGA_ATTR_PULSES_PER_LITER: {
-            uint16_t value = *(uint16_t *)new_value;
-            m->pulses_per_liter = value ? value : 1;
-            publish_total       = true;
+        case VEDGA_ATTR_ML_PER_PULSE: {
+            uint32_t value = *(uint32_t *)new_value;
+            m->ml_per_pulse = value ? value : VEDGA_ML_PER_PULSE_DEFAULT;
+            publish_total   = true;
         } break;
 
         case VEDGA_ATTR_LEAK_AFTER_MINUTES: {
@@ -660,9 +662,7 @@ void meter_write_attr_cb(uint8_t ep_id, uint16_t attr_id, void *new_value, uint1
              * already counted) clamps the offset to 0. */
             uint64_t value = 0;
             memcpy(&value, new_value, 6); /* ZCL uint48, little-endian */
-            const uint64_t counted = m->pulses_per_liter
-                ? (uint64_t)m->pulse_count * 1000ULL / m->pulses_per_liter
-                : 0;
+            const uint64_t counted = (uint64_t)m->pulse_count * m->ml_per_pulse;
             m->base_ml    = value > counted ? value - counted : 0;
             publish_total = true;
         } break;
@@ -792,7 +792,7 @@ void meter_erase_nvs(void)
             meter_state_t *m = &s_meters[i];
             m->pulse_count      = 0;
             m->base_ml          = 0;
-            m->pulses_per_liter = VEDGA_PULSES_PER_LITER_DEFAULT;
+            m->ml_per_pulse     = VEDGA_ML_PER_PULSE_DEFAULT;
             m->leak_after_min   = VEDGA_LEAK_AFTER_MINUTES_DEFAULT;
             m->flow_window_s    = VEDGA_FLOW_WINDOW_S_DEFAULT;
             m->leak_latched     = false;

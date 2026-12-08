@@ -52,7 +52,7 @@ void meter_report_ep(uint8_t index);
 /** Accessors used while building the ZCL data model. */
 uint32_t meter_pulse_count(uint8_t index);
 uint64_t meter_total_ml(uint8_t index);
-uint16_t meter_pulses_per_liter(uint8_t index);
+uint32_t meter_ml_per_pulse(uint8_t index);
 uint16_t meter_leak_after_min(uint8_t index);
 uint16_t meter_flow_window_s(uint8_t index);
 uint64_t meter_base_ml(uint8_t index);
@@ -60,7 +60,7 @@ uint8_t  meter_status_bits(uint8_t index);
 
 /**
  * Zigbee write callback for the meter's custom-cluster attributes
- * (pulses-per-litre, leak threshold/ack, flow window, base volume;
+ * (millilitres-per-pulse, leak threshold/ack, flow window, base volume;
  * pressure calibration is forwarded to pressure.c). Runs in the Zigbee task:
  * only mutates state and asks for a persist - it must not publish attributes
  * or touch NVS directly.

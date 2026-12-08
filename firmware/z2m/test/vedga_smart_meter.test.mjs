@@ -26,7 +26,7 @@ const VEDGA_CLUSTER = 0xFC00;
  * VEDGA_ATTR_* enum in main/app_config.h. */
 const ATTR = {
     pulseCount: 0x0000,
-    pulsesPerLiter: 0x0001,
+    mlPerPulse: 0x0001,
     leakAfterMinutes: 0x0002,
     leakAck: 0x0003,
     flowWindowSeconds: 0x0004,
@@ -88,8 +88,8 @@ test('endpoint map keeps the _1/_2 suffix routing', () => {
     assert.deepEqual(definition.endpoint({}), {default: 1, '1': 1, '2': 2});
 });
 
-test('converter version is v16 (attribute IDs renumbered)', () => {
-    assert.equal(definition.version, '16');
+test('converter version is v18 (1 impulse per 10 litres)', () => {
+    assert.equal(definition.version, '18');
 });
 
 test('custom-cluster fromZigbee matches the decimal cluster name', () => {
@@ -112,9 +112,9 @@ test('battery 0xff (ADC disabled) is filtered out', () => {
 });
 
 test('pressure and temperature: invalid 0x8000 becomes null', () => {
-    assert.deepEqual(convert('msPressureMeasurement', {measuredValue: 1234}), {pressure_1: 123.4});
+    assert.deepEqual(convert('msPressureMeasurement', {measuredValue: 1234}), {pressure_1: 123.4, pressure_bar_1: 1.234});
     assert.deepEqual(convert('msTemperatureMeasurement', {measuredValue: 2345}), {temperature_1: 23.45});
-    assert.deepEqual(convert('msPressureMeasurement', {measuredValue: -32768}, 2), {pressure_2: null});
+    assert.deepEqual(convert('msPressureMeasurement', {measuredValue: -32768}, 2), {pressure_2: null, pressure_bar_2: null});
     assert.deepEqual(convert('msTemperatureMeasurement', {measuredValue: -32768}, 2), {temperature_2: null});
 });
 
@@ -146,11 +146,36 @@ test('per-endpoint attributes are published for both meters', () => {
 
 test('channel status is split into number and derived binaries', () => {
     assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x01}),
-        {channel_status_1: 1, sensor_present_1: true, sensor_error_1: false, counter_noisy_1: false});
+        {channel_status_1: 1, sensor_present_1: true, sensor_error_1: false, counter_noisy_1: false,
+         ripple_anomaly_1: false});
     assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x02}),
-        {channel_status_1: 2, sensor_present_1: false, sensor_error_1: true, counter_noisy_1: false});
+        {channel_status_1: 2, sensor_present_1: false, sensor_error_1: true, counter_noisy_1: false,
+         ripple_anomaly_1: false});
     assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x0f}, 2),
-        {channel_status_2: 15, sensor_present_2: true, sensor_error_2: true, counter_noisy_2: true});
+        {channel_status_2: 15, sensor_present_2: true, sensor_error_2: true, counter_noisy_2: true,
+         ripple_anomaly_2: false});
+    assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x10}),
+        {channel_status_1: 16, sensor_present_1: false, sensor_error_1: false, counter_noisy_1: false,
+         ripple_anomaly_1: true});
+});
+
+test('ripple attributes are decoded per endpoint', () => {
+    assert.deepEqual(convert('64512', {[ATTR.rippleMbar]: 0xffff}),
+        {ripple_mbar_1: null});
+    assert.deepEqual(convert('64512', {[ATTR.rippleMbar]: 242, [ATTR.ripplePct]: 3954}, 2),
+        {ripple_mbar_2: 242, ripple_pct_2: 39.54});
+    assert.deepEqual(convert('64512', {[ATTR.rippleInfo]: 0x0511}),
+        {ripple_samples_1: 17, ripple_crossings_1: 5});
+});
+
+test('reed diagnostics are decoded per endpoint', () => {
+    assert.deepEqual(convert('64512', {[ATTR.reedEdges]: 150, [ATTR.reedUnstable]: 80, [ATTR.reedPulse]: 9}, 2),
+        {reed_edges_2: 150, reed_unstable_2: 80, reed_pulse_2: 9});
+});
+
+test('pulse weight (mlPerPulse) is exposed as litres per pulse', () => {
+    assert.deepEqual(convert('64512', {[ATTR.mlPerPulse]: 10000}), {liters_per_pulse_1: 10});
+    assert.deepEqual(convert('64512', {[ATTR.mlPerPulse]: 1000}, 2), {liters_per_pulse_2: 1});
 });
 
 test('fromZigbee survives an empty message (regression: missing data)', () => {
@@ -195,12 +220,18 @@ test('current reading is converted to millilitres (UINT48)', async () => {
     assert.deepEqual(calls[0].attrs[ATTR.setCurrentVolumeMl], {value: 12345000, type: Zcl.DataType.UINT48});
 });
 
-test('pressure_cal: 0 is the zero point, >0 the reference point (mbar)', async () => {
+test('pressure_cal: 0 is the zero point, >0 the reference point (bar → mbar)', async () => {
     const {calls, entity} = fakeWriter();
     await toZigbee('pressure_cal').convertSet(entity, 'pressure_cal_1', 0, {});
-    await toZigbee('pressure_cal').convertSet(entity, 'pressure_cal_2', 4000.6, {});
+    await toZigbee('pressure_cal').convertSet(entity, 'pressure_cal_2', 4.006, {});
     assert.deepEqual(calls[0].attrs[ATTR.pressureSetPointMbar], {value: 0, type: Zcl.DataType.UINT16});
-    assert.deepEqual(calls[1].attrs[ATTR.pressureSetPointMbar], {value: 4001, type: Zcl.DataType.UINT16});
+    assert.deepEqual(calls[1].attrs[ATTR.pressureSetPointMbar], {value: 4006, type: Zcl.DataType.UINT16});
+});
+
+test('liters_per_pulse is written as millilitres (UINT32)', async () => {
+    const {calls, entity} = fakeWriter();
+    await toZigbee('liters_per_pulse').convertSet(entity, 'liters_per_pulse_1', 10, {});
+    assert.deepEqual(calls[0].attrs[ATTR.mlPerPulse], {value: 10000, type: Zcl.DataType.UINT32});
 });
 
 test('temp_cal is converted to 0.01 C units (INT16)', async () => {
@@ -258,6 +289,19 @@ test('new v16 set-point properties are exposed as write-only', () => {
         const exp = definition.exposes.find((e) => e.property === prop);
         assert.ok(exp, `${prop} expose`);
         assert.equal(exp.access, 2, `${prop} is SET-only`); /* ea.SET = 2 */
+    }
+});
+
+test('v18 exposes liters_per_pulse (writable) and pressure_bar (state)', () => {
+    for (const prop of ['liters_per_pulse_1', 'liters_per_pulse_2']) {
+        const exp = definition.exposes.find((e) => e.property === prop);
+        assert.ok(exp, `${prop} expose`);
+        assert.equal(exp.access, 7, `${prop} is ALL`); /* ea.ALL = STATE|SET|GET = 7 */
+    }
+    for (const prop of ['pressure_bar_1', 'pressure_bar_2']) {
+        const exp = definition.exposes.find((e) => e.property === prop);
+        assert.ok(exp, `${prop} expose`);
+        assert.equal(exp.access, 1, `${prop} is STATE`); /* ea.STATE = 1 */
     }
 });
 

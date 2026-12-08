@@ -30,8 +30,11 @@
 
 /**
  * Debounce window in milliseconds: a level change is confirmed only if the
- * level survives the whole window. Must be shorter than the shortest closed
- * and open interval of the reed (after the bounce measurement).
+ * level survives the whole window. Must be longer than the reed bounce
+ * (measured 0.1-2 ms) and shorter than the shortest closed/open interval of
+ * the reed. The ITELMA WFW2 meters (impulse output "10") close the reed for
+ * ~0.6 s every 10 litres, so 50 ms is a wide margin below the closure and
+ * well above the bounce.
  */
 #define LPC_COUNTER_DEBOUNCE_MS 50
 

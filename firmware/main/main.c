@@ -397,7 +397,7 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     ezb_zcl_cluster_desc_t desc = ezb_zcl_custom_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_SERVER);
 
     uint32_t pulses     = meter_pulse_count(index);
-    uint16_t ppl        = meter_pulses_per_liter(index);
+    uint32_t ml_per_pulse = meter_ml_per_pulse(index);
     uint16_t leak_after = meter_leak_after_min(index);
     uint16_t leak_ack   = 0;
     uint16_t flow_win   = meter_flow_window_s(index);
@@ -429,7 +429,7 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
         const void *value;
     } attrs[] = {
         {VEDGA_ATTR_PULSE_COUNT,        EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &pulses},
-        {VEDGA_ATTR_PULSES_PER_LITER,   EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &ppl},
+        {VEDGA_ATTR_ML_PER_PULSE,       EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &ml_per_pulse},
         {VEDGA_ATTR_LEAK_AFTER_MINUTES, EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &leak_after},
         {VEDGA_ATTR_LEAK_ACK,           EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_WRITE,                                &leak_ack},
         {VEDGA_ATTR_FLOW_WINDOW_S,      EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &flow_win},

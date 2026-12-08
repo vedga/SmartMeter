@@ -28,7 +28,7 @@ const VEDGA_MANUF = 0x1234;
  * never renumber, never reuse; new attributes take the next free ID. */
 const ATTR = {
     pulseCount: 0x0000,
-    pulsesPerLiter: 0x0001,
+    mlPerPulse: 0x0001,
     leakAfterMinutes: 0x0002,
     leakAck: 0x0003,
     flowWindowSeconds: 0x0004,
@@ -125,7 +125,12 @@ const fzVedgaPressure = {
     convert: (model, msg, publish, options, meta) => {
         if (msg.data.measuredValue === undefined) return {};
         const raw = Number(msg.data.measuredValue);
-        return {[`pressure_${msg.endpoint.ID}`]: raw === -32768 ? null : Math.round(raw) / 10};
+        const kpa = raw === -32768 ? null : Math.round(raw) / 10;
+        const bar = raw === -32768 ? null : Math.round(raw) / 1000;
+        return {
+            [`pressure_${msg.endpoint.ID}`]: kpa,
+            [`pressure_bar_${msg.endpoint.ID}`]: bar,
+        };
     },
 };
 
@@ -166,9 +171,35 @@ const fzVedgaCustom = {
             result[`sensor_present_${ep}`] = (st & 0x01) !== 0;
             result[`sensor_error_${ep}`] = (st & 0x06) !== 0;
             result[`counter_noisy_${ep}`] = (st & 0x08) !== 0;
+            result[`ripple_anomaly_${ep}`] = (st & 0x10) !== 0;
+        }
+        if (data[ATTR.rippleMbar] !== undefined) {
+            const v = Number(data[ATTR.rippleMbar]);
+            result[`ripple_mbar_${ep}`] = v === 0xffff ? null : v;
+        }
+        if (data[ATTR.ripplePct] !== undefined) {
+            const v = Number(data[ATTR.ripplePct]);
+            result[`ripple_pct_${ep}`] = v === 0xffff ? null : v / 100;
+        }
+        if (data[ATTR.rippleInfo] !== undefined) {
+            const v = Number(data[ATTR.rippleInfo]);
+            result[`ripple_samples_${ep}`] = v & 0xff;
+            result[`ripple_crossings_${ep}`] = (v >> 8) & 0xff;
+        }
+        if (data[ATTR.reedEdges] !== undefined) {
+            result[`reed_edges_${ep}`] = Number(data[ATTR.reedEdges]);
+        }
+        if (data[ATTR.reedUnstable] !== undefined) {
+            result[`reed_unstable_${ep}`] = Number(data[ATTR.reedUnstable]);
+        }
+        if (data[ATTR.reedPulse] !== undefined) {
+            result[`reed_pulse_${ep}`] = Number(data[ATTR.reedPulse]);
         }
         if (data[ATTR.pulseCount] !== undefined) {
             result[`pulses_${ep}`] = Number(data[ATTR.pulseCount]);
+        }
+        if (data[ATTR.mlPerPulse] !== undefined) {
+            result[`liters_per_pulse_${ep}`] = Number(data[ATTR.mlPerPulse]) / 1000;
         }
         if (data[ATTR.leakAfterMinutes] !== undefined) {
             result[`leak_after_minutes_${ep}`] = Number(data[ATTR.leakAfterMinutes]);
@@ -186,11 +217,15 @@ const tzVedgaCustom = {
     // at the next sample (~1 s in the service window) as the calibration
     // point. No raw values cross the air.
     key: ['leak_after_minutes', 'flow_window', 'current', 'leak_ack',
-          'pressure_cal', 'temp_cal'],
+          'pressure_cal', 'temp_cal', 'ripple_window', 'ripple_threshold', 'ripple_force',
+          'liters_per_pulse'],
     convertSet: async (entity, key, value, meta) => {
         if (key.startsWith('leak_after_minutes')) {
             const minutes = Math.max(0, Math.round(Number(value)));
             await writeCustom(entity, ATTR.leakAfterMinutes, minutes, Zcl.DataType.UINT16);
+        } else if (key.startsWith('liters_per_pulse')) {
+            const ml = Math.max(1, Math.round(Number(value) * 1000));
+            await writeCustom(entity, ATTR.mlPerPulse, ml, Zcl.DataType.UINT32);
         } else if (key.startsWith('flow_window')) {
             const seconds = Math.max(10, Math.min(3600, Math.round(Number(value))));
             await writeCustom(entity, ATTR.flowWindowSeconds, seconds, Zcl.DataType.UINT16);
@@ -255,8 +290,15 @@ const definition = {
      * v16: task 20 — attribute IDs renumbered AND FROZEN; set-point
      *       calibration (current/pressure_cal/temp_cal) replaces the raw
      *       calibration attributes; leak threshold in minutes; ChannelStatus
-     *       / DeviceStatus replace SensorStatus/LpRestarts. */
-    version: '16',
+     *       / DeviceStatus replace SensorStatus/LpRestarts.
+     * v17: task 22 experiment — pressure-ripple burst (ripple_mbar/pct/
+     *       samples/crossings/anomaly) + ripple_window/threshold/force,
+     *       temporary attributes 0x0100-0x0105 (debug builds).
+     * v18: 1 impulse per 10 litres — PulsesPerLiter (uint16) replaced by
+     *       MillilitersPerPulse (uint32, 0x0001, default 10000), exposed as
+     *       liters_per_pulse; volume to 4 decimals; pressure_bar + pressure_cal
+     *       in bar. */
+    version: '18',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -266,14 +308,16 @@ const definition = {
     exposes: [
         e.battery(),
         e.voltage(),
-        e.numeric('water_1', ea.STATE).withUnit('m³').withValueStep(0.001).withDescription('Meter 1 total volume'),
-        e.numeric('water_2', ea.STATE).withUnit('m³').withValueStep(0.001).withDescription('Meter 2 total volume'),
+        e.numeric('water_1', ea.STATE).withUnit('m³').withValueStep(0.0001).withDescription('Meter 1 total volume'),
+        e.numeric('water_2', ea.STATE).withUnit('m³').withValueStep(0.0001).withDescription('Meter 2 total volume'),
         e.numeric('flow_1', ea.STATE).withUnit('L/h').withDescription('Meter 1 instantaneous flow'),
         e.numeric('pressure_1', ea.STATE).withUnit('kPa').withDescription('Cold water pressure (sensor EP1)'),
         e.numeric('temperature_1', ea.STATE).withUnit('°C').withDescription('Cold water temperature (sensor EP1)'),
         e.numeric('pressure_2', ea.STATE).withUnit('kPa').withDescription('Hot water pressure (sensor EP2)'),
         e.numeric('temperature_2', ea.STATE).withUnit('°C').withDescription('Hot water temperature (sensor EP2)'),
         e.numeric('flow_2', ea.STATE).withUnit('L/h').withDescription('Meter 2 instantaneous flow'),
+        e.numeric('pressure_bar_1', ea.STATE).withUnit('bar').withValueStep(0.001).withDescription('Cold water pressure (sensor EP1)'),
+        e.numeric('pressure_bar_2', ea.STATE).withUnit('bar').withValueStep(0.001).withDescription('Hot water pressure (sensor EP2)'),
         e.binary('leak_1', ea.STATE, true, false).withDescription('Meter 1 continuous-flow (leak) alarm'),
         e.binary('leak_2', ea.STATE, true, false).withDescription('Meter 2 continuous-flow (leak) alarm'),
         e.numeric('leak_after_minutes_1', ea.ALL).withUnit('min').withValueMin(0).withValueMax(65535).withValueStep(1)
@@ -282,14 +326,18 @@ const definition = {
             .withDescription('Meter 2: continuous-flow (leak) threshold, 0 = off'),
         e.numeric('flow_window_1', ea.ALL).withUnit('s').withValueMin(10).withValueMax(3600),
         e.numeric('flow_window_2', ea.ALL).withUnit('s').withValueMin(10).withValueMax(3600),
-        e.numeric('current_1', ea.SET).withUnit('m³').withValueStep(0.001)
+        e.numeric('liters_per_pulse_1', ea.ALL).withUnit('L').withValueMin(0.1).withValueMax(1000).withValueStep(0.1)
+            .withDescription('Meter 1: pulse weight, litres per impulse (10 = 1 impulse per 10 l)'),
+        e.numeric('liters_per_pulse_2', ea.ALL).withUnit('L').withValueMin(0.1).withValueMax(1000).withValueStep(0.1)
+            .withDescription('Meter 2: pulse weight, litres per impulse (10 = 1 impulse per 10 l)'),
+        e.numeric('current_1', ea.SET).withUnit('m³').withValueStep(0.0001)
             .withDescription('Meter 1: enter the reading on the dial to sync'),
-        e.numeric('current_2', ea.SET).withUnit('m³').withValueStep(0.001)
+        e.numeric('current_2', ea.SET).withUnit('m³').withValueStep(0.0001)
             .withDescription('Meter 2: enter the reading on the dial to sync'),
-        e.numeric('pressure_cal_1', ea.SET).withUnit('mbar').withValueMin(0)
-            .withDescription('Sensor 1: the pressure is now X mbar (0 → zero point; service window)'),
-        e.numeric('pressure_cal_2', ea.SET).withUnit('mbar').withValueMin(0)
-            .withDescription('Sensor 2: the pressure is now X mbar (0 → zero point; service window)'),
+        e.numeric('pressure_cal_1', ea.SET).withUnit('bar').withValueMin(0).withValueStep(0.001)
+            .withDescription('Sensor 1: the pressure is now X bar (0 → zero point; service window)'),
+        e.numeric('pressure_cal_2', ea.SET).withUnit('bar').withValueMin(0).withValueStep(0.001)
+            .withDescription('Sensor 2: the pressure is now X bar (0 → zero point; service window)'),
         e.numeric('temp_cal_1', ea.SET).withUnit('°C')
             .withDescription('Sensor 1: the temperature is now X (service window)'),
         e.numeric('temp_cal_2', ea.SET).withUnit('°C')
@@ -380,16 +428,18 @@ const definition = {
         // The custom-cluster read must be split: one Read Attributes with all
         // 15 attributes overflows a single ZCL frame (~80 bytes) and the whole
         // response is lost (values stay N/A in the frontend).
-        const vedgaCore = [ATTR.pulseCount, ATTR.pulsesPerLiter, ATTR.leakAfterMinutes, ATTR.flowWindowSeconds];
+        const vedgaCore = [ATTR.pulseCount, ATTR.mlPerPulse, ATTR.leakAfterMinutes, ATTR.flowWindowSeconds];
 
         for (const ep of [ep1, ep2]) {
             await ep.read(VEDGA_CLUSTER, vedgaCore).catch(() => {});
             await ep.read(VEDGA_CLUSTER, [ATTR.channelStatus]).catch(() => {});
+            await ep.read(VEDGA_CLUSTER, [ATTR.rippleMbar, ATTR.ripplePct, ATTR.rippleInfo]).catch(() => {});
         }
         /* EP1-only attributes: board variant, exact battery voltage, the
-         * device-wide status. */
+         * device-wide status, and the experimental ripple config. */
         await ep1.read(VEDGA_CLUSTER, [ATTR.boardType, ATTR.batteryMv]).catch(() => {});
         await ep1.read(VEDGA_CLUSTER, [ATTR.deviceStatus]).catch(() => {});
+        await ep1.read(VEDGA_CLUSTER, [ATTR.rippleWindowMs, ATTR.rippleThresholdMbar, ATTR.rippleForce]).catch(() => {});
 
         // Sensor clusters (0x0403 / 0x0402): initial values, 0x8000 = absent.
         await ep1.read('msPressureMeasurement', ['measuredValue']).catch(() => {});

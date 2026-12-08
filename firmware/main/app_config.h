@@ -108,7 +108,7 @@
 
 enum {
     VEDGA_ATTR_PULSE_COUNT        = 0x0000, /* uint32, read + report */
-    VEDGA_ATTR_PULSES_PER_LITER   = 0x0001, /* uint16, read/write + persist */
+    VEDGA_ATTR_ML_PER_PULSE       = 0x0001, /* uint32, read/write + persist (ml per pulse; 10000 = 10 l/pulse) */
     VEDGA_ATTR_LEAK_AFTER_MINUTES = 0x0002, /* uint16, read/write + persist, 0 = off; default 120 min */
     VEDGA_ATTR_LEAK_ACK           = 0x0003, /* uint16, write action: clears the leak latch */
     VEDGA_ATTR_FLOW_WINDOW_S      = 0x0004, /* uint16, read/write + persist, 10..3600 s */
@@ -145,7 +145,11 @@ enum {
  * Pins VEDGA_GPIO_METER1/METER2 and VEDGA_GPIO_BUTTON come from the board
  * headers in main/boards/. */
 
-#define VEDGA_PULSES_PER_LITER_DEFAULT 1
+/* Volume per pulse, millilitres. The object meters (ITELMA WFW2, impulse
+ * output "10") give 1 pulse per 10 litres (10000 ml); a "1 l/pulse" meter
+ * would be 1000. The mechanical dial is finer, but the reed pulses every
+ * 10 l to save contact life. */
+#define VEDGA_ML_PER_PULSE_DEFAULT 10000
 
 /* Leak detector: continuous flow longer than this many minutes sets Status bit0.
  * 0 disables the detector. Stored per meter and configurable from z2m. */
