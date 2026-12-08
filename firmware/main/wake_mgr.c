@@ -32,6 +32,10 @@
 
 #include "lpc_config.h"
 
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+#include "driver/usb_serial_jtag.h"
+#endif
+
 static const char *TAG = "wake";
 
 /** Let the radio finish the report transactions before the domain dies.
@@ -358,6 +362,19 @@ static bool service_window_due(void)
     return wake_core_service_active(&s_state, now_rtc());
 }
 
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+/** Debug keep-alive: any byte on the USB console extends the service window,
+ *  so the operator can keep it open while analysing logs. Debug builds only —
+ *  the release build has no USB console. */
+static void service_keepalive_poll(void)
+{
+    uint8_t b;
+    if (usb_serial_jtag_read_bytes(&b, 1, 0) > 0) {
+        wake_core_service_open(&s_state, now_rtc(), WAKE_SERVICE_WINDOW_S);
+    }
+}
+#endif
+
 /**
  * Service window (task 20): stay awake with a fast poll while the window is
  * open; re-read the sensors about once a second and report every change, so
@@ -379,6 +396,9 @@ static void service_window_run(void)
     battery_measure_now();
 
     while (service_window_due()) {
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+        service_keepalive_poll();
+#endif
         /* Drain the counter at the hold cadence so no litre is lost. */
         for (int i = 0; i < 10 && wake_core_service_active(&s_state, now_rtc()); i++) {
             uint32_t delta[2];
