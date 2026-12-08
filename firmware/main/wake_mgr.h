@@ -22,14 +22,6 @@ extern "C" {
 /** Run one deep-sleep cycle; never returns (ends in deep sleep). */
 void wake_mgr_run(void);
 
-/** Open (or extend) the 5-minute service window (task 20): the current cycle
- *  stays awake with a fast poll, the sensors are re-read ~once a second and
- *  every change is reported immediately, so z2m commands and calibration
- *  entries land while the operator watches. Called from the control task
- *  (a short BOOT press); a press during deep sleep cannot wake the device
- *  (GPIO9 is not an LP pad) - it lands in the already-running cycle. */
-void wake_mgr_service_open(void);
-
 /** True while a factory reset is in flight (implemented in main.c next to
  *  app_zigbee_start_deep): the cycle must not sleep in the middle of it. */
 bool app_factory_reset_in_flight(void);

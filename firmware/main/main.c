@@ -77,7 +77,7 @@ static const char *TAG = "app";
 /* Button / device control                                                   */
 /* ------------------------------------------------------------------------- */
 typedef enum {
-    CTRL_SERVICE, /* open the service window (never in the Zigbee cb) */
+    CTRL_FORCE_REPORT, /* BOOT short press: measure + report (never in the Zigbee cb) */
     CTRL_NET_RESET,
     CTRL_FACTORY_RESET,
     CTRL_SAVE_LOCATION, /* persist LocationDescription (never in the Zigbee cb) */
@@ -214,6 +214,18 @@ static void do_net_reset(void)
     net_mgr_reset_network();
 }
 
+/** BOOT short press: measure + report the current state, without opening the
+ *  service window (that is reserved for RESET / power-on). */
+static void do_force_report(void)
+{
+    pressure_collect_now();
+    pressure_report_ep(0);
+    pressure_report_ep(1);
+    esp_zigbee_lock_acquire(portMAX_DELAY);
+    meter_force_report();
+    esp_zigbee_lock_release();
+}
+
 static void do_factory_reset(void)
 {
     /* The wake cycle holds while the flag is set (stay_awake_if_needed), so
@@ -257,9 +269,9 @@ static void button_event_handler(button_event_t event)
     ctrl_cmd_t cmd;
     switch (event) {
     case BUTTON_EVENT_SHORT_PRESS:
-        ESP_LOGI(TAG, "button: service window");
+        ESP_LOGI(TAG, "button: force report");
         status_led_pulse(0, 48, 48, 100); /* cyan activity pulse */
-        cmd = CTRL_SERVICE;
+        cmd = CTRL_FORCE_REPORT;
         break;
     case BUTTON_EVENT_NETWORK_RESET:
         ESP_LOGI(TAG, "button: network reset");
@@ -285,8 +297,8 @@ static void control_task(void *arg)
     for (;;) {
         if (xQueueReceive(s_ctrl_queue, &cmd, portMAX_DELAY) == pdTRUE) {
             switch (cmd) {
-            case CTRL_SERVICE:
-                wake_mgr_service_open();
+            case CTRL_FORCE_REPORT:
+                do_force_report();
                 break;
             case CTRL_NET_RESET:
                 do_net_reset();

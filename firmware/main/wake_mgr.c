@@ -407,12 +407,6 @@ static void service_window_run(void)
     set_poll_fast(false);
 }
 
-void wake_mgr_service_open(void)
-{
-    /* Control-task context: only raise the flag (see the note above). */
-    s_svc_requested = true;
-}
-
 /** Enter deep sleep; never returns. */
 static void sleep_now(uint32_t sleep_ms)
 {
@@ -455,6 +449,14 @@ void wake_mgr_run(void)
     const bool cold = (reason != ESP_RST_DEEPSLEEP) || !wake_core_state_ok(&s_state);
     if (cold) {
         wake_core_reset(&s_state);
+    }
+
+    /* The service window opens only on an external action: power-on or the
+     * RESET button (both report ESP_RST_POWERON on the C6). A BOOT short
+     * press is a force report, not a window, and the deep-sleep wakes (LP
+     * pulse / LP timer / LPC watchdog) must never open it. */
+    if (reason == ESP_RST_POWERON) {
+        s_svc_requested = true;
     }
     wake_core_flow_configure(&s_state, WAKE_PERIOD_S);
     net_mgr_init();
