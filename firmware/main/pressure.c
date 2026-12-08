@@ -40,12 +40,12 @@ static const char *TAG = "pressure";
 
 /* Command: start a conversion; the status byte's bit5 is "busy". */
 #define SENSOR_CMD_CONVERT   0xAC
-/* Get_Cal_S (0xB7): same measurement as 0xAC but with the command-defined OSR
- * (temperature 4x, pressure 1x per the datasheet). Pressure OSR 1x drops the
- * conversion from ~210 ms to ~2 ms — the ripple burst needs a sample rate well
- * above the 15..150 Hz pulsation band, which the OTP-OSR 0xAC (~5 Hz) cannot
- * provide. Noisier, but the ripple math only needs the range. */
-#define SENSOR_CMD_CONVERT_FAST 0xB7
+/* Get_Raw (0xA0): a single raw ADC measurement with no auto-zero — the fastest
+ * option for the ripple burst. The absolute pressure still comes from the 0xAC
+ * read, so the missing auto-zero (a fixed offset) is irrelevant: the ripple is
+ * the range of detrended residuals, which is offset-independent. The raw frame
+ * carries a 24-bit pressure; the temperature bytes are not meaningful here. */
+#define SENSOR_CMD_RAW       0xA0
 #define SENSOR_BUSY_BIT      0x20
 
 /* Default mapping from the manufacturer's example for the 0..1 MPa (10 bar)
@@ -641,7 +641,7 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
 
     ESP_LOGI(TAG, "%s burst: window=%u ms", s->name, s_rip_window_ms);
     while (esp_timer_get_time() < deadline && n < RIPPLE_MAX_SAMPLES) {
-        uint8_t cmd = SENSOR_CMD_CONVERT_FAST;
+        uint8_t cmd = SENSOR_CMD_RAW;
         esp_err_t err = i2c_master_transmit(s->dev, &cmd, 1, 50);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "%s burst: 0xAC tx failed at n=%u: %s", s->name, n, esp_err_to_name(err));
@@ -690,7 +690,6 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
             goto fail;
         }
         s_burst_raw[n] = ((int32_t)buf[1] << 16) | ((int32_t)buf[2] << 8) | (int32_t)buf[3];
-        s->raw_t = (uint16_t)(((uint16_t)buf[4] << 8) | (uint16_t)buf[5]);
         n++;
     }
 
@@ -717,21 +716,16 @@ fail:
 static void publish_burst(sensor_t *s, const ripple_result_t *r)
 {
     const uint8_t idx = (uint8_t)(s - s_sensors);
-    s->raw_p = r->mean_raw;
-    const int16_t mbar  = raw_to_pressure_mbar(s);
-    const int16_t temp  = temp_from_raw(s);
-    snapshot_update(s, true);
 
+    /* Get_Raw has no auto-zero, so the sample mean is offset; the 0xAC read
+     * stays authoritative for pressure/temperature. Publish only the ripple
+     * range + shape and the ChannelStatus anomaly bit. */
     s_rip_mbar[idx] = r->ripple_mbar;
     s_rip_pct[idx]  = r->ripple_pct;
     s_rip_info[idx] = (uint16_t)(((uint16_t)r->crossings << 8) | (uint16_t)(r->samples & 0xFF));
     const uint8_t ch_status = channel_status_of(s);
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
-                 EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, &mbar);
-    publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
-                 EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &temp);
     publish_custom(s->ep, VEDGA_ATTR_CHANNEL_STATUS, &ch_status);
     publish_custom(s->ep, VEDGA_ATTR_RIPPLE_MBAR, &s_rip_mbar[idx]);
     publish_custom(s->ep, VEDGA_ATTR_RIPPLE_PCT, &s_rip_pct[idx]);
