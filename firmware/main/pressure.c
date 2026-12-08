@@ -621,9 +621,12 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
     const int64_t deadline = esp_timer_get_time() + (int64_t)s_rip_window_ms * 1000;
     uint16_t n = 0;
 
+    ESP_LOGI(TAG, "%s burst: window=%u ms", s->name, s_rip_window_ms);
     while (esp_timer_get_time() < deadline && n < RIPPLE_MAX_SAMPLES) {
         uint8_t cmd = SENSOR_CMD_CONVERT;
-        if (i2c_master_transmit(s->dev, &cmd, 1, 50) != ESP_OK) {
+        esp_err_t err = i2c_master_transmit(s->dev, &cmd, 1, 50);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "%s burst: 0xAC tx failed at n=%u: %s", s->name, n, esp_err_to_name(err));
             return false; /* NACK: sensor gone mid-burst */
         }
         /* The sensor answers no read for ~8 ms after the convert command
@@ -635,7 +638,9 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
         bool ready = false;
         while (esp_timer_get_time() < conv_deadline) {
             uint8_t status = 0;
-            if (i2c_master_receive(s->dev, &status, 1, 50) != ESP_OK) {
+            err = i2c_master_receive(s->dev, &status, 1, 50);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "%s burst: busy poll failed at n=%u: %s", s->name, n, esp_err_to_name(err));
                 return false;
             }
             if ((status & SENSOR_BUSY_BIT) == 0) {
@@ -648,7 +653,9 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
             return false;
         }
         uint8_t buf[6] = {0};
-        if (i2c_master_receive(s->dev, buf, sizeof(buf), 50) != ESP_OK) {
+        err = i2c_master_receive(s->dev, buf, sizeof(buf), 50);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "%s burst: frame read failed at n=%u: %s", s->name, n, esp_err_to_name(err));
             return false;
         }
         s_burst_raw[n] = ((int32_t)buf[1] << 16) | ((int32_t)buf[2] << 8) | (int32_t)buf[3];
@@ -656,6 +663,7 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
         n++;
     }
 
+    ESP_LOGI(TAG, "%s burst done: n=%u samples", s->name, n);
     return ripple_process(s_burst_raw, n, s_scratch_y, s_scratch_r,
                           s->cal.zero_raw, s->cal.ref_raw, s->cal.ref_mbar,
                           s_rip_threshold, out);
