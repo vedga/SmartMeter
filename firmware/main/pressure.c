@@ -838,25 +838,24 @@ static uint32_t probe_one(sensor_t *s, const probe_cmd_t *pc)
     if (i2c_master_transmit(s->dev, cmd, pc->len, 50) != ESP_OK) {
         return 0xFFFFFFFF;
     }
-    vTaskDelay(pdMS_TO_TICKS(8));  /* the no-read window after the command */
-
+    /* Poll immediately (no fixed pause): retry on NACK (the "no-read" window
+     * right after the command) and on BUSY (the conversion) until bit5 clears.
+     * The elapsed time is the no-read window + the conversion time. */
     const int64_t t0 = esp_timer_get_time();
     bool ready = false;
     while (esp_timer_get_time() - t0 < 1000000) {  /* 1 s guard */
         uint8_t poll_status = 0;
-        if (i2c_master_receive(s->dev, &poll_status, 1, 50) != ESP_OK) {
-            return 0xFFFFFFFF;
-        }
-        if ((poll_status & SENSOR_BUSY_BIT) == 0) {
+        if (i2c_master_receive(s->dev, &poll_status, 1, 50) == ESP_OK &&
+            (poll_status & SENSOR_BUSY_BIT) == 0) {
             ready = true;
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(2));
+        /* NACK (no-read window) or BUSY (converting): poll again right away. */
     }
     const uint16_t time_ms = (uint16_t)((esp_timer_get_time() - t0) / 1000);
 
     if (!ready) {
-        return 0xFFFFFFFF;  /* BUSY stuck */
+        return 0xFFFFFFFF;  /* no ACK within 1 s (bus stuck / sensor gone) */
     }
 
     uint8_t buf[6] = { 0 };
