@@ -450,14 +450,6 @@ void wake_mgr_run(void)
     if (cold) {
         wake_core_reset(&s_state);
     }
-
-    /* The service window opens only on an external action: power-on or the
-     * RESET button (both report ESP_RST_POWERON on the C6). A BOOT short
-     * press is a force report, not a window, and the deep-sleep wakes (LP
-     * pulse / LP timer / LPC watchdog) must never open it. */
-    if (reason == ESP_RST_POWERON) {
-        s_svc_requested = true;
-    }
     wake_core_flow_configure(&s_state, WAKE_PERIOD_S);
     net_mgr_init();
 
@@ -530,6 +522,10 @@ void wake_mgr_run(void)
              * device - forget the shadow so this cycle reports everything. */
             wake_core_invalidate(&s_state);
             fresh_join = true;
+            /* First join (factory-new or rejected->rejoin) opens the service
+             * window so the operator can configure/calibrate right away. A
+             * rejoin after RESET/power-on/OTA does NOT open it. */
+            s_svc_requested = true;
         }
     } else {
         status_led_set_mode(LED_MODE_OFF);
