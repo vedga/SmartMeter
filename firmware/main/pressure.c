@@ -676,6 +676,9 @@ fail:
      *   1 = 0xAC tx NACK, 2 = busy poll, 3 = frame read, 0 = too few samples. */
     if (step != 0 || n < RIPPLE_MIN_SAMPLES) {
         s_rip_info[idx] = (uint16_t)(((uint16_t)step << 8) | (uint16_t)(n & 0xFF));
+        /* Diagnostic: report the actual window (ms) via the mbar mirror, so a
+         * zero window is visible in z2m (ripple_mbar = window). */
+        s_rip_mbar[idx] = s_rip_window_ms;
     }
     return ripple_process(s_burst_raw, n, s_scratch_y, s_scratch_r,
                           s->cal.zero_raw, s->cal.ref_raw, s->cal.ref_mbar,
@@ -736,8 +739,13 @@ void pressure_ripple_experiment(void)
 /** Report the experimental test attributes (ripple 0x0103-0x0105 + reed
  *  0x0106-0x0108) on both EPs. Called from the wake cycle AFTER the network is
  *  up, so the reports are delivered and the raw values land in z2m's state
- *  (no USB needed). The ripple values are already published by publish_burst;
- *  the reed counters are refreshed here. */
+ *  (no USB needed).
+ *
+ *  The ripple mirrors must be published here: send_attr_report() reads the
+ *  value from the ZCL attribute table, and publish_burst() only updates that
+ *  table on success. On a failed/skipped burst the RAM mirrors hold the
+ *  diagnostic (step<<8 | n), so publishing them here is what makes the failure
+ *  visible in z2m instead of a stale 0. */
 void pressure_report_diag(void)
 {
     esp_zigbee_lock_acquire(portMAX_DELAY);
@@ -754,6 +762,9 @@ void pressure_report_diag(void)
         send_attr_report(ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_REED_UNSTABLE);
         send_attr_report(ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_REED_PULSE);
 
+        publish_custom(ep, VEDGA_ATTR_RIPPLE_MBAR, &s_rip_mbar[i]);
+        publish_custom(ep, VEDGA_ATTR_RIPPLE_PCT, &s_rip_pct[i]);
+        publish_custom(ep, VEDGA_ATTR_RIPPLE_INFO, &s_rip_info[i]);
         send_attr_report(ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_RIPPLE_MBAR);
         send_attr_report(ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_RIPPLE_PCT);
         send_attr_report(ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_RIPPLE_INFO);
