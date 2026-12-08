@@ -26,6 +26,8 @@ typedef enum {
     LED_MODE_OTA_VERIFY,     /* cyan fast blink — check/apply */
     LED_MODE_OTA_SUCCESS,    /* green solid — about to reboot */
     LED_MODE_OTA_ERROR,      /* red flashes, then back to the previous network mode */
+    LED_MODE_SERVICE,             /* green heartbeat 50 ms/s — service/commissioning
+                                   * window: the device is awake and ready for commands */
     LED_MODE_NET_RESET_ARMED,     /* blue fast blink — network reset armed (button hold) */
     LED_MODE_FACTORY_RESET_ARMED, /* red fast blink — factory reset armed (button hold) */
 } led_mode_t;
@@ -38,6 +40,9 @@ void status_led_set_mode(led_mode_t mode);
 
 /** One-shot activity pulse (e.g. a data report), ignored during OTA modes. */
 void status_led_pulse(uint8_t r, uint8_t g, uint8_t b, uint32_t ms);
+
+/** Current mode (for guarded transitions: do not stomp OTA/steering modes). */
+led_mode_t status_led_mode(void);
 
 /** Mark a received OTA block: @p file_offset is the current download offset.
  *  Resets the stall timer and drives the yellow "data heartbeat". */

@@ -179,6 +179,19 @@ typedef struct {
  */
 wake_factory_plan_t wake_core_factory_reset_plan(bool joined);
 
+/* --- window LED policy (task 21) -------------------------------------------- */
+
+/** LED policy of the service/commissioning windows: while the device is ready
+ *  for commands, a green heartbeat (50 ms per second) marks the window;
+ *  outside the windows the LED is dark (energy). The adapter maps
+ *  WAKE_LED_HEARTBEAT onto the green heartbeat pattern of status_led. */
+typedef enum {
+    WAKE_LED_OFF = 0,
+    WAKE_LED_HEARTBEAT = 1,
+} wake_led_mode_t;
+
+wake_led_mode_t wake_core_window_led(bool service_active, bool commissioning_active);
+
 /* --- service window (task 20) ---------------------------------------------- */
 
 /** Open (or extend) the service window: the cycle keeps the device awake with

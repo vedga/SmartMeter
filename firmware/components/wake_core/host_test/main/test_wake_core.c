@@ -615,6 +615,18 @@ static void test_factory_reset_plan(void)
     TEST_ASSERT_EQUAL_UINT32(0, p.grace_ms);
 }
 
+/* --- window LED policy (task 21) -------------------------------------------- */
+
+static void test_window_led_policy(void)
+{
+    /* Any open window → heartbeat (the device is ready for commands). */
+    TEST_ASSERT_EQUAL(WAKE_LED_HEARTBEAT, wake_core_window_led(true, false));
+    TEST_ASSERT_EQUAL(WAKE_LED_HEARTBEAT, wake_core_window_led(false, true));
+    TEST_ASSERT_EQUAL(WAKE_LED_HEARTBEAT, wake_core_window_led(true, true));
+    /* No window → dark (normal deep-sleep cycles save the battery). */
+    TEST_ASSERT_EQUAL(WAKE_LED_OFF, wake_core_window_led(false, false));
+}
+
 void app_main(void)
 {
     UNITY_BEGIN();
@@ -625,6 +637,7 @@ void app_main(void)
     RUN_TEST(test_device_status_reports_board_group);
     RUN_TEST(test_service_window_open_extend_expire);
     RUN_TEST(test_factory_reset_plan);
+    RUN_TEST(test_window_led_policy);
     RUN_TEST(test_demand_threshold_and_stop);
     RUN_TEST(test_status_change_reports);
     RUN_TEST(test_sensor_thresholds);

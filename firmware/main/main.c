@@ -30,6 +30,11 @@
 
 #include "esp_zigbee.h"
 #include "ezbee/core.h"
+
+#if defined(CONFIG_VEDGA_BOARD_SUPERMINI) && VEDGA_CONSOLE_USB == 0 && \
+    defined(CONFIG_IDF_TARGET_ESP32C6)
+#include "hal/usb_serial_jtag_ll.h"
+#endif
 #include "ezbee/zha.h"
 #include "ezbee/zcl/cluster/custom.h"
 #include "ezbee/zcl/cluster/metering_desc.h"
@@ -884,8 +889,28 @@ static void led_test_task(void *arg)
 }
 #endif
 
+#if defined(CONFIG_VEDGA_BOARD_SUPERMINI) && VEDGA_CONSOLE_USB == 0 && \
+    defined(CONFIG_IDF_TARGET_ESP32C6)
+/** Release build of the Super Mini: power down the USB Serial/JTAG PHY pad.
+ *  The ROM leaves the pad enabled at boot even when the console is off, and an
+ *  enabled pad keeps the CDC download-mode trap alive (any host asserting
+ *  DTR/RTS on the port drops the chip into download mode) and draws power in
+ *  every awake window. Boot-mode flashing is unaffected — the ROM re-enables
+ *  USB itself when it enters download mode. (Task 21; bench experiment E1
+ *  verifies the board disappears from lsusb.) */
+static void usb_release_power_down(void)
+{
+    usb_serial_jtag_ll_phy_enable_pad(false);
+}
+#endif
+
 void app_main(void)
 {
+#if defined(CONFIG_VEDGA_BOARD_SUPERMINI) && VEDGA_CONSOLE_USB == 0 && \
+    defined(CONFIG_IDF_TARGET_ESP32C6)
+    usb_release_power_down();
+#endif
+
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());

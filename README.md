@@ -127,6 +127,18 @@ idf.py -p /dev/ttyACM0 flash
    device stays awake, re-reads the sensors every second and reports every
    change immediately, so z2m commands are guaranteed to arrive.
 
+## Build variants (0.18.0)
+
+`tools/build.sh <devkitc1|supermini> build` builds the **release** image. On
+the Super Mini the release turns the native USB Serial/JTAG console off (field
+safety: a host opening the CDC port resets the chip into download mode; power)
+— flash it via OTA or boot mode (hold BOOT, tap RESET, release BOOT). The
+**debug** build restores the USB console and the logs:
+
+```bash
+VEDGA_DEBUG=1 ./tools/build.sh supermini openocd-flash   # debug: live flashing
+```
+
 ## OTA update
 
 1. Bump `VEDGA_FW_VERSION` and `VEDGA_OTA_FILE_VERSION` in

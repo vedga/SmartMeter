@@ -1,0 +1,5 @@
+# DevKitC DEBUG build (VEDGA_DEBUG=1 or VEDGA_SELFTEST=1): the UART console
+# and logs are free on this board (CH343 bridge) — add the LP test hooks.
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_LOG_MAXIMUM_LEVEL_VERBOSE=y
+CONFIG_LPC_TEST_HOOKS=y

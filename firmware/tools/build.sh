@@ -6,21 +6,27 @@
 # devkitc1 and supermini never overwrite each other's configuration.
 #
 # VEDGA_SELFTEST=1 builds the bench self-test variant (build-<board>-selftest).
+# VEDGA_DEBUG=1 builds the debug variant (build-<board>-debug): the USB
+# console, logs and test hooks the release build turns off (field safety and
+# power). The self-test implies the debug settings (it prints a verdict).
 #
 #   ./tools/build.sh <devkitc1|supermini> [idf.py action...]
 #
 # Examples:
-#   ./tools/build.sh supermini build
+#   ./tools/build.sh supermini build                      # release
+#   VEDGA_DEBUG=1 ./tools/build.sh supermini openocd-flash  # debug, live attach
 #   ./tools/build.sh devkitc1 flash            # esptool (USB-UART bridge)
-#   ./tools/build.sh supermini openocd-flash   # native USB JTAG, no boot mode needed
-#   ./tools/build.sh supermini build flash monitor
+#   ./tools/build.sh supermini openocd-flash   # release: only until the first
+#                                              # reboot of a release build —
+#                                              # afterwards use boot mode or OTA
 #   VEDGA_SELFTEST=1 ./tools/build.sh devkitc1 build flash   # bench self-test
 #
 # Flashing notes:
 #   - devkitc1: flash/monitor via the CH343 bridge (/dev/ttyACM0).
-#   - supermini: 'flash' uses the native USB Serial/JTAG (enter download mode
-#     with BOOT+RESET first if the port is busy); 'openocd-flash' works any
-#     time via the USB JTAG interface.
+#   - supermini release: the USB Serial/JTAG is off — flash via OTA, or enter
+#     download mode (hold BOOT, tap RESET, release BOOT) and run
+#     ./tools/build.sh supermini flash (esptool, --before no_reset).
+#   - supermini debug: 'openocd-flash' works any time via the USB JTAG.
 #
 set -euo pipefail
 
@@ -53,6 +59,15 @@ BUILD_DIR="build-${BOARD}"
 if [ "${VEDGA_SELFTEST:-0}" = "1" ]; then
     DEFAULTS="${DEFAULTS};sdkconfig.defaults.deepsleep_selftest"
     BUILD_DIR="build-${BOARD}-selftest"
+fi
+
+# Debug build: the per-board debug fragment restores what the release build
+# turns off (USB console / logs on the Super Mini) and enables the test hooks.
+# The self-test needs the same settings, so it implies the debug fragment.
+DEBUG_FRAGMENT="sdkconfig.defaults.${BOARD}_debug"
+if [ -f "${DEBUG_FRAGMENT}" ] && { [ "${VEDGA_DEBUG:-0}" = "1" ] || [ "${VEDGA_SELFTEST:-0}" = "1" ]; }; then
+    DEFAULTS="${DEFAULTS};${DEBUG_FRAGMENT}"
+    [ "${VEDGA_SELFTEST:-0}" = "1" ] || BUILD_DIR="build-${BOARD}-debug"
 fi
 
 # A fresh build directory has no target configured (it would default to
@@ -90,7 +105,16 @@ PY
         -c "program_esp ${BIN} ${APP_OFF} verify reset exit"
 fi
 
+# The Super Mini is flashed from download mode (release build: the app USB
+# is off; debug: live attach uses openocd instead) — a plain esptool reset
+# sequence there is pointless and can wedge the port.
+EXTRA_ARGS=""
+if [ "$BOARD" = "supermini" ]; then
+    EXTRA_ARGS="-D ESPTOOLPY_BEFORE=no_reset"
+fi
+
 exec idf.py -B "$BUILD_DIR" \
     -D "SDKCONFIG=${BUILD_DIR}/sdkconfig" \
     -D "SDKCONFIG_DEFAULTS=${DEFAULTS}" \
+    ${EXTRA_ARGS} \
     "$@"

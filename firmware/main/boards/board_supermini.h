@@ -44,4 +44,12 @@
 
 /* 1 = the only console is the native USB Serial/JTAG (no UART bridge);
  * 0 = UART0 via a USB-UART bridge. */
+/* Console follows the build variant: the debug build (VEDGA_DEBUG=1) uses
+ * the native USB Serial/JTAG; the release build has no console and powers
+ * the USB pad down (field safety: an enabled pad keeps the CDC download-mode
+ * trap alive). */
+#if defined(CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG) && CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
 #define VEDGA_CONSOLE_USB 1
+#else
+#define VEDGA_CONSOLE_USB 0
+#endif

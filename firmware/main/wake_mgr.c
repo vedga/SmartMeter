@@ -372,6 +372,9 @@ static void service_window_run(void)
 
     ESP_LOGI(TAG, "service window: %lld s left",
              (long long)((s_state.svc_until_us - now_rtc()) / 1000000));
+    if (wake_core_window_led(true, false) == WAKE_LED_HEARTBEAT) {
+        status_led_set_mode(LED_MODE_SERVICE);
+    }
     set_poll_fast(true);
     battery_measure_now();
 
@@ -394,6 +397,10 @@ static void service_window_run(void)
     }
 
     ESP_LOGI(TAG, "service window closed");
+    /* Guarded: an OTA download opened during the window owns the LED now. */
+    if (status_led_mode() == LED_MODE_SERVICE) {
+        status_led_set_mode(LED_MODE_OFF);
+    }
     set_poll_fast(false);
 }
 
@@ -512,8 +519,15 @@ void wake_mgr_run(void)
 
     if (net == WAKE_NET_JOINED) {
         /* Let the stack exchange the key and poll the parent; after a fresh
-         * join stay awake long enough for z2m's interview and configure. */
+         * join stay awake long enough for z2m's interview and configure. The
+         * green heartbeat marks the windows in which commands are received. */
+        if (fresh_join) {
+            status_led_set_mode(LED_MODE_SERVICE);
+        }
         settle_with_polls(fresh_join ? WAKE_COMMISSION_SETTLE_MS : WAKE_NET_SETTLE_MS);
+        if (fresh_join && status_led_mode() == LED_MODE_SERVICE) {
+            status_led_set_mode(LED_MODE_OFF);
+        }
 
         /* Ask the coordinator for a newer image (throttled inside ota.c): the
          * server cannot push an Image Notify to a sleeping device, so the

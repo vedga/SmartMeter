@@ -325,6 +325,13 @@ wake_factory_plan_t wake_core_factory_reset_plan(bool joined)
     return plan;
 }
 
+/* --- window LED policy (task 21) -------------------------------------------- */
+
+wake_led_mode_t wake_core_window_led(bool service_active, bool commissioning_active)
+{
+    return (service_active || commissioning_active) ? WAKE_LED_HEARTBEAT : WAKE_LED_OFF;
+}
+
 /* --- service window (task 20) --------------------------------------------- */
 
 void wake_core_service_open(wake_state_t *st, int64_t now_us, uint32_t window_s)

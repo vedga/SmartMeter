@@ -172,6 +172,12 @@ static led_color_t render_pattern(uint32_t now)
     case LED_MODE_JOINED:
         return (now % 5000) < 50 ? C_GREEN : C_BLACK;
 
+    case LED_MODE_SERVICE:
+        /* The service/commissioning window: green heartbeat once a second —
+         * frequent enough to be caught by a glance, cheap enough for a
+         * 5-minute window (~0.5 mA average only while the window is open). */
+        return (now % 1000) < 50 ? C_GREEN : C_BLACK;
+
     case LED_MODE_OTA_RECEIVING: {
         bool stalled = (now - s_ota_last_activity_ms) > LED_OTA_STALL_MS;
         if (stalled) {
@@ -361,6 +367,11 @@ void status_led_set_mode(led_mode_t mode)
     }
     led_evt_t evt = {.type = LED_EVT_MODE, .mode = mode};
     xQueueSend(s_queue, &evt, 0);
+}
+
+led_mode_t status_led_mode(void)
+{
+    return s_mode;
 }
 
 void status_led_pulse(uint8_t r, uint8_t g, uint8_t b, uint32_t ms)
