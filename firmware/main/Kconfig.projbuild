@@ -75,3 +75,13 @@ config VEDGA_RIPPLE_EXPERIMENT
         range + zero-crossings via ripple_core, exposed through temporary ZCL
         attributes 0x0100-0x0105. Debug-only until the design is frozen; the
         release build carries none of it.
+
+config VEDGA_SENSOR_PROBE
+    bool "Sensor command-grid probe (diagnostic build only)"
+    default n
+    help
+        Task 22 diagnostic: sweep the JHM1200 command grid (Get_Cal_S
+        0xB0..0xB7, Get_Raw 0xA0/0xA7, and 3-byte variants) on both sensors
+        every wakeup, measure each command's conversion time and status byte,
+        and report them through the custom cluster (reed_edges mirror). Keep
+        off for release and debug builds.

@@ -40,12 +40,14 @@ static const char *TAG = "pressure";
 
 /* Command: start a conversion; the status byte's bit5 is "busy". */
 #define SENSOR_CMD_CONVERT   0xAC
-/* Get_Raw (0xA0): a single raw ADC measurement with no auto-zero — the fastest
- * option for the ripple burst. The absolute pressure still comes from the 0xAC
- * read, so the missing auto-zero (a fixed offset) is irrelevant: the ripple is
- * the range of detrended residuals, which is offset-independent. The raw frame
- * carries a 24-bit pressure; the temperature bytes are not meaningful here. */
-#define SENSOR_CMD_RAW       0xA0
+/* Get_Raw (0xA0..0xA7): a single raw ADC measurement with no auto-zero. The
+ * low 3 bits select the OSR (like Get_Cal_S), so 0xA7 = OSR 1x is the fastest
+ * and noisiest — what the ripple burst wants. The absolute pressure still
+ * comes from the 0xAC read, so the missing auto-zero (a fixed offset) is
+ * irrelevant: the ripple is the range of detrended residuals, which is
+ * offset-independent. The raw frame carries a 24-bit pressure; the temperature
+ * bytes are not meaningful here. */
+#define SENSOR_CMD_RAW       0xA7
 #define SENSOR_BUSY_BIT      0x20
 
 /* Default mapping from the manufacturer's example for the 0..1 MPa (10 bar)
@@ -802,6 +804,97 @@ uint16_t *pressure_ripple_info_ptr(uint8_t ch) { return &s_rip_info[ch & 1]; }
 uint32_t *pressure_reed_edges_ptr(uint8_t ch)    { return &s_reed_edges[ch & 1]; }
 uint32_t *pressure_reed_unstable_ptr(uint8_t ch) { return &s_reed_unstable[ch & 1]; }
 uint32_t *pressure_reed_pulse_ptr(uint8_t ch)    { return &s_reed_pulse[ch & 1]; }
+#endif
+
+#if CONFIG_VEDGA_SENSOR_PROBE
+/* --- sensor command-grid probe (task 22 diagnostic) ------------------------
+ * Sweeps the JHM1200 command grid on both sensors and measures, for each
+ * command, the conversion time (busy-poll) and the frame's status byte. The
+ * results are reported through the reed_edges mirror:
+ *   reed_edges_N = (cmd_idx << 24) | (time_ms << 8) | status_byte
+ * where cmd_idx is the index into s_probe_cmds (0..7 = Get_Cal_S 0xB0..0xB7,
+ * 8 = Get_Raw 0xA0, 9 = Get_Raw 0xA7, 10 = 0xB7,0,0, 11 = 0xA7,0,0). */
+
+typedef struct {
+    uint8_t cmd;  /* opcode */
+    uint8_t len;  /* 1 or 3 bytes (3 = opcode + 0x00 0x00) */
+} probe_cmd_t;
+
+static const probe_cmd_t s_probe_cmds[] = {
+    { 0xB0, 1 }, { 0xB1, 1 }, { 0xB2, 1 }, { 0xB3, 1 },
+    { 0xB4, 1 }, { 0xB5, 1 }, { 0xB6, 1 }, { 0xB7, 1 },
+    { 0xA0, 1 }, { 0xA7, 1 },
+    { 0xB7, 3 }, { 0xA7, 3 },
+};
+#define PROBE_CMD_COUNT (sizeof(s_probe_cmds) / sizeof(s_probe_cmds[0]))
+
+/* [sensor][cmd_idx] = (time_ms << 8) | status_byte; 0xFFFFFFFF = error. */
+static uint32_t s_probe_results[2][PROBE_CMD_COUNT];
+
+/* Run one conversion; returns (time_ms << 8) | status_byte, or 0xFFFFFFFF. */
+static uint32_t probe_one(sensor_t *s, const probe_cmd_t *pc)
+{
+    uint8_t cmd[3] = { pc->cmd, 0x00, 0x00 };
+    if (i2c_master_transmit(s->dev, cmd, pc->len, 50) != ESP_OK) {
+        return 0xFFFFFFFF;
+    }
+    vTaskDelay(pdMS_TO_TICKS(8));  /* the no-read window after the command */
+
+    const int64_t t0 = esp_timer_get_time();
+    bool ready = false;
+    while (esp_timer_get_time() - t0 < 1000000) {  /* 1 s guard */
+        uint8_t poll_status = 0;
+        if (i2c_master_receive(s->dev, &poll_status, 1, 50) != ESP_OK) {
+            return 0xFFFFFFFF;
+        }
+        if ((poll_status & SENSOR_BUSY_BIT) == 0) {
+            ready = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    const uint16_t time_ms = (uint16_t)((esp_timer_get_time() - t0) / 1000);
+
+    if (!ready) {
+        return 0xFFFFFFFF;  /* BUSY stuck */
+    }
+
+    uint8_t buf[6] = { 0 };
+    const uint8_t status_byte = (i2c_master_receive(s->dev, buf, sizeof(buf), 50) == ESP_OK)
+                                    ? buf[0] : 0x00;
+    return ((uint32_t)time_ms << 8) | status_byte;
+}
+
+void pressure_probe_sweep(void)
+{
+    for (int s = 0; s < 2; s++) {
+        sensor_t *sensor = &s_sensors[s];
+        if (!sensor->present) {
+            for (int c = 0; c < PROBE_CMD_COUNT; c++) {
+                s_probe_results[s][c] = 0xFFFFFFFF;
+            }
+            continue;
+        }
+        for (int c = 0; c < PROBE_CMD_COUNT; c++) {
+            s_probe_results[s][c] = probe_one(sensor, &s_probe_cmds[c]);
+        }
+    }
+}
+
+void pressure_probe_report(void)
+{
+    for (int s = 0; s < 2; s++) {
+        sensor_t *sensor = &s_sensors[s];
+        for (int c = 0; c < PROBE_CMD_COUNT; c++) {
+            const uint32_t v = ((uint32_t)c << 24) | (s_probe_results[s][c] & 0x00FFFFFF);
+            esp_zigbee_lock_acquire(portMAX_DELAY);
+            publish_custom(sensor->ep, VEDGA_ATTR_REED_EDGES, &v);
+            send_attr_report(sensor->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_REED_EDGES);
+            esp_zigbee_lock_release();
+            vTaskDelay(pdMS_TO_TICKS(15));  /* let the stack send each report */
+        }
+    }
+}
 #endif
 
 const pressure_values_t *pressure_values(uint8_t index)

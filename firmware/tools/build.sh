@@ -70,6 +70,14 @@ if [ -f "${DEBUG_FRAGMENT}" ] && { [ "${VEDGA_DEBUG:-0}" = "1" ] || [ "${VEDGA_S
     [ "${VEDGA_SELFTEST:-0}" = "1" ] || BUILD_DIR="build-${BOARD}-debug"
 fi
 
+# Sensor probe build (task 22 diagnostic): sweep the JHM1200 command grid on
+# both sensors every wakeup. Its fragment carries the debug console settings
+# so openocd-flash keeps working.
+if [ "${VEDGA_SENSOR_PROBE:-0}" = "1" ]; then
+    DEFAULTS="${DEFAULTS};sdkconfig.defaults.${BOARD}_probe"
+    BUILD_DIR="build-${BOARD}-probe"
+fi
+
 # A fresh build directory has no target configured (it would default to
 # esp32): run set-target first so the requested action uses the right chip.
 if [ ! -f "${BUILD_DIR}/CMakeCache.txt" ] && [ "${1}" != "openocd-flash" ]; then

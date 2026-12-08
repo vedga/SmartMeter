@@ -105,6 +105,16 @@ uint32_t *pressure_reed_pulse_ptr(uint8_t ch);    /* mirror: LP-confirmed pulses
 void pressure_report_diag(void);
 #endif
 
+#if CONFIG_VEDGA_SENSOR_PROBE
+/* --- sensor command-grid probe (task 22 diagnostic) ------------------------
+ * Sweeps the JHM1200 command grid on both sensors (Get_Cal_S 0xB0..0xB7,
+ * Get_Raw 0xA0/0xA7, and 3-byte variants), measures each command's conversion
+ * time and status byte. The results are reported through the reed_edges
+ * mirror: reed_edges_N = (cmd_idx << 24) | (time_ms << 8) | status_byte. */
+void pressure_probe_sweep(void);
+void pressure_probe_report(void);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

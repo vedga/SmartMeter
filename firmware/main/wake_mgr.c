@@ -512,7 +512,11 @@ void wake_mgr_run(void)
     }
     pressure_collect_now();
     battery_measure_now();
-#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
+#if CONFIG_VEDGA_SENSOR_PROBE
+    /* Sensor command-grid probe (task 22 diagnostic): sweep the JHM1200
+     * commands while the stack rejoins in its own task. */
+    pressure_probe_sweep();
+#elif CONFIG_VEDGA_RIPPLE_EXPERIMENT
     /* Pressure-ripple burst (task 22): runs while the stack rejoins in its
      * own task; zero added report latency. */
     pressure_ripple_experiment();
@@ -580,7 +584,9 @@ void wake_mgr_run(void)
         bool     full = false;
         uint32_t sent = report_mgr_flush(&s_state, now_rtc(), &full);
         ESP_LOGI(TAG, "report: mask=0x%02lx%s", (unsigned long)sent, full ? " (full)" : "");
-#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
+#if CONFIG_VEDGA_SENSOR_PROBE
+        pressure_probe_report(); /* probe results -> z2m state */
+#elif CONFIG_VEDGA_RIPPLE_EXPERIMENT
         pressure_report_diag(); /* experimental attrs -> z2m state */
 #endif
 
