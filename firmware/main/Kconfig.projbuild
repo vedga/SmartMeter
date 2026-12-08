@@ -65,3 +65,13 @@ menu "Vedga board selection"
             log. Keep off for releases.
 
 endmenu
+
+config VEDGA_RIPPLE_EXPERIMENT
+    bool "Experimental pressure-ripple burst (debug builds only)"
+    default n
+    help
+        Task 22: a short burst of pressure samples (readiness-polled, no fixed
+        waits) is collected over RippleWindowMs and reduced to a robust
+        range + zero-crossings via ripple_core, exposed through temporary ZCL
+        attributes 0x0100-0x0105. Debug-only until the design is frozen; the
+        release build carries none of it.

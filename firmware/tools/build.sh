@@ -79,6 +79,16 @@ if [ ! -f "${BUILD_DIR}/CMakeCache.txt" ] && [ "${1}" != "openocd-flash" ]; then
         set-target esp32c6 >/dev/null
 fi
 
+FLASH_NOTE=""
+case "$BOARD" in
+    supermini)
+        # esptool --after hard_reset over USB Serial/JTAG does NOT reboot the
+        # chip out of download mode (it stays in "wait usb download", USB
+        # permanently visible). Press RESET after flashing to boot the app.
+        FLASH_NOTE="NOTE: press RESET on the board — esptool's hard reset does not leave download mode."
+        ;;
+esac
+
 if [ "$1" = "openocd-flash" ]; then
     BIN="${BUILD_DIR}/vedga_water_meter.bin"
     [ -f "$BIN" ] || { echo "error: $BIN not found — build first" >&2; exit 1; }
@@ -111,6 +121,17 @@ fi
 EXTRA_ARGS=""
 if [ "$BOARD" = "supermini" ]; then
     EXTRA_ARGS="-D ESPTOOLPY_BEFORE=no_reset"
+fi
+
+if [ -n "$FLASH_NOTE" ] && [ "$1" = "flash" ]; then
+    idf.py -B "$BUILD_DIR" \
+        -D "SDKCONFIG=${BUILD_DIR}/sdkconfig" \
+        -D "SDKCONFIG_DEFAULTS=${DEFAULTS}" \
+        ${EXTRA_ARGS} \
+        "$@"
+    echo ""
+    echo "$FLASH_NOTE"
+    exit 0
 fi
 
 exec idf.py -B "$BUILD_DIR" \

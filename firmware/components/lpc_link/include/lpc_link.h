@@ -99,6 +99,12 @@ uint32_t lpc_link_wake_count(void);
  *         program was loaded (contact-quality diagnostics). */
 uint32_t lpc_link_series_max(uint8_t ch);
 
+/** @brief Raw reed edge count / dropped transitions / confirmed pulses per
+ *         channel since the LP program was loaded (diagnostics). */
+uint32_t lpc_link_edges(uint8_t ch);
+uint32_t lpc_link_unstable(uint8_t ch);
+uint32_t lpc_link_pulse(uint8_t ch);
+
 /**
  * @brief Wake a halted LP core ("kick").
  *

@@ -390,6 +390,9 @@ static void service_window_run(void)
             break;
         }
         pressure_collect_now();
+#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
+        pressure_ripple_experiment(); /* live ripple while calibrating */
+#endif
 
         bool full = false;
         const uint32_t sent = report_mgr_flush(&s_state, now_rtc(), &full);
@@ -495,6 +498,20 @@ void wake_mgr_run(void)
     }
     pressure_collect_now();
     battery_measure_now();
+#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
+    /* Pressure-ripple burst (task 22): runs while the stack rejoins in its
+     * own task; zero added report latency. */
+    pressure_ripple_experiment();
+
+    /* Reed diagnostics: raw edges vs dropped (unstable) vs counted pulses —
+     * distinguishes "no signal" (edges=0) from "debounce drops" (edges>0,
+     * pulses=0, unstable>0) on the object. */
+    ESP_LOGI(TAG, "reed: e=%lu/%lu u=%lu/%lu s=%lu/%lu p=%lu/%lu",
+             (unsigned long)lpc_link_edges(0), (unsigned long)lpc_link_edges(1),
+             (unsigned long)lpc_link_unstable(0), (unsigned long)lpc_link_unstable(1),
+             (unsigned long)lpc_link_series_max(0), (unsigned long)lpc_link_series_max(1),
+             (unsigned long)lpc_link_pulse(0), (unsigned long)lpc_link_pulse(1));
+#endif
 
     /* Step 4: network outcome. */
     net_state_t net = net_mgr_wait(WAKE_NET_WAIT_MS);
@@ -545,6 +562,9 @@ void wake_mgr_run(void)
         bool     full = false;
         uint32_t sent = report_mgr_flush(&s_state, now_rtc(), &full);
         ESP_LOGI(TAG, "report: mask=0x%02lx%s", (unsigned long)sent, full ? " (full)" : "");
+#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
+        pressure_report_diag(); /* experimental attrs -> z2m state */
+#endif
 
         /* Step 5: water kept flowing while the device was awake. */
         for (uint32_t iter = 0; iter < WAKE_CYCLE_MAX_LOOP; iter++) {

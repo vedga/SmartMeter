@@ -279,6 +279,24 @@ uint32_t lpc_link_series_max(uint8_t ch)
     return ch < LPC_CHANNEL_COUNT ? SHARED->series_max[ch] : 0;
 }
 
+/** Raw reed edge count of one channel since the LP program was loaded. */
+uint32_t lpc_link_edges(uint8_t ch)
+{
+    return ch < LPC_CHANNEL_COUNT ? SHARED->edges[ch] : 0;
+}
+
+/** Debounce windows that expired with a changed level (dropped transitions). */
+uint32_t lpc_link_unstable(uint8_t ch)
+{
+    return ch < LPC_CHANNEL_COUNT ? SHARED->unstable[ch] : 0;
+}
+
+/** Raw confirmed pulses of one channel since the LP program was loaded. */
+uint32_t lpc_link_pulse(uint8_t ch)
+{
+    return ch < LPC_CHANNEL_COUNT ? SHARED->pulse[ch] : 0;
+}
+
 uint32_t lpc_link_wake_count(void)
 {
     return SHARED->wake_count;

@@ -39,6 +39,17 @@ const ATTR = {
     tempSetPoint: 0x0009,
     channelStatus: 0x000a,
     deviceStatus: 0x000b,
+    /* Experimental range 0x0100-0x01ff (task 22, debug builds): NOT part of
+     * the frozen production IDs; may change or disappear freely. */
+    rippleWindowMs: 0x0100,
+    rippleThresholdMbar: 0x0101,
+    rippleForce: 0x0102,
+    rippleMbar: 0x0103,
+    ripplePct: 0x0104,
+    rippleInfo: 0x0105,
+    reedEdges: 0x0106,
+    reedUnstable: 0x0107,
+    reedPulse: 0x0108,
 };
 
 // Basic cluster HWVersion -> board variant (interview reads genBasic 0-7,
@@ -92,9 +103,9 @@ const fzVedgaMeter = {
         const ep = msg.endpoint.ID;
 
         if (msg.data.currentSummDelivered !== undefined) {
-            // The device reports millilitres; publish m³ with 3 decimals.
+            // The device reports millilitres; publish m³ with 4 decimals.
             const ml = Number(msg.data.currentSummDelivered);
-            result[`water_${ep}`] = Math.round(ml / 1000) / 1000;
+            result[`water_${ep}`] = Math.round(ml / 100) / 10000;
         }
         if (msg.data.instantaneousDemand !== undefined) {
             result[`flow_${ep}`] = Number(msg.data.instantaneousDemand); // L/h
@@ -190,12 +201,20 @@ const tzVedgaCustom = {
         } else if (key.startsWith('leak_ack')) {
             await writeCustom(entity, ATTR.leakAck, 1, Zcl.DataType.UINT16);
         } else if (key.startsWith('pressure_cal')) {
-            // 0 → capture the zero point; >0 → capture the reference point.
-            const mbar = Math.max(0, Math.round(Number(value)));
+            // 0 → capture the zero point; >0 → capture the reference point (bar → mbar).
+            const mbar = Math.max(0, Math.round(Number(value) * 1000));
             await writeCustom(entity, ATTR.pressureSetPointMbar, mbar, Zcl.DataType.UINT16);
         } else if (key.startsWith('temp_cal')) {
             const c01 = Math.round(Number(value) * 100);
             await writeCustom(entity, ATTR.tempSetPoint, c01, Zcl.DataType.INT16);
+        } else if (key.startsWith('ripple_window')) {
+            const ms = Math.max(50, Math.min(5000, Math.round(Number(value))));
+            await writeCustom(entity, ATTR.rippleWindowMs, ms, Zcl.DataType.UINT16);
+        } else if (key.startsWith('ripple_threshold')) {
+            const mbar = Math.max(1, Math.min(30000, Math.round(Number(value))));
+            await writeCustom(entity, ATTR.rippleThresholdMbar, mbar, Zcl.DataType.UINT16);
+        } else if (key.startsWith('ripple_force')) {
+            await writeCustom(entity, ATTR.rippleForce, Number(value) ? 1 : 0, Zcl.DataType.UINT8);
         }
         return {state: {[key]: value}};
     },
@@ -303,6 +322,44 @@ const definition = {
             .withDescription('Device status bits (1 = LP core was restarted)'),
         e.binary('device_lp_restarted', ea.STATE, true, false).withCategory('diagnostic')
             .withDescription('LP core was restarted by the safety net since power-on'),
+        e.numeric('ripple_window', ea.SET).withUnit('ms').withValueMin(50).withValueMax(5000)
+            .withCategory('config').withDescription('Experimental (task 22): ripple burst window'),
+        e.numeric('ripple_threshold', ea.SET).withUnit('mbar').withValueMin(1).withValueMax(30000)
+            .withCategory('config').withDescription('Experimental (task 22): ripple anomaly threshold'),
+        e.binary('ripple_force', ea.SET, true, false).withCategory('config')
+            .withDescription('Experimental (task 22): 1 = measure ripple even without flow'),
+        e.numeric('ripple_mbar_1', ea.STATE).withUnit('mbar').withCategory('diagnostic')
+            .withDescription('Meter 1: pressure ripple range (last measurement)'),
+        e.numeric('ripple_mbar_2', ea.STATE).withUnit('mbar').withCategory('diagnostic')
+            .withDescription('Meter 2: pressure ripple range (last measurement)'),
+        e.numeric('ripple_pct_1', ea.STATE).withUnit('%').withCategory('diagnostic')
+            .withDescription('Meter 1: pressure ripple range, % of mean'),
+        e.numeric('ripple_pct_2', ea.STATE).withUnit('%').withCategory('diagnostic')
+            .withDescription('Meter 2: pressure ripple range, % of mean'),
+        e.numeric('ripple_samples_1', ea.STATE).withCategory('diagnostic')
+            .withDescription('Meter 1: samples collected in the last ripple window'),
+        e.numeric('ripple_samples_2', ea.STATE).withCategory('diagnostic')
+            .withDescription('Meter 2: samples collected in the last ripple window'),
+        e.numeric('ripple_crossings_1', ea.STATE).withCategory('diagnostic')
+            .withDescription('Meter 1: residual sign changes (shape: >=2..3 = saw)'),
+        e.numeric('ripple_crossings_2', ea.STATE).withCategory('diagnostic')
+            .withDescription('Meter 2: residual sign changes (shape: >=2..3 = saw)'),
+        e.binary('ripple_anomaly_1', ea.STATE, true, false).withCategory('diagnostic')
+            .withDescription('Meter 1: pressure pulsation anomaly (last measurement)'),
+        e.binary('ripple_anomaly_2', ea.STATE, true, false).withCategory('diagnostic')
+            .withDescription('Meter 2: pressure pulsation anomaly (last measurement)'),
+        e.numeric('reed_edges_1', ea.STATE).withCategory('diagnostic')
+            .withDescription('Meter 1: raw reed edges (LP)'),
+        e.numeric('reed_edges_2', ea.STATE).withCategory('diagnostic')
+            .withDescription('Meter 2: raw reed edges (LP)'),
+        e.numeric('reed_unstable_1', ea.STATE).withCategory('diagnostic')
+            .withDescription('Meter 1: reed transitions dropped by the debounce'),
+        e.numeric('reed_unstable_2', ea.STATE).withCategory('diagnostic')
+            .withDescription('Meter 2: reed transitions dropped by the debounce'),
+        e.numeric('reed_pulse_1', ea.STATE).withCategory('diagnostic')
+            .withDescription('Meter 1: pulses counted by the LP'),
+        e.numeric('reed_pulse_2', ea.STATE).withCategory('diagnostic')
+            .withDescription('Meter 2: pulses counted by the LP'),
         e.text('location_1', ea.ALL).withDescription('Meter 1 location'),
         e.text('location_2', ea.ALL).withDescription('Meter 2 location'),
     ],

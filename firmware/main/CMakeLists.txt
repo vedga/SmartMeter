@@ -14,7 +14,7 @@ idf_component_register(SRCS "main.c" "meter.c" "battery.c"
                                     # dirs are passed to the LP build.
                                     "../components/lpc_core/include"
                                     "../components/lpc_hal/include"
-                       REQUIRES ulp esp_driver_uart lpc_link wake_core calib_core
+                       REQUIRES ulp esp_driver_uart lpc_link wake_core calib_core ripple_core
                        PRIV_REQUIRES nvs_flash driver esp_timer esp_adc app_update led_strip esp_driver_usb_serial_jtag)
 
 # Build the LP pulse-counter program (pure logic + hardware adapter) and embed
