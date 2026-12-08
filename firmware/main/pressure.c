@@ -350,7 +350,15 @@ static void send_attr_report(uint8_t ep, uint16_t cluster, uint16_t attr)
 #if CONFIG_VEDGA_RIPPLE_EXPERIMENT
 /* Ripple-experiment config: RTC memory — survives deep sleep, resets on
  * power-up (no flash wear, no leftover state). Defaults: always measure
- * (RippleForce=1) so the object test works without reed wiring. */
+ * (RippleForce=1) so the object test works without reed wiring.
+ *
+ * A first-boot/firmware-change marker decides when the defaults apply: the
+ * reset reason is NOT reliable here — an openocd/JTAG reset of a device that
+ * was sitting in deep sleep is reported as ESP_RST_DEEPSLEEP, so the RTC
+ * window would keep its stale value across a reflash. Bump RIPPLE_CFG_MAGIC
+ * whenever the defaults change. */
+#define RIPPLE_CFG_MAGIC 0x52495033u /* "RIP3" */
+RTC_DATA_ATTR static uint32_t s_rip_magic;
 RTC_DATA_ATTR static uint16_t s_rip_window_ms  = PRESS_RIPPLE_WINDOW_MS;
 RTC_DATA_ATTR static uint16_t s_rip_threshold  = PRESS_RIPPLE_MIN_MBAR;
 RTC_DATA_ATTR static uint8_t  s_rip_force      = 1;
@@ -552,15 +560,15 @@ static esp_err_t bus_create(sensor_t *s)
 esp_err_t pressure_init(void)
 {
 #if CONFIG_VEDGA_RIPPLE_EXPERIMENT
-    /* The ripple config lives in RTC memory (survives deep sleep). The RTC
-     * DATA initialisers only run on a true power-on; a JTAG/software reset is
-     * NOT a power-on, so the RTC region keeps stale bytes. Re-apply the
-     * defaults on any reset and keep the user's values across deep-sleep
-     * wakes (no magic marker: the reset reason is the discriminator). */
-    if (esp_reset_reason() != ESP_RST_DEEPSLEEP) {
+    /* Re-apply the ripple defaults on the first boot (or after a firmware
+     * change), and keep the operator's z2m-written values across deep-sleep
+     * wakes. The RTC DATA initialisers only run on a true power-on, so the
+     * marker — not the reset reason — is what detects a fresh/changed image. */
+    if (s_rip_magic != RIPPLE_CFG_MAGIC) {
         s_rip_window_ms = PRESS_RIPPLE_WINDOW_MS;
         s_rip_threshold = PRESS_RIPPLE_MIN_MBAR;
         s_rip_force     = 1;
+        s_rip_magic     = RIPPLE_CFG_MAGIC;
     }
 #endif
 
