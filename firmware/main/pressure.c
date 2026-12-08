@@ -722,6 +722,7 @@ void pressure_ripple_experiment(void)
         memset(&s_rip_res[i], 0, sizeof(s_rip_res[i]));
 
         if (!s->present) {
+            s_rip_info[i] = 0xFF00; /* diagnostic: burst skipped (sensor absent) */
             continue;
         }
         ripple_result_t r;
