@@ -451,14 +451,6 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
         {VEDGA_ATTR_PRESSURE_SET_MBAR,  EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_WRITE,                                &pressure_set_mbar},
         {VEDGA_ATTR_TEMP_SET_POINT,     EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_WRITE,                                &temp_set_point},
         {VEDGA_ATTR_CHANNEL_STATUS,     EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &channel_status},
-#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
-        {VEDGA_ATTR_RIPPLE_MBAR,        EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, pressure_ripple_mbar_ptr(index)},
-        {VEDGA_ATTR_RIPPLE_PCT,         EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, pressure_ripple_pct_ptr(index)},
-        {VEDGA_ATTR_RIPPLE_INFO,        EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, pressure_ripple_info_ptr(index)},
-        {VEDGA_ATTR_REED_EDGES,         EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, pressure_reed_edges_ptr(index)},
-        {VEDGA_ATTR_REED_UNSTABLE,      EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, pressure_reed_unstable_ptr(index)},
-        {VEDGA_ATTR_REED_PULSE,         EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, pressure_reed_pulse_ptr(index)},
-#endif
     };
 
     for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
@@ -479,32 +471,6 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
                                                              EZB_ZCL_ATTR_TYPE_UINT8,
                                                              EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING,
                                                              &device_status);
-        if (err != 0) {
-            ESP_LOGE(TAG, "custom attr 0x%04x add failed: 0x%x (ep%u)", VEDGA_ATTR_DEVICE_STATUS, err, ep_desc);
-        }
-#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
-        err = ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_RIPPLE_WINDOW_MS,
-                                                   EZB_ZCL_ATTR_TYPE_UINT16,
-                                                   EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
-                                                   pressure_ripple_window_ptr());
-        if (err != 0) {
-            ESP_LOGE(TAG, "custom attr 0x%04x add failed: 0x%x (ep%u)", VEDGA_ATTR_RIPPLE_WINDOW_MS, err, ep_desc);
-        }
-        err = ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_RIPPLE_THRESHOLD_MBAR,
-                                                   EZB_ZCL_ATTR_TYPE_UINT16,
-                                                   EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
-                                                   pressure_ripple_threshold_ptr());
-        if (err != 0) {
-            ESP_LOGE(TAG, "custom attr 0x%04x add failed: 0x%x (ep%u)", VEDGA_ATTR_RIPPLE_THRESHOLD_MBAR, err, ep_desc);
-        }
-        err = ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_RIPPLE_FORCE,
-                                                   EZB_ZCL_ATTR_TYPE_UINT8,
-                                                   EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,
-                                                   pressure_ripple_force_ptr());
-        if (err != 0) {
-            ESP_LOGE(TAG, "custom attr 0x%04x add failed: 0x%x (ep%u)", VEDGA_ATTR_RIPPLE_FORCE, err, ep_desc);
-        }
-#endif
         if (err != 0) {
             ESP_LOGE(TAG, "custom attr 0x%04x add failed: 0x%x (ep%u)", VEDGA_ATTR_DEVICE_STATUS, err, ep_desc);
         }

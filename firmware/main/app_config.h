@@ -73,17 +73,6 @@
 #define VEDGA_PRESSURE_PERIOD_S 2
 #endif
 
-/* Pressure ripple experiment (task 22, debug builds): default burst window
- * and anomaly threshold. Threshold is absolute (mbar) — the % is diagnostic;
- * tune it to ~5-10x the measured noise floor (E2').
- *
- * Window: the JHM1200 0xAC command runs a full auto-zeroed measurement
- * (AZBM+BM+AZTM+TM) that takes ~190 ms, so the ripple sample rate is ~5/s.
- * The original 200 ms default fits only 1 sample (< RIPPLE_MIN_SAMPLES=8);
- * 2000 ms yields ~10 samples, the minimum viable burst. */
-#define PRESS_RIPPLE_WINDOW_MS  2000
-#define PRESS_RIPPLE_MIN_MBAR   30
-
 /* Reed contact diagnostics: a bounce series longer than this many level
  * changes (since power-on) sets the "noisy contact" bit of ChannelStatus.
  * A healthy reed gives 1-3 changes per transition; the bench wire gave up
@@ -128,19 +117,6 @@ enum {
     /* Device-wide diagnostics */
     VEDGA_ATTR_DEVICE_STATUS      = 0x000B, /* uint8, read + report (EP1): bit0 LP core was restarted
                                               * by the safety net; 1..7 reserved */
-
-    /* --- experimental range 0x0100..0x01FF (task 22, debug builds) ---------
-     * NOT part of the frozen production IDs (which continue from 0x000C):
-     * these may change or be removed freely until the design is frozen. */
-    VEDGA_ATTR_RIPPLE_WINDOW_MS      = 0x0100, /* uint16, r/w (EP1), RTC: burst window, 50..5000 */
-    VEDGA_ATTR_RIPPLE_THRESHOLD_MBAR = 0x0101, /* uint16, r/w (EP1), RTC: anomaly threshold, mbar */
-    VEDGA_ATTR_RIPPLE_FORCE          = 0x0102, /* uint8, r/w (EP1), RTC: 1 = burst always */
-    VEDGA_ATTR_RIPPLE_MBAR           = 0x0103, /* uint16, read+report (per EP): last ripple, mbar */
-    VEDGA_ATTR_RIPPLE_PCT            = 0x0104, /* uint16, read+report (per EP): last ripple, 0.01 % */
-    VEDGA_ATTR_RIPPLE_INFO           = 0x0105, /* uint16, read+report (per EP): [15:8] crossings, [7:0] samples */
-    VEDGA_ATTR_REED_EDGES            = 0x0106, /* uint32, read+report (per EP): raw reed edges */
-    VEDGA_ATTR_REED_UNSTABLE         = 0x0107, /* uint32, read+report (per EP): transitions the debounce dropped */
-    VEDGA_ATTR_REED_PULSE            = 0x0108, /* uint32, read+report (per EP): pulses counted by the LP */
 };
 
 /* ------------------------------------------------------------------------- */

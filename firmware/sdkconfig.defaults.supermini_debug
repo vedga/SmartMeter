@@ -11,6 +11,3 @@ CONFIG_LOG_MAXIMUM_LEVEL_VERBOSE=y
 CONFIG_ZB_DEBUG_MODE=y
 
 CONFIG_LPC_TEST_HOOKS=y
-
-# Task 22: experimental pressure-ripple burst (debug-only).
-CONFIG_VEDGA_RIPPLE_EXPERIMENT=y

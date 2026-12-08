@@ -6,10 +6,6 @@
 #include "lpc_link.h"
 #include "meter.h"
 
-#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
-#include "ripple_core.h"
-#endif
-
 #include "esp_check.h"
 #include "esp_rtc_time.h"
 
@@ -40,12 +36,6 @@ static const char *TAG = "pressure";
 
 /* Command: start a conversion; the status byte's bit5 is "busy". */
 #define SENSOR_CMD_CONVERT   0xAC
-/* Get_Cal_S (0xB7): the same auto-zeroed measurement as 0xAC but with the
- * command-defined OSR (pressure 1x, the fastest). The OTP-OSR 0xAC takes
- * ~200 ms; 0xB7 drops it to ~4 ms, so the ripple burst can sample fast enough
- * for the 15..150 Hz pulsation band (the fixed ~8 ms "no-read" window after
- * each command caps the rate at ~80 Hz — see AGENTS.md task 22). */
-#define SENSOR_CMD_FAST      0xB7
 #define SENSOR_BUSY_BIT      0x20
 
 /* Default mapping from the manufacturer's example for the 0..1 MPa (10 bar)
@@ -251,37 +241,22 @@ static esp_err_t sensor_read(sensor_t *s)
     if (err != ESP_OK) {
         return err; /* NACK -> sensor absent or unplugged */
     }
-    vTaskDelay(pdMS_TO_TICKS(8)); /* conversion time (datasheet: >= 8 ms) */
-
-    /* Poll the BUSY bit by reading ONE status byte: while the conversion runs
-     * the sensor does not serve the 6-byte payload (reading it times out). */
-    uint8_t status = 0;
-    uint8_t seen[6] = {0};
-    int     nseen   = 0;
-    bool    ready   = false;
-    for (int attempt = 0; attempt < 100; attempt++) {
+    /* Poll the BUSY bit by reading ONE status byte, with no fixed waits: the
+     * command is followed by a ~8 ms "no-read" window (reads NACK) and then the
+     * conversion (bit5 = BUSY). Retry immediately on both until the bit clears;
+     * a time deadline, not an attempt counter, guards a stuck conversion. */
+    const int64_t deadline = esp_timer_get_time() + 1000000;
+    bool ready = false;
+    while (esp_timer_get_time() < deadline) {
+        uint8_t status = 0;
         err = i2c_master_receive(s->dev, &status, 1, 50);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "%s status read failed: %s", s->name, esp_err_to_name(err));
-            return err;
-        }
-        if (nseen < (int)sizeof(seen)) {
-            seen[nseen++] = status;
-        }
-        if ((status & SENSOR_BUSY_BIT) == 0) {
+        if (err == ESP_OK && (status & SENSOR_BUSY_BIT) == 0) {
             ready = true;
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
     }
     if (!ready) {
-        ESP_LOGW(TAG, "%s busy poll: %02x %02x %02x %02x %02x %02x", s->name,
-                 seen[0], seen[1], seen[2], seen[3], seen[4], seen[5]);
-        /* Diagnostic: try the payload anyway to see what the device serves. */
-        uint8_t frame[6] = {0};
-        esp_err_t ferr   = i2c_master_receive(s->dev, frame, sizeof(frame), 50);
-        ESP_LOGW(TAG, "%s payload probe: err=%s bytes=%02x %02x %02x %02x %02x %02x", s->name,
-                 esp_err_to_name(ferr), frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]);
+        ESP_LOGW(TAG, "%s busy poll: conversion did not finish in 1 s", s->name);
         return ESP_ERR_TIMEOUT;
     }
 
@@ -353,39 +328,6 @@ static void send_attr_report(uint8_t ep, uint16_t cluster, uint16_t attr)
 /* Presence can change while the sensor is absent (no pressure sample); report
  * the status attribute alone so z2m still sees connect/disconnect events. */
 
-#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
-/* Ripple-experiment config: RTC memory — survives deep sleep, resets on
- * power-up (no flash wear, no leftover state). Defaults: always measure
- * (RippleForce=1) so the object test works without reed wiring.
- *
- * A first-boot/firmware-change marker decides when the defaults apply: the
- * reset reason is NOT reliable here — an openocd/JTAG reset of a device that
- * was sitting in deep sleep is reported as ESP_RST_DEEPSLEEP, so the RTC
- * window would keep its stale value across a reflash. Bump RIPPLE_CFG_MAGIC
- * whenever the defaults change. */
-#define RIPPLE_CFG_MAGIC 0x52495033u /* "RIP3" */
-RTC_DATA_ATTR static uint32_t s_rip_magic;
-RTC_DATA_ATTR static uint16_t s_rip_window_ms  = PRESS_RIPPLE_WINDOW_MS;
-RTC_DATA_ATTR static uint16_t s_rip_threshold  = PRESS_RIPPLE_MIN_MBAR;
-RTC_DATA_ATTR static uint8_t  s_rip_force      = 1;
-
-/* Per-channel result mirrors (read by the ZCL attribute table). */
-static uint16_t s_rip_mbar[2];
-static uint16_t s_rip_pct[2];
-static uint16_t s_rip_info[2];
-static ripple_result_t s_rip_res[2];
-
-/* Reed diagnostics mirrors (raw LP counters, published each cycle). */
-static uint32_t s_reed_edges[2];
-static uint32_t s_reed_unstable[2];
-static uint32_t s_reed_pulse[2];
-
-/* Sample/scratch buffers (one burst at a time, sequential across channels). */
-static int32_t s_burst_raw[RIPPLE_MAX_SAMPLES];
-static int32_t s_scratch_y[RIPPLE_MAX_SAMPLES];
-static int32_t s_scratch_r[RIPPLE_MAX_SAMPLES];
-#endif
-
 /** Composed ChannelStatus: sensor bits + the reed-contact-noisy bit (LP
  *  bounce diagnostics; a series above the threshold indicates a degrading
  *  contact or wiring noise). */
@@ -396,11 +338,6 @@ static uint8_t channel_status_of(const sensor_t *s)
     if (lpc_link_series_max(idx) >= VEDGA_COUNTER_NOISY_SERIES) {
         status |= 0x08;
     }
-#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
-    if (s_rip_res[idx].anomaly) {
-        status |= 0x10; /* pressure pulsation anomaly (last measurement) */
-    }
-#endif
     return status;
 }
 
@@ -565,19 +502,6 @@ static esp_err_t bus_create(sensor_t *s)
  */
 esp_err_t pressure_init(void)
 {
-#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
-    /* Re-apply the ripple defaults on the first boot (or after a firmware
-     * change), and keep the operator's z2m-written values across deep-sleep
-     * wakes. The RTC DATA initialisers only run on a true power-on, so the
-     * marker — not the reset reason — is what detects a fresh/changed image. */
-    if (s_rip_magic != RIPPLE_CFG_MAGIC) {
-        s_rip_window_ms = PRESS_RIPPLE_WINDOW_MS;
-        s_rip_threshold = PRESS_RIPPLE_MIN_MBAR;
-        s_rip_force     = 1;
-        s_rip_magic     = RIPPLE_CFG_MAGIC;
-    }
-#endif
-
     for (int i = 0; i < 2; i++) {
         sensor_t *s = &s_sensors[i];
         cal_load(s, i);
@@ -624,252 +548,6 @@ void pressure_report_ep(uint8_t index)
     esp_zigbee_lock_release();
 }
 
-#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
-/**
- * Collect one burst of samples on a sensor: 0xAC -> poll BUSY (no fixed
- * waits, the transaction itself paces the loop) -> 6-byte frame, until the
- * window deadline. A stuck-BUSY conversion aborts the burst (1 s guard).
- */
-static bool sensor_burst(sensor_t *s, ripple_result_t *out)
-{
-    const int64_t deadline = esp_timer_get_time() + (int64_t)s_rip_window_ms * 1000;
-    uint16_t n = 0;
-    uint8_t  step = 0; /* 0 = ok, 1 = cmd tx, 2 = busy poll, 3 = frame read */
-    const uint8_t idx = (uint8_t)(s - s_sensors);
-
-    ESP_LOGI(TAG, "%s burst: window=%u ms", s->name, s_rip_window_ms);
-    while (esp_timer_get_time() < deadline && n < RIPPLE_MAX_SAMPLES) {
-        uint8_t cmd = SENSOR_CMD_FAST;
-        esp_err_t err = i2c_master_transmit(s->dev, &cmd, 1, 50);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "%s burst: cmd tx failed at n=%u: %s", s->name, n, esp_err_to_name(err));
-            step = 1;
-            goto fail;
-        }
-        /* Poll the BUSY bit immediately (no fixed pause): retry on NACK (the
-         * ~8 ms "no-read" window right after the command) and on BUSY (the
-         * conversion) until bit5 clears. */
-        const int64_t conv_deadline = esp_timer_get_time() + 1000000;
-        bool ready = false;
-        while (esp_timer_get_time() < conv_deadline) {
-            uint8_t status = 0;
-            err = i2c_master_receive(s->dev, &status, 1, 50);
-            if (err == ESP_OK && (status & SENSOR_BUSY_BIT) == 0) {
-                ready = true;
-                break;
-            }
-        }
-        if (!ready) {
-            ESP_LOGW(TAG, "%s ripple burst: BUSY stuck, aborted at %u samples", s->name, n);
-            step = 2;
-            goto fail;
-        }
-        uint8_t buf[6] = {0};
-        err = i2c_master_receive(s->dev, buf, sizeof(buf), 50);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "%s burst: frame read failed at n=%u: %s", s->name, n, esp_err_to_name(err));
-            step = 3;
-            goto fail;
-        }
-        s_burst_raw[n] = ((int32_t)buf[1] << 16) | ((int32_t)buf[2] << 8) | (int32_t)buf[3];
-        n++;
-    }
-
-fail:
-    ESP_LOGI(TAG, "%s burst done: n=%u step=%u", s->name, n, step);
-    /* On failure encode step + n into RippleInfo (ripple_crossings = step,
-     * ripple_samples = n): 1 = cmd tx NACK, 2 = busy poll, 3 = frame read,
-     * 0 = too few samples. */
-    if (step != 0 || n < RIPPLE_MIN_SAMPLES) {
-        s_rip_info[idx] = (uint16_t)(((uint16_t)step << 8) | (uint16_t)(n & 0xFF));
-    }
-    return ripple_process(s_burst_raw, n, s_scratch_y, s_scratch_r,
-                          s->cal.zero_raw, s->cal.ref_raw, s->cal.ref_mbar,
-                          s_rip_threshold, out);
-}
-
-/** Publish the burst outcome: the mean becomes the reported pressure, the
- *  ripple attributes and the ChannelStatus bit are refreshed and reported. */
-static void publish_burst(sensor_t *s, const ripple_result_t *r)
-{
-    const uint8_t idx = (uint8_t)(s - s_sensors);
-
-    /* Publish only the ripple range + shape and the ChannelStatus anomaly bit;
-     * the 0xAC read stays authoritative for pressure/temperature. */
-    s_rip_mbar[idx] = r->ripple_mbar;
-    s_rip_pct[idx]  = r->ripple_pct;
-    s_rip_info[idx] = (uint16_t)(((uint16_t)r->crossings << 8) | (uint16_t)(r->samples & 0xFF));
-    const uint8_t ch_status = channel_status_of(s);
-
-    esp_zigbee_lock_acquire(portMAX_DELAY);
-    publish_custom(s->ep, VEDGA_ATTR_CHANNEL_STATUS, &ch_status);
-    publish_custom(s->ep, VEDGA_ATTR_RIPPLE_MBAR, &s_rip_mbar[idx]);
-    publish_custom(s->ep, VEDGA_ATTR_RIPPLE_PCT, &s_rip_pct[idx]);
-    publish_custom(s->ep, VEDGA_ATTR_RIPPLE_INFO, &s_rip_info[idx]);
-    esp_zigbee_lock_release();
-}
-
-/** Run the ripple burst on both channels. The flow is not a reliable gate
- *  (the meter pulses once per 10 l, so short flows produce no pulses), so the
- *  burst runs whenever the sensor is present and the pressure reading of the
- *  cycle is the flow/anomaly indicator. Called from the wake cycle while the
- *  stack rejoins in its own task, and from the service-window tick for a live
- *  view. */
-void pressure_ripple_experiment(void)
-{
-    for (int i = 0; i < 2; i++) {
-        sensor_t *s = &s_sensors[i];
-        memset(&s_rip_res[i], 0, sizeof(s_rip_res[i]));
-
-        if (!s->present) {
-            s_rip_info[i] = 0xFF00; /* diagnostic: burst skipped (sensor absent) */
-            continue;
-        }
-        ripple_result_t r;
-        if (sensor_burst(s, &r)) {
-            s_rip_res[i] = r;
-            publish_burst(s, &r);
-        }
-    }
-}
-
-/** Report the experimental test attributes (ripple 0x0103-0x0105 + reed
- *  0x0106-0x0108) on both EPs. Called from the wake cycle AFTER the network is
- *  up, so the reports are delivered and the raw values land in z2m's state
- *  (no USB needed).
- *
- *  The ripple mirrors must be published here: send_attr_report() reads the
- *  value from the ZCL attribute table, and publish_burst() only updates that
- *  table on success. On a failed/skipped burst the RAM mirrors hold the
- *  diagnostic (step<<8 | n), so publishing them here is what makes the failure
- *  visible in z2m instead of a stale 0. */
-void pressure_report_diag(void)
-{
-    esp_zigbee_lock_acquire(portMAX_DELAY);
-    for (int i = 0; i < 2; i++) {
-        const uint8_t ep = s_sensors[i].ep;
-
-        s_reed_edges[i]    = lpc_link_edges(i);
-        s_reed_unstable[i] = lpc_link_unstable(i);
-        s_reed_pulse[i]    = lpc_link_pulse(i);
-        publish_custom(ep, VEDGA_ATTR_REED_EDGES, &s_reed_edges[i]);
-        publish_custom(ep, VEDGA_ATTR_REED_UNSTABLE, &s_reed_unstable[i]);
-        publish_custom(ep, VEDGA_ATTR_REED_PULSE, &s_reed_pulse[i]);
-        send_attr_report(ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_REED_EDGES);
-        send_attr_report(ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_REED_UNSTABLE);
-        send_attr_report(ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_REED_PULSE);
-
-        publish_custom(ep, VEDGA_ATTR_RIPPLE_MBAR, &s_rip_mbar[i]);
-        publish_custom(ep, VEDGA_ATTR_RIPPLE_PCT, &s_rip_pct[i]);
-        publish_custom(ep, VEDGA_ATTR_RIPPLE_INFO, &s_rip_info[i]);
-        send_attr_report(ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_RIPPLE_MBAR);
-        send_attr_report(ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_RIPPLE_PCT);
-        send_attr_report(ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_RIPPLE_INFO);
-    }
-    esp_zigbee_lock_release();
-}
-
-uint16_t *pressure_ripple_window_ptr(void)    { return &s_rip_window_ms; }
-uint16_t *pressure_ripple_threshold_ptr(void) { return &s_rip_threshold; }
-uint8_t  *pressure_ripple_force_ptr(void)     { return &s_rip_force; }
-uint16_t *pressure_ripple_mbar_ptr(uint8_t ch) { return &s_rip_mbar[ch & 1]; }
-uint16_t *pressure_ripple_pct_ptr(uint8_t ch)  { return &s_rip_pct[ch & 1]; }
-uint16_t *pressure_ripple_info_ptr(uint8_t ch) { return &s_rip_info[ch & 1]; }
-uint32_t *pressure_reed_edges_ptr(uint8_t ch)    { return &s_reed_edges[ch & 1]; }
-uint32_t *pressure_reed_unstable_ptr(uint8_t ch) { return &s_reed_unstable[ch & 1]; }
-uint32_t *pressure_reed_pulse_ptr(uint8_t ch)    { return &s_reed_pulse[ch & 1]; }
-#endif
-
-#if CONFIG_VEDGA_SENSOR_PROBE
-/* --- sensor command-grid probe (task 22 diagnostic) ------------------------
- * Sweeps the JHM1200 command grid on both sensors and measures, for each
- * command, the conversion time (busy-poll) and the frame's status byte. The
- * results are reported through the reed_edges mirror:
- *   reed_edges_N = (cmd_idx << 24) | (time_ms << 8) | status_byte
- * where cmd_idx is the index into s_probe_cmds (0..7 = Get_Cal_S 0xB0..0xB7,
- * 8 = Get_Raw 0xA0, 9 = Get_Raw 0xA7, 10 = 0xB7,0,0, 11 = 0xA7,0,0). */
-
-typedef struct {
-    uint8_t cmd;  /* opcode */
-    uint8_t len;  /* 1 or 3 bytes (3 = opcode + 0x00 0x00) */
-} probe_cmd_t;
-
-static const probe_cmd_t s_probe_cmds[] = {
-    { 0xB0, 1 }, { 0xB1, 1 }, { 0xB2, 1 }, { 0xB3, 1 },
-    { 0xB4, 1 }, { 0xB5, 1 }, { 0xB6, 1 }, { 0xB7, 1 },
-    { 0xA0, 1 }, { 0xA7, 1 },
-    { 0xB7, 3 }, { 0xA7, 3 },
-};
-#define PROBE_CMD_COUNT (sizeof(s_probe_cmds) / sizeof(s_probe_cmds[0]))
-
-/* [sensor][cmd_idx] = (time_ms << 8) | status_byte; 0xFFFFFFFF = error. */
-static uint32_t s_probe_results[2][PROBE_CMD_COUNT];
-
-/* Run one conversion; returns (time_ms << 8) | status_byte, or 0xFFFFFFFF. */
-static uint32_t probe_one(sensor_t *s, const probe_cmd_t *pc)
-{
-    uint8_t cmd[3] = { pc->cmd, 0x00, 0x00 };
-    if (i2c_master_transmit(s->dev, cmd, pc->len, 50) != ESP_OK) {
-        return 0xFFFFFFFF;
-    }
-    /* Poll immediately (no fixed pause): retry on NACK (the "no-read" window
-     * right after the command) and on BUSY (the conversion) until bit5 clears.
-     * The elapsed time is the no-read window + the conversion time. */
-    const int64_t t0 = esp_timer_get_time();
-    bool ready = false;
-    while (esp_timer_get_time() - t0 < 1000000) {  /* 1 s guard */
-        uint8_t poll_status = 0;
-        if (i2c_master_receive(s->dev, &poll_status, 1, 50) == ESP_OK &&
-            (poll_status & SENSOR_BUSY_BIT) == 0) {
-            ready = true;
-            break;
-        }
-        /* NACK (no-read window) or BUSY (converting): poll again right away. */
-    }
-    const uint16_t time_ms = (uint16_t)((esp_timer_get_time() - t0) / 1000);
-
-    if (!ready) {
-        return 0xFFFFFFFF;  /* no ACK within 1 s (bus stuck / sensor gone) */
-    }
-
-    uint8_t buf[6] = { 0 };
-    const uint8_t status_byte = (i2c_master_receive(s->dev, buf, sizeof(buf), 50) == ESP_OK)
-                                    ? buf[0] : 0x00;
-    return ((uint32_t)time_ms << 8) | status_byte;
-}
-
-void pressure_probe_sweep(void)
-{
-    for (int s = 0; s < 2; s++) {
-        sensor_t *sensor = &s_sensors[s];
-        if (!sensor->present) {
-            for (int c = 0; c < PROBE_CMD_COUNT; c++) {
-                s_probe_results[s][c] = 0xFFFFFFFF;
-            }
-            continue;
-        }
-        for (int c = 0; c < PROBE_CMD_COUNT; c++) {
-            s_probe_results[s][c] = probe_one(sensor, &s_probe_cmds[c]);
-        }
-    }
-}
-
-void pressure_probe_report(void)
-{
-    for (int s = 0; s < 2; s++) {
-        sensor_t *sensor = &s_sensors[s];
-        for (int c = 0; c < PROBE_CMD_COUNT; c++) {
-            const uint32_t v = ((uint32_t)c << 24) | (s_probe_results[s][c] & 0x00FFFFFF);
-            esp_zigbee_lock_acquire(portMAX_DELAY);
-            publish_custom(sensor->ep, VEDGA_ATTR_REED_EDGES, &v);
-            send_attr_report(sensor->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_REED_EDGES);
-            esp_zigbee_lock_release();
-            vTaskDelay(pdMS_TO_TICKS(15));  /* let the stack send each report */
-        }
-    }
-}
-#endif
-
 const pressure_values_t *pressure_values(uint8_t index)
 {
     return index < 2 ? &s_sensors[index].snap : NULL;
@@ -888,35 +566,6 @@ static void snapshot_update(sensor_t *s, bool present)
 
 bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
 {
-#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
-    /* Device-wide ripple config (EP1 only, RTC-backed; no NVS/I2C here). */
-    if (ep_id == VEDGA_EP_METER1) {
-        switch (attr_id) {
-        case VEDGA_ATTR_RIPPLE_WINDOW_MS: {
-            uint16_t v = *(uint16_t *)new_value;
-            if (v < 50) v = 50;
-            if (v > 5000) v = 5000;
-            if (v != s_rip_window_ms) s_rip_window_ms = v;
-        } break;
-        case VEDGA_ATTR_RIPPLE_THRESHOLD_MBAR: {
-            uint16_t v = *(uint16_t *)new_value;
-            if (v < 1) v = 1;
-            if (v > 30000) v = 30000;
-            if (v != s_rip_threshold) s_rip_threshold = v;
-        } break;
-        case VEDGA_ATTR_RIPPLE_FORCE: {
-            uint8_t v = *(uint8_t *)new_value ? 1 : 0;
-            if (v != s_rip_force) s_rip_force = v;
-        } break;
-        default:
-            break;
-        }
-        if (attr_id >= VEDGA_ATTR_RIPPLE_WINDOW_MS && attr_id <= VEDGA_ATTR_RIPPLE_FORCE) {
-            return true;
-        }
-    }
-#endif
-
     for (int i = 0; i < 2; i++) {
         sensor_t *s = &s_sensors[i];
         if (s->ep != ep_id) {

@@ -83,38 +83,6 @@ uint8_t pressure_channel_status(uint8_t index);
  *  pressure/temperature one (and was consumed). */
 bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value);
 
-#if CONFIG_VEDGA_RIPPLE_EXPERIMENT
-/* --- pressure ripple experiment (task 22, debug builds only) --------------
- * Collects a short burst of samples (readiness-polled, no fixed waits) over
- * RippleWindowMs and reduces it to a robust range + zero-crossings via
- * ripple_core. The config lives in RTC memory (survives deep sleep, resets on
- * power-up); the results mirror the last burst per channel. */
-void      pressure_ripple_experiment(void);
-uint16_t *pressure_ripple_window_ptr(void);     /* RTC: window, ms */
-uint16_t *pressure_ripple_threshold_ptr(void);  /* RTC: threshold, mbar */
-uint8_t  *pressure_ripple_force_ptr(void);      /* RTC: 1 = always */
-uint16_t *pressure_ripple_mbar_ptr(uint8_t ch); /* mirror: last ripple, mbar */
-uint16_t *pressure_ripple_pct_ptr(uint8_t ch);  /* mirror: last ripple, 0.01 % */
-uint16_t *pressure_ripple_info_ptr(uint8_t ch); /* mirror: [15:8] crossings, [7:0] samples */
-uint32_t *pressure_reed_edges_ptr(uint8_t ch);    /* mirror: raw reed edges */
-uint32_t *pressure_reed_unstable_ptr(uint8_t ch); /* mirror: dropped transitions */
-uint32_t *pressure_reed_pulse_ptr(uint8_t ch);    /* mirror: LP-confirmed pulses */
-
-/** Report the raw reed counters (called from the wake cycle after the network
- *  is up, so the reports are actually delivered). */
-void pressure_report_diag(void);
-#endif
-
-#if CONFIG_VEDGA_SENSOR_PROBE
-/* --- sensor command-grid probe (task 22 diagnostic) ------------------------
- * Sweeps the JHM1200 command grid on both sensors (Get_Cal_S 0xB0..0xB7,
- * Get_Raw 0xA0/0xA7, and 3-byte variants), measures each command's conversion
- * time and status byte. The results are reported through the reed_edges
- * mirror: reed_edges_N = (cmd_idx << 24) | (time_ms << 8) | status_byte. */
-void pressure_probe_sweep(void);
-void pressure_probe_report(void);
-#endif
-
 #ifdef __cplusplus
 }
 #endif
