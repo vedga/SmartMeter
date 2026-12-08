@@ -620,6 +620,8 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
 {
     const int64_t deadline = esp_timer_get_time() + (int64_t)s_rip_window_ms * 1000;
     uint16_t n = 0;
+    uint8_t  step = 0; /* 0 = ok, 1 = 0xAC tx, 2 = busy, 3 = frame read */
+    const uint8_t idx = (uint8_t)(s - s_sensors);
 
     ESP_LOGI(TAG, "%s burst: window=%u ms", s->name, s_rip_window_ms);
     while (esp_timer_get_time() < deadline && n < RIPPLE_MAX_SAMPLES) {
@@ -627,7 +629,8 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
         esp_err_t err = i2c_master_transmit(s->dev, &cmd, 1, 50);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "%s burst: 0xAC tx failed at n=%u: %s", s->name, n, esp_err_to_name(err));
-            return false; /* NACK: sensor gone mid-burst */
+            step = 1;
+            goto fail;
         }
         /* The sensor answers no read for ~8 ms after the convert command
          * (datasheet, the same pause the single read takes). This is NOT
@@ -641,7 +644,8 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
             err = i2c_master_receive(s->dev, &status, 1, 50);
             if (err != ESP_OK) {
                 ESP_LOGW(TAG, "%s burst: busy poll failed at n=%u: %s", s->name, n, esp_err_to_name(err));
-                return false;
+                step = 2;
+                goto fail;
             }
             if ((status & SENSOR_BUSY_BIT) == 0) {
                 ready = true;
@@ -650,20 +654,29 @@ static bool sensor_burst(sensor_t *s, ripple_result_t *out)
         }
         if (!ready) {
             ESP_LOGW(TAG, "%s ripple burst: BUSY stuck, aborted at %u samples", s->name, n);
-            return false;
+            step = 2;
+            goto fail;
         }
         uint8_t buf[6] = {0};
         err = i2c_master_receive(s->dev, buf, sizeof(buf), 50);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "%s burst: frame read failed at n=%u: %s", s->name, n, esp_err_to_name(err));
-            return false;
+            step = 3;
+            goto fail;
         }
         s_burst_raw[n] = ((int32_t)buf[1] << 16) | ((int32_t)buf[2] << 8) | (int32_t)buf[3];
         s->raw_t = (uint16_t)(((uint16_t)buf[4] << 8) | (uint16_t)buf[5]);
         n++;
     }
 
-    ESP_LOGI(TAG, "%s burst done: n=%u samples", s->name, n);
+fail:
+    ESP_LOGI(TAG, "%s burst done: n=%u step=%u", s->name, n, step);
+    /* Diagnostic (z2m, no USB): on failure encode step + n into RippleInfo so
+     * ripple_crossings = step and ripple_samples = n are visible in the state:
+     *   1 = 0xAC tx NACK, 2 = busy poll, 3 = frame read, 0 = too few samples. */
+    if (step != 0 || n < RIPPLE_MIN_SAMPLES) {
+        s_rip_info[idx] = (uint16_t)(((uint16_t)step << 8) | (uint16_t)(n & 0xFF));
+    }
     return ripple_process(s_burst_raw, n, s_scratch_y, s_scratch_r,
                           s->cal.zero_raw, s->cal.ref_raw, s->cal.ref_mbar,
                           s_rip_threshold, out);
