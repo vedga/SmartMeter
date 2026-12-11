@@ -9,9 +9,14 @@
  * the custom cluster must match '64512' (0xFC00), fromZigbee must not throw on
  * a missing msg.data, and the custom-cluster read must stay split.
  *
- * v16 (task 20): attribute IDs renumbered and frozen; raw calibration is gone
- * (set-point actions instead); leak threshold in minutes; ChannelStatus /
- * DeviceStatus diagnostics.
+ * v20 (0.20.0): flow/leak removed (1 impulse = 10 l makes both meaningless);
+ * custom-cluster attribute IDs renumbered without gaps and frozen again; the
+ * noisy reed contact moved into the standard Metering Status bit0 (CheckMeter)
+ * and exposed as check_meter.
+ *
+ * v21: HA long-term statistics metadata (device_class/state_class) injected
+ * via meta.overrideHaDiscoveryPayload; the duplicate kPa pressure properties
+ * (pressure_1/2) were removed — one pressure entity per channel (bar).
  */
 
 import test from 'node:test';
@@ -22,24 +27,21 @@ import {Zcl} from 'zigbee-herdsman';
 import definition from '../vedga_smart_meter.mjs';
 
 const VEDGA_CLUSTER = 0xFC00;
-/* Frozen attribute IDs of the firmware (0.17.0) — keep in sync with the
+/* Frozen attribute IDs of the firmware (0.20.0) — keep in sync with the
  * VEDGA_ATTR_* enum in main/app_config.h. */
 const ATTR = {
     pulseCount: 0x0000,
     mlPerPulse: 0x0001,
-    leakAfterMinutes: 0x0002,
-    leakAck: 0x0003,
-    flowWindowSeconds: 0x0004,
-    setCurrentVolumeMl: 0x0005,
-    boardType: 0x0006,
-    batteryMv: 0x0007,
-    pressureSetPointMbar: 0x0008,
-    tempSetPoint: 0x0009,
-    channelStatus: 0x000a,
-    deviceStatus: 0x000b,
+    setCurrentVolumeMl: 0x0002,
+    boardType: 0x0003,
+    batteryMv: 0x0004,
+    pressureSetPointMbar: 0x0005,
+    tempSetPoint: 0x0006,
+    channelStatus: 0x0007,
+    deviceStatus: 0x0008,
 };
 /* Attributes the firmware registers as write-only actions. */
-const WRITE_ONLY = ['leakAck', 'setCurrentVolumeMl', 'pressureSetPointMbar', 'tempSetPoint'];
+const WRITE_ONLY = ['setCurrentVolumeMl', 'pressureSetPointMbar', 'tempSetPoint'];
 /* Attributes that only exist on EP1. */
 const EP1_ONLY = ['boardType', 'batteryMv', 'deviceStatus'];
 /* Reported by the device (send_attr_report), not read in configure. */
@@ -78,8 +80,8 @@ test('endpoint map keeps the _1/_2 suffix routing', () => {
     assert.deepEqual(definition.endpoint({}), {default: 1, '1': 1, '2': 2});
 });
 
-test('converter version is v19 (ripple experiment removed)', () => {
-    assert.equal(definition.version, '19');
+test('converter version is v21 (HA statistics metadata, kPa pressure removed)', () => {
+    assert.equal(definition.version, '21');
 });
 
 test('custom-cluster fromZigbee matches the decimal cluster name', () => {
@@ -88,11 +90,14 @@ test('custom-cluster fromZigbee matches the decimal cluster name', () => {
 
 /* --- meter / battery / sensors ----------------------------------------- */
 
-test('metering reports become m3, L/h and the leak flag', () => {
+test('metering reports become m3 and check_meter', () => {
     assert.deepEqual(convert('seMetering', {currentSummDelivered: 123456}), {water_1: 0.1235});
-    assert.deepEqual(convert('seMetering', {instantaneousDemand: 42}), {flow_1: 42});
-    assert.deepEqual(convert('seMetering', {status: 1}), {leak_1: true});
-    assert.deepEqual(convert('seMetering', {status: 2}, 2), {leak_2: false});
+    assert.deepEqual(convert('seMetering', {status: 1}), {check_meter_1: true});
+    assert.deepEqual(convert('seMetering', {status: 2}, 2), {check_meter_2: false});
+    /* v20: InstantaneousDemand no longer exists on the device — ignore it if
+     * an old firmware still sends it; only bit0 of Status is exposed. */
+    assert.deepEqual(convert('seMetering', {instantaneousDemand: 42}), {});
+    assert.deepEqual(convert('seMetering', {status: 0x20}), {check_meter_1: false});
 });
 
 test('battery 0xff (ADC disabled) is filtered out', () => {
@@ -101,10 +106,10 @@ test('battery 0xff (ADC disabled) is filtered out', () => {
         {battery: 76, voltage: 3.3});
 });
 
-test('pressure and temperature: invalid 0x8000 becomes null', () => {
-    assert.deepEqual(convert('msPressureMeasurement', {measuredValue: 1234}), {pressure_1: 123.4, pressure_bar_1: 1.234});
+test('pressure becomes bar, temperature becomes °C; invalid 0x8000 becomes null', () => {
+    assert.deepEqual(convert('msPressureMeasurement', {measuredValue: 1234}), {pressure_bar_1: 1.234});
     assert.deepEqual(convert('msTemperatureMeasurement', {measuredValue: 2345}), {temperature_1: 23.45});
-    assert.deepEqual(convert('msPressureMeasurement', {measuredValue: -32768}, 2), {pressure_2: null, pressure_bar_2: null});
+    assert.deepEqual(convert('msPressureMeasurement', {measuredValue: -32768}, 2), {pressure_bar_2: null});
     assert.deepEqual(convert('msTemperatureMeasurement', {measuredValue: -32768}, 2), {temperature_2: null});
 });
 
@@ -130,17 +135,16 @@ test('battery_mv and device status live on endpoint 1 only', () => {
 
 test('per-endpoint attributes are published for both meters', () => {
     assert.deepEqual(convert('64512', {[ATTR.pulseCount]: 7}, 2), {pulses_2: 7});
-    assert.deepEqual(convert('64512', {[ATTR.leakAfterMinutes]: 90}, 2), {leak_after_minutes_2: 90});
-    assert.deepEqual(convert('64512', {[ATTR.flowWindowSeconds]: 60}, 1), {flow_window_1: 60});
+    assert.deepEqual(convert('64512', {[ATTR.mlPerPulse]: 5000}), {liters_per_pulse_1: 5});
 });
 
 test('channel status is split into number and derived binaries', () => {
     assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x01}),
-        {channel_status_1: 1, sensor_present_1: true, sensor_error_1: false, counter_noisy_1: false});
+        {channel_status_1: 1, sensor_present_1: true, sensor_error_1: false});
     assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x02}),
-        {channel_status_1: 2, sensor_present_1: false, sensor_error_1: true, counter_noisy_1: false});
-    assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x0f}, 2),
-        {channel_status_2: 15, sensor_present_2: true, sensor_error_2: true, counter_noisy_2: true});
+        {channel_status_1: 2, sensor_present_1: false, sensor_error_1: true});
+    assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x07}, 2),
+        {channel_status_2: 7, sensor_present_2: true, sensor_error_2: true});
 });
 
 test('pulse weight (mlPerPulse) is exposed as litres per pulse', () => {
@@ -168,22 +172,6 @@ function fakeWriter() {
     };
 }
 
-test('leak_after_minutes is written as minutes (v16, was hours)', async () => {
-    const {calls, entity} = fakeWriter();
-    const res = await toZigbee('leak_after_minutes').convertSet(entity, 'leak_after_minutes_1', 120, {});
-    assert.deepEqual(calls[0],
-        {cluster: VEDGA_CLUSTER, attrs: {[ATTR.leakAfterMinutes]: {value: 120, type: Zcl.DataType.UINT16}}});
-    assert.deepEqual(res.state, {leak_after_minutes_1: 120});
-});
-
-test('flow_window is clamped to 10..3600 s', async () => {
-    const {calls, entity} = fakeWriter();
-    await toZigbee('flow_window').convertSet(entity, 'flow_window_1', 5, {});
-    await toZigbee('flow_window').convertSet(entity, 'flow_window_2', 5000, {});
-    assert.equal(calls[0].attrs[ATTR.flowWindowSeconds].value, 10);
-    assert.equal(calls[1].attrs[ATTR.flowWindowSeconds].value, 3600);
-});
-
 test('current reading is converted to millilitres (UINT48)', async () => {
     const {calls, entity} = fakeWriter();
     await toZigbee('current').convertSet(entity, 'current_1', 12.345, {});
@@ -210,12 +198,6 @@ test('temp_cal is converted to 0.01 C units (INT16)', async () => {
     await toZigbee('temp_cal').convertSet(entity, 'temp_cal_2', -5.25, {});
     assert.deepEqual(calls[0].attrs[ATTR.tempSetPoint], {value: 1750, type: Zcl.DataType.INT16});
     assert.deepEqual(calls[1].attrs[ATTR.tempSetPoint], {value: -525, type: Zcl.DataType.INT16});
-});
-
-test('leak_ack write stays UINT16', async () => {
-    const {calls, entity} = fakeWriter();
-    await toZigbee('leak_ack').convertSet(entity, 'leak_ack_1', 'ack', {});
-    assert.deepEqual(calls[0].attrs[ATTR.leakAck], {value: 1, type: Zcl.DataType.UINT16});
 });
 
 test('location is truncated to 16 bytes and written to genBasic', async () => {
@@ -254,6 +236,77 @@ test('removed v19 properties (task 22 ripple experiment) are gone', () => {
     for (const key of ['ripple_window', 'ripple_threshold', 'ripple_force']) {
         assert.ok(!definition.toZigbee.some((t) => t.key.includes(key)), `${key} is not writable`);
     }
+});
+
+test('removed v20 properties (flow/leak) are gone; check_meter replaces counter_noisy', () => {
+    const gone = ['flow_1', 'flow_2', 'leak_1', 'leak_2',
+        'leak_after_minutes_1', 'leak_after_minutes_2',
+        'flow_window_1', 'flow_window_2', 'leak_ack_1', 'leak_ack_2',
+        'counter_noisy_1', 'counter_noisy_2'];
+    for (const prop of gone) {
+        assert.ok(!definition.exposes.some((e) => e.property === prop), `${prop} is not exposed`);
+    }
+    for (const key of ['leak_after_minutes', 'flow_window', 'leak_ack']) {
+        assert.ok(!definition.toZigbee.some((t) => t.key.includes(key)), `${key} is not writable`);
+    }
+    /* The noisy reed contact now lives in the standard Metering Status bit0. */
+    for (const prop of ['check_meter_1', 'check_meter_2']) {
+        const exp = definition.exposes.find((e) => e.property === prop);
+        assert.ok(exp, `${prop} expose`);
+        assert.equal(exp.access, 1, `${prop} is STATE`); /* ea.STATE = 1 */
+    }
+});
+
+test('removed v21 properties (duplicate kPa pressure) are gone from exposes', () => {
+    for (const prop of ['pressure_1', 'pressure_2']) {
+        assert.ok(!definition.exposes.some((e) => e.property === prop), `${prop} is not exposed`);
+    }
+});
+
+/* --- Home Assistant metadata (meta.overrideHaDiscoveryPayload) ---------- */
+
+function haPayload(property, extra = {}) {
+    return {
+        value_template: `{% if "${property}" in value_json %}{{ value_json["${property}"] }}{% endif %}`,
+        ...extra,
+    };
+}
+
+test('overrideHaDiscoveryPayload adds HA statistics metadata to state sensors', () => {
+    const apply = definition.meta.overrideHaDiscoveryPayload;
+
+    const expected = {
+        water_1: {device_class: 'water', state_class: 'total_increasing'},
+        water_2: {device_class: 'water', state_class: 'total_increasing'},
+        pressure_bar_1: {device_class: 'pressure', state_class: 'measurement'},
+        pressure_bar_2: {device_class: 'pressure', state_class: 'measurement'},
+        temperature_1: {device_class: 'temperature', state_class: 'measurement'},
+        temperature_2: {device_class: 'temperature', state_class: 'measurement'},
+    };
+    for (const [property, metadata] of Object.entries(expected)) {
+        const payload = haPayload(property, {name: 'Meter', unit_of_measurement: 'x'});
+        apply(payload);
+        for (const [key, value] of Object.entries(metadata)) {
+            assert.equal(payload[key], value, `${property}.${key}`);
+        }
+        /* The entity name must survive: without it HA renames the entities. */
+        assert.equal(payload.name, 'Meter', `${property}: name is kept`);
+    }
+});
+
+test('overrideHaDiscoveryPayload leaves SET entities and unknown sensors alone', () => {
+    const apply = definition.meta.overrideHaDiscoveryPayload;
+
+    /* SET-only exposes become "number" entities (command_topic). */
+    const number = haPayload('current_1', {command_topic: true, unit_of_measurement: 'm³'});
+    apply(number);
+    assert.equal(number.device_class, undefined);
+    assert.equal(number.state_class, undefined);
+
+    /* Sensors that are not in the table keep whatever z2m derived. */
+    const battery = haPayload('battery', {device_class: 'battery', state_class: 'measurement'});
+    apply(battery);
+    assert.deepEqual(battery, {device_class: 'battery', state_class: 'measurement', value_template: battery.value_template});
 });
 
 test('new v16 set-point properties are exposed as write-only', () => {
@@ -338,6 +391,19 @@ test('configure splits the custom-cluster reads (ZCL frame overflow)', async () 
     for (const name of EP1_ONLY) {
         const id = ATTR[name];
         assert.ok(!custom.some((c) => c.ep === 2 && c.attrs.includes(id)), `${name} stays off EP2`);
+    }
+});
+
+test('configure reads and configures reporting for existing metering attributes only', async () => {
+    const {calls, device, coordinator} = fakeDevice();
+    await definition.configure(device, coordinator, console);
+
+    for (const ep of [1, 2]) {
+        const read = calls.find((c) => c.kind === 'read' && c.ep === ep && c.cluster === 'seMetering');
+        assert.deepEqual([...read.attrs].sort(), ['currentSummDelivered', 'status']);
+        const rep = calls.find((c) => c.kind === 'reporting' && c.ep === ep && c.cluster === 'seMetering');
+        const names = rep.items.map((i) => i.attribute).sort();
+        assert.deepEqual(names, ['currentSummDelivered', 'status']);
     }
 });
 

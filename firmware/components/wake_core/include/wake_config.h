@@ -30,10 +30,6 @@
  *  long. Matches LPC_WATCHDOG_S (components/lpc_core/include/lpc_config.h). */
 #define WAKE_LIVENESS_TIMEOUT_S 60
 
-/** Flow ring capacity in bins; one bin per wake cycle. 256 bins x 2 channels
- *  x 2 bytes = 1 KB in RTC memory. */
-#define WAKE_FLOW_BINS 256
-
 /** Battery millivolts: report when the value moved by at least this much. */
 #define WAKE_BATTERY_MV_DELTA 10
 
@@ -42,9 +38,6 @@
 
 /** Temperature: report on >= 0.2 C change (value unit is 0.01 C). */
 #define WAKE_TEMP_DELTA_001C 20
-
-/** Instantaneous demand: report on >= 5 l/h change (or a drop to zero). */
-#define WAKE_DEMAND_DELTA_LPH 5
 
 /** How long to keep the device awake for an asynchronous leave (network
  *  reset, factory reset) to complete and the cleared NIB/keys to reach NVS.

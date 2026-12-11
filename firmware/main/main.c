@@ -366,18 +366,13 @@ static void add_metering_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     };
     ezb_zcl_cluster_desc_t desc = ezb_zcl_metering_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_SERVER);
 
-    uint32_t multiplier    = 1;
-    uint32_t divisor       = 1;
-    uint8_t  demand_format = 0x00; /* integer litres per hour */
-    int32_t  demand        = 0;
+    uint32_t multiplier = 1;
+    uint32_t divisor    = 1;
 
     ezb_zcl_metering_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_METERING_MULTIPLIER_ID, &multiplier);
     ezb_zcl_metering_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_METERING_DIVISOR_ID, &divisor);
-    ezb_zcl_metering_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_METERING_DEMAND_FORMATTING_ID, &demand_format);
-    ezb_zcl_metering_cluster_desc_add_attr(desc, EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID, &demand);
 
     cluster_mark_reportable(desc, EZB_ZCL_ATTR_METERING_CURRENT_SUMMATION_DELIVERED_ID);
-    cluster_mark_reportable(desc, EZB_ZCL_ATTR_METERING_INSTANTANEOUS_DEMAND_ID);
     cluster_mark_reportable(desc, EZB_ZCL_ATTR_METERING_STATUS_ID);
 
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
@@ -408,22 +403,18 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     };
     ezb_zcl_cluster_desc_t desc = ezb_zcl_custom_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_SERVER);
 
-    uint32_t pulses     = meter_pulse_count(index);
-    uint32_t ml_per_pulse = meter_ml_per_pulse(index);
-    uint16_t leak_after = meter_leak_after_min(index);
-    uint16_t leak_ack   = 0;
-    uint16_t flow_win   = meter_flow_window_s(index);
-    uint8_t  board_type = VEDGA_BOARD_TYPE; /* read-only board variant id */
-    uint16_t battery_mv = 0; /* updated by battery.c via ezb_zcl_set_attr_value */
+    uint32_t pulses        = meter_pulse_count(index);
+    uint32_t ml_per_pulse  = meter_ml_per_pulse(index);
+    uint8_t  board_type    = VEDGA_BOARD_TYPE; /* read-only board variant id */
+    uint16_t battery_mv    = 0; /* updated by battery.c via ezb_zcl_set_attr_value */
     /* Seed everything from the preloaded snapshot: a read right after join
      * must return real values, not the defaults (pressure.c fills this in
      * by pressure_init(), before the device is created). */
     const pressure_values_t *pv = pressure_values(index);
 
-    /* Per-channel diagnostics: sensor bits from the last reading + the reed
-     * contact quality from the LP bounce diagnostics. */
-    uint8_t channel_status = (pv ? pv->status : 0)
-        | (lpc_link_series_max(index) >= VEDGA_COUNTER_NOISY_SERIES ? 0x08 : 0);
+    /* Per-channel diagnostics: the sensor bits of the last reading
+     * (bit 3 of ChannelStatus is reserved). */
+    uint8_t channel_status = pv ? pv->status : 0;
     /* Device-wide diagnostics (EP1): the LP safety net restarted the counter. */
     uint8_t device_status = (lpc_link_restart_count() != 0) ? 0x01 : 0x00;
 
@@ -440,17 +431,14 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
         uint8_t    access;
         const void *value;
     } attrs[] = {
-        {VEDGA_ATTR_PULSE_COUNT,        EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &pulses},
-        {VEDGA_ATTR_ML_PER_PULSE,       EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &ml_per_pulse},
-        {VEDGA_ATTR_LEAK_AFTER_MINUTES, EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &leak_after},
-        {VEDGA_ATTR_LEAK_ACK,           EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_WRITE,                                &leak_ack},
-        {VEDGA_ATTR_FLOW_WINDOW_S,      EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &flow_win},
-        {VEDGA_ATTR_SET_CURRENT_ML,     EZB_ZCL_ATTR_TYPE_UINT48, EZB_ZCL_ATTR_ACCESS_WRITE,                                &set_current_ml},
-        {VEDGA_ATTR_BOARD_TYPE,         EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &board_type},
-        {VEDGA_ATTR_BATTERY_MV,         EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv},
-        {VEDGA_ATTR_PRESSURE_SET_MBAR,  EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_WRITE,                                &pressure_set_mbar},
-        {VEDGA_ATTR_TEMP_SET_POINT,     EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_WRITE,                                &temp_set_point},
-        {VEDGA_ATTR_CHANNEL_STATUS,     EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &channel_status},
+        {VEDGA_ATTR_PULSE_COUNT,       EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &pulses},
+        {VEDGA_ATTR_ML_PER_PULSE,      EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &ml_per_pulse},
+        {VEDGA_ATTR_SET_CURRENT_ML,    EZB_ZCL_ATTR_TYPE_UINT48, EZB_ZCL_ATTR_ACCESS_WRITE,                                &set_current_ml},
+        {VEDGA_ATTR_BOARD_TYPE,        EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &board_type},
+        {VEDGA_ATTR_BATTERY_MV,        EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv},
+        {VEDGA_ATTR_PRESSURE_SET_MBAR, EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_WRITE,                                &pressure_set_mbar},
+        {VEDGA_ATTR_TEMP_SET_POINT,    EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_WRITE,                                &temp_set_point},
+        {VEDGA_ATTR_CHANNEL_STATUS,    EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &channel_status},
     };
 
     for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {

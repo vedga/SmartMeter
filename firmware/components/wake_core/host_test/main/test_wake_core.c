@@ -23,8 +23,6 @@ static wake_cur_t cur_base(void)
     c.total_ml[1]     = 2000;
     c.pulses[0]       = 1;
     c.pulses[1]       = 2;
-    c.lph[0]          = 10;
-    c.lph[1]          = 20;
     c.status[0]       = 0;
     c.status[1]       = 0;
     c.device_status   = 0;
@@ -63,11 +61,7 @@ static void test_reset_invalidates_state(void)
 {
     wake_state_t st;
     wake_core_reset(&st);
-    TEST_ASSERT_TRUE(wake_core_state_ok(&st));
     TEST_ASSERT_EQUAL_UINT8(WAKE_MODE_NORMAL, st.mode);
-
-    st.magic = 0;
-    TEST_ASSERT_FALSE(wake_core_state_ok(&st));
 }
 
 /* --- report plan ---------------------------------------------------------- */
@@ -121,32 +115,7 @@ static void test_device_status_reports_board_group(void)
     TEST_ASSERT_EQUAL_UINT32(0, mask);
 }
 
-/* Demand: >= 5 l/h moves are reported, smaller ones are not; a drop to zero
- * is always reported. */
-static void test_demand_threshold_and_stop(void)
-{
-    wake_state_t st;
-    int64_t now;
-    steady_state(&st, &now);
-
-    wake_cur_t cur = cur_base();
-    bool full;
-
-    cur.lph[0] = 14; /* +4 */
-    TEST_ASSERT_EQUAL_UINT32(0, wake_core_report_plan(&st, now + 2 * SEC, &cur, &full));
-
-    cur.lph[0] = 15; /* +5 */
-    TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_METER0),
-                             wake_core_report_plan(&st, now + 2 * SEC, &cur, &full));
-
-    steady_state(&st, &now);
-    cur = cur_base();
-    cur.lph[0] = 0; /* the flow stopped */
-    TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_METER0),
-                             wake_core_report_plan(&st, now + 2 * SEC, &cur, &full));
-}
-
-/* Status bitmap changes are reported. */
+/* Status bitmap changes are reported (bit0 = CheckMeter). */
 static void test_status_change_reports(void)
 {
     wake_state_t st;
@@ -154,7 +123,7 @@ static void test_status_change_reports(void)
     steady_state(&st, &now);
 
     wake_cur_t cur = cur_base();
-    cur.status[1] = 1; /* leak latch */
+    cur.status[1] = 1; /* CheckMeter */
     bool full;
     TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_METER1),
                              wake_core_report_plan(&st, now + 2 * SEC, &cur, &full));
@@ -417,100 +386,6 @@ static void test_net_plan(void)
     TEST_ASSERT_FALSE(p.report);
 }
 
-/* --- flow ring ------------------------------------------------------------ */
-
-/* One pulse in a 60 s window with 2 s bins gives 60 l/h. */
-static void test_flow_basic(void)
-{
-    wake_state_t st;
-    wake_core_reset(&st);
-    wake_core_flow_configure(&st, 2);
-
-    wake_core_flow_add(&st, 1, 0, 1 * SEC);
-    TEST_ASSERT_EQUAL_UINT32(60, wake_core_flow_lph(&st, 0, 60));
-    TEST_ASSERT_EQUAL_UINT32(0, wake_core_flow_lph(&st, 1, 60));
-
-    /* The pulse ages out of the window after 60 s. */
-    wake_core_flow_add(&st, 0, 0, 1 * SEC + 64 * SEC);
-    TEST_ASSERT_EQUAL_UINT32(0, wake_core_flow_lph(&st, 0, 60));
-}
-
-/* The ring ages with the elapsed time of every cycle, even without pulses. */
-static void test_flow_ages_without_pulses(void)
-{
-    wake_state_t st;
-    wake_core_reset(&st);
-    wake_core_flow_configure(&st, 2);
-
-    wake_core_flow_add(&st, 2, 0, 1 * SEC);
-    TEST_ASSERT_EQUAL_UINT32(120, wake_core_flow_lph(&st, 0, 60)); /* 2 in 60 s */
-
-    wake_core_flow_add(&st, 0, 0, 1 * SEC + 30 * SEC);
-    TEST_ASSERT_EQUAL_UINT32(120, wake_core_flow_lph(&st, 0, 60)); /* still inside */
-
-    wake_core_flow_add(&st, 0, 0, 1 * SEC + 62 * SEC);
-    TEST_ASSERT_EQUAL_UINT32(0, wake_core_flow_lph(&st, 0, 60)); /* outside */
-}
-
-/* Channels are independent. */
-static void test_flow_channels_independent(void)
-{
-    wake_state_t st;
-    wake_core_reset(&st);
-    wake_core_flow_configure(&st, 2);
-
-    wake_core_flow_add(&st, 0, 3, 1 * SEC);
-    TEST_ASSERT_EQUAL_UINT32(0, wake_core_flow_lph(&st, 0, 60));
-    TEST_ASSERT_EQUAL_UINT32(180, wake_core_flow_lph(&st, 1, 60));
-}
-
-/* A sleep longer than the whole ring clears the history. */
-static void test_flow_long_sleep_clears_ring(void)
-{
-    wake_state_t st;
-    wake_core_reset(&st);
-    wake_core_flow_configure(&st, 2);
-
-    wake_core_flow_add(&st, 5, 5, 1 * SEC);
-    /* 256 bins x 2 s = 512 s; sleep 600 s. */
-    wake_core_flow_add(&st, 1, 0, 1 * SEC + 600 * SEC);
-    /* Only the new pulse is in the ring: 1 pulse in the newest 2 s bin. */
-    TEST_ASSERT_EQUAL_UINT32(1800, wake_core_flow_lph(&st, 0, 2));
-    /* Averaged over the whole (clamped) ring it is much smaller. */
-    TEST_ASSERT_TRUE(wake_core_flow_lph(&st, 0, 10000) < 10);
-    TEST_ASSERT_EQUAL_UINT32(0, wake_core_flow_lph(&st, 1, 2));
-}
-
-/* The window larger than the ring capacity is clamped to the whole ring. */
-static void test_flow_window_clamped(void)
-{
-    wake_state_t st;
-    wake_core_reset(&st);
-    wake_core_flow_configure(&st, 2);
-
-    wake_core_flow_add(&st, 1, 0, 1 * SEC);
-    const uint32_t lph_full = wake_core_flow_lph(&st, 0, 10000);
-    const uint32_t lph_short = wake_core_flow_lph(&st, 0, 60);
-    TEST_ASSERT_EQUAL_UINT32(60, lph_short);
-    TEST_ASSERT_TRUE(lph_full < lph_short); /* averaged over a longer window */
-}
-
-/* Reconfiguring the bin duration clears the history. */
-static void test_flow_reconfigure_clears(void)
-{
-    wake_state_t st;
-    wake_core_reset(&st);
-    wake_core_flow_configure(&st, 2);
-    wake_core_flow_add(&st, 4, 0, 1 * SEC);
-    TEST_ASSERT_NOT_EQUAL(0, wake_core_flow_lph(&st, 0, 60));
-
-    wake_core_flow_configure(&st, 60);
-    TEST_ASSERT_EQUAL_UINT32(0, wake_core_flow_lph(&st, 0, 60));
-
-    wake_core_flow_add(&st, 1, 0, 2 * SEC);
-    TEST_ASSERT_EQUAL_UINT32(60, wake_core_flow_lph(&st, 0, 60)); /* 1 pulse / 60 s */
-}
-
 /* --- liveness ------------------------------------------------------------- */
 
 static void test_liveness_progress_and_timeout(void)
@@ -638,7 +513,6 @@ void app_main(void)
     RUN_TEST(test_service_window_open_extend_expire);
     RUN_TEST(test_factory_reset_plan);
     RUN_TEST(test_window_led_policy);
-    RUN_TEST(test_demand_threshold_and_stop);
     RUN_TEST(test_status_change_reports);
     RUN_TEST(test_sensor_thresholds);
     RUN_TEST(test_sensor_absent_reports_status_only);
@@ -648,12 +522,6 @@ void app_main(void)
     RUN_TEST(test_unsent_report_is_retried);
     RUN_TEST(test_invalidate_reports_all);
     RUN_TEST(test_hourly_full_report);
-    RUN_TEST(test_flow_basic);
-    RUN_TEST(test_flow_ages_without_pulses);
-    RUN_TEST(test_flow_channels_independent);
-    RUN_TEST(test_flow_long_sleep_clears_ring);
-    RUN_TEST(test_flow_window_clamped);
-    RUN_TEST(test_flow_reconfigure_clears);
     RUN_TEST(test_liveness_progress_and_timeout);
     RUN_TEST(test_loop_again);
     RUN_TEST(test_net_start_signals);

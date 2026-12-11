@@ -3,7 +3,6 @@
 #include "app_config.h"
 
 #include "calib_core.h"
-#include "lpc_link.h"
 #include "meter.h"
 
 #include "esp_check.h"
@@ -91,7 +90,6 @@ typedef struct {
 static int16_t temp_from_raw(const sensor_t *s);
 static void    snapshot_update(sensor_t *s, bool present);
 static esp_err_t bus_create(sensor_t *s);
-static uint8_t   channel_status_of(const sensor_t *s);
 
 /* Cold line: LP-I2C (the ONLY port whose pins are fixed in silicon: 6/7).
  * Hot line: HP-I2C (any pins, via the GPIO matrix). */
@@ -220,7 +218,7 @@ static void publish_invalid(sensor_t *s)
                  EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, &invalid);
     publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
                  EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &invalid);
-    const uint8_t ch_status = channel_status_of(s);
+    const uint8_t ch_status = s->status;
     publish_custom(s->ep, VEDGA_ATTR_CHANNEL_STATUS, &ch_status);
     esp_zigbee_lock_release();
     s->published_invalid = true;
@@ -328,19 +326,6 @@ static void send_attr_report(uint8_t ep, uint16_t cluster, uint16_t attr)
 /* Presence can change while the sensor is absent (no pressure sample); report
  * the status attribute alone so z2m still sees connect/disconnect events. */
 
-/** Composed ChannelStatus: sensor bits + the reed-contact-noisy bit (LP
- *  bounce diagnostics; a series above the threshold indicates a degrading
- *  contact or wiring noise). */
-static uint8_t channel_status_of(const sensor_t *s)
-{
-    const uint8_t idx = (uint8_t)(s - s_sensors);
-    uint8_t status = s->status;
-    if (lpc_link_series_max(idx) >= VEDGA_COUNTER_NOISY_SERIES) {
-        status |= 0x08;
-    }
-    return status;
-}
-
 /** Apply the pending calibration actions (from the Zigbee callback): capture
  *  the just-read raw values as the points the operator described. Runs in our
  *  own task - I2C reads and NVS writes are fine here. A rejected pressure
@@ -432,7 +417,7 @@ static void sensor_poll(sensor_t *s)
                  EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, &mbar);
     publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
                  EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &temp);
-    const uint8_t ch_status = channel_status_of(s);
+    const uint8_t ch_status = s->status;
     publish_custom(s->ep, VEDGA_ATTR_CHANNEL_STATUS, &ch_status);
     esp_zigbee_lock_release();
 }
@@ -598,5 +583,5 @@ bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
 
 uint8_t pressure_channel_status(uint8_t index)
 {
-    return index < 2 ? channel_status_of(&s_sensors[index]) : 0;
+    return index < 2 ? s_sensors[index].status : 0;
 }

@@ -4,8 +4,6 @@
  * The HPC spends its life in deep sleep and runs one cycle per wakeup. This
  * module owns the decisions that must survive deep sleep:
  *  - is the LP core alive (its wake counter must keep moving);
- *  - the per-cycle flow ring (the 1 s tick of the light-sleep firmware does
- *    not exist here: a bin is one wake cycle, its duration is the period);
  *  - which values must be reported ("changed since the last SENT report"),
  *    including the hourly full report and the retry after a network outage;
  *  - how long to sleep next and whether the device is in the "unjoined" mode.
@@ -25,11 +23,6 @@
 extern "C" {
 #endif
 
-/** Magic of an initialised wake_state_t ("WAK2"): bumped when the layout of
- *  the state changes (0.17.0 diagnostics/service window) so stale RTC memory
- *  from a previous firmware is discarded instead of misinterpreted. */
-#define WAKE_CORE_MAGIC 0x57414B32u
-
 /** Device mode: normal (joined or retrying a known network) or unjoined
  *  (steering failed; sleeps until RESET or a new pulse). */
 typedef enum {
@@ -39,7 +32,7 @@ typedef enum {
 
 /** Report groups. Each group is one coherent set of ZCL attributes. */
 enum {
-    WAKE_GROUP_METER0  = 0, /* EP1: summation, demand, status, pulses */
+    WAKE_GROUP_METER0  = 0, /* EP1: summation, status, pulses */
     WAKE_GROUP_METER1  = 1, /* EP2: same */
     WAKE_GROUP_SENSOR0 = 2, /* EP1: pressure, temperature, sensor status */
     WAKE_GROUP_SENSOR1 = 3, /* EP2: same */
@@ -56,7 +49,6 @@ typedef struct {
     /* meters */
     uint64_t total_ml[2];
     uint32_t pulses[2];
-    uint16_t lph[2];      /* InstantaneousDemand, l/h */
     uint8_t  status[2];   /* Metering Status bitmap */
     uint8_t  device_status; /* DeviceStatus bitmap (EP1), bit0 = LP restarted */
     /* sensors: sensor_ok=false means "no reading" (absent or failed) */
@@ -74,18 +66,12 @@ typedef struct {
 
 /** Persistent state: the adapter keeps it in RTC memory. */
 typedef struct {
-    uint32_t magic;              /* WAKE_CORE_MAGIC when initialised */
     uint32_t valid;              /* bit g: the sent[] shadow of group g is valid */
     /* LP liveness */
     uint32_t lp_wakes_seen;      /* last seen LP wake_count */
     int64_t  lp_progress_us;     /* when the counter last moved (RTC time) */
     /* report pacing */
     int64_t  last_full_report_us;
-    /* flow ring: one bin per wake cycle, flow_bin_s seconds each */
-    int64_t  last_cycle_us;
-    uint32_t flow_bin_s;
-    uint16_t flow_head;
-    uint16_t flow[2][WAKE_FLOW_BINS];
     /* mode */
     uint8_t  mode;
     uint8_t  pad[3];
@@ -95,7 +81,6 @@ typedef struct {
     /* last-sent snapshots (the report shadow) */
     uint64_t sent_total_ml[2];
     uint32_t sent_pulses[2];
-    uint16_t sent_lph[2];
     uint8_t  sent_status[2];
     uint8_t  sent_device_status;
     int16_t  sent_mbar[2];
@@ -110,9 +95,6 @@ typedef struct {
 /** Initialise the state (cold start, RESET, power-on): everything invalid. */
 void wake_core_reset(wake_state_t *st);
 
-/** True when the state carries the right magic (RTC memory was initialised). */
-bool wake_core_state_ok(const wake_state_t *st);
-
 /** Forget what was sent (new network membership): the next plan reports every
  *  group, even the unchanged ones, and restarts the hourly clock. */
 void wake_core_invalidate(wake_state_t *st);
@@ -125,18 +107,6 @@ void wake_core_invalidate(wake_state_t *st);
  *         both cases so the restarted core gets a fresh window.
  */
 bool wake_core_liveness(wake_state_t *st, uint32_t lp_wakes, int64_t now_us);
-
-/** Set the flow bin duration (the wake period); a change clears the ring. */
-void wake_core_flow_configure(wake_state_t *st, uint32_t bin_s);
-
-/**
- * Age the flow ring by the time since the previous cycle and add the pulses
- * of this cycle to the newest bin.
- */
-void wake_core_flow_add(wake_state_t *st, uint32_t p0, uint32_t p1, int64_t now_us);
-
-/** Instantaneous demand of one channel over `window_s` seconds, l/h. */
-uint32_t wake_core_flow_lph(const wake_state_t *st, uint8_t ch, uint32_t window_s);
 
 /**
  * Decide what to report.

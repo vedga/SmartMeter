@@ -108,13 +108,16 @@ idf.py -p /dev/ttyACM0 flash
 3. Enable permit-join.
 4. Power the device: it starts network steering automatically.
 5. The device appears as `Vedga Smart Meter` with:
-   - `water_1` / `water_2` — total volume in **m³** (3 decimals);
-   - `flow_1` / `flow_2` — instantaneous flow in **L/h**;
-   - `leak_1` / `leak_2` — latched continuous-flow alarm;
-   - `leak_after_minutes_1/2` (default 120), `flow_window_1/2` — leak
-     threshold and flow averaging window (settable);
+   - `water_1` / `water_2` — total volume in **m³** (4 decimals); Energy
+     dashboard ready (`water`, `total_increasing`);
+   - `pressure_bar_1/2` (bar), `temperature_1/2` (°C) — with Home Assistant
+     long-term statistics;
+   - `check_meter_1/2` — noisy reed contact detected since power-on
+     (standard Metering `Status` bit0, CheckMeter);
    - `location_1` / `location_2` — free-text location (persisted on the device);
-   - battery (`battery`, `voltage`) on EP1.
+   - battery (`battery`, `voltage`) on EP1;
+   - diagnostics: `pulses_1/2`, `channel_status_1/2`, `sensor_present_1/2`,
+     `sensor_error_1/2`, `device_status` (LP core restarts).
 
    To sync the totals with the physical meter register, enter the dial reading
    into `current_1/2` (m³): the device recomputes its offset so the reported

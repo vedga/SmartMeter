@@ -37,33 +37,22 @@ void meter_apply_delta_quiet(const uint32_t delta[2]);
 /** Persist the dirty channels immediately (the cycle has no timer task). */
 void meter_persist_now(void);
 
-/** Last computed instantaneous demand of one channel, l/h. */
-uint32_t meter_flow_lph(uint8_t index);
-
-/** Store the demand computed by the cycle, run the leak latch, publish. */
-void meter_set_demand(uint8_t index, uint32_t lph);
-
-/** Publish the LP restart counter into the attribute table. */
-
-/** Explicit reports of one endpoint (summation, demand, status, pulses,
- *  restarts); no-op when the device is not joined. */
+/** Explicit reports of one endpoint (summation, status, pulses); no-op when
+ *  the device is not joined. */
 void meter_report_ep(uint8_t index);
 
 /** Accessors used while building the ZCL data model. */
 uint32_t meter_pulse_count(uint8_t index);
 uint64_t meter_total_ml(uint8_t index);
 uint32_t meter_ml_per_pulse(uint8_t index);
-uint16_t meter_leak_after_min(uint8_t index);
-uint16_t meter_flow_window_s(uint8_t index);
 uint64_t meter_base_ml(uint8_t index);
 uint8_t  meter_status_bits(uint8_t index);
 
 /**
  * Zigbee write callback for the meter's custom-cluster attributes
- * (millilitres-per-pulse, leak threshold/ack, flow window, base volume;
- * pressure calibration is forwarded to pressure.c). Runs in the Zigbee task:
- * only mutates state and asks for a persist - it must not publish attributes
- * or touch NVS directly.
+ * (millilitres-per-pulse, base volume; pressure calibration is forwarded to
+ * pressure.c). Runs in the Zigbee task: only mutates state and asks for a
+ * persist - it must not publish attributes or touch NVS directly.
  *
  * @param[in] ep_id      Endpoint the write was addressed to.
  * @param[in] attr_id    Custom-cluster attribute ID (VEDGA_ATTR_*).

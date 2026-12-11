@@ -108,7 +108,7 @@ static void drain_lp(uint32_t delta[2])
     }
 }
 
-/** Apply drained deltas: counters, NVS, flow ring, demand attribute. */
+/** Apply drained deltas: counters and NVS. */
 static void apply_delta(const uint32_t delta[2])
 {
     if (!delta[0] && !delta[1]) {
@@ -121,12 +121,6 @@ static void apply_delta(const uint32_t delta[2])
         meter_apply_delta_quiet(delta);
     }
     meter_persist_now();
-    wake_core_flow_add(&s_state, delta[0], delta[1], now_rtc());
-    if (s_stack_started) {
-        for (uint8_t i = 0; i < 2; i++) {
-            meter_set_demand(i, wake_core_flow_lph(&s_state, i, meter_flow_window_s(i)));
-        }
-    }
 }
 
 /** Stay awake while BOOT is held (gestures), an OTA download is running, or
@@ -379,7 +373,7 @@ static void service_keepalive_poll(void)
  * Service window (task 20): stay awake with a fast poll while the window is
  * open; re-read the sensors about once a second and report every change, so
  * the operator sees the live pressure while calibrating and the z2m commands
- * (current volume, set points, leak ack) are guaranteed to arrive.
+ * (current volume, set points) are guaranteed to arrive.
  */
 static void service_window_run(void)
 {
@@ -463,7 +457,7 @@ void wake_mgr_run(void)
 
     /* Step 0: restore the persistent state. Only a deep-sleep wake keeps it;
      * a RESET/power-on/panic starts a fresh cycle state (and a fresh LP). */
-    const bool cold = (reason != ESP_RST_DEEPSLEEP) || !wake_core_state_ok(&s_state);
+    const bool cold = (reason != ESP_RST_DEEPSLEEP);
     if (cold) {
         wake_core_reset(&s_state);
     }
@@ -474,7 +468,6 @@ void wake_mgr_run(void)
      * Deep-sleep wakes (LPC pulse/timer/watchdog) and software resets (OTA)
      * do not. */
     const bool user_boot = (reason == ESP_RST_POWERON);
-    wake_core_flow_configure(&s_state, WAKE_PERIOD_S);
     net_mgr_init();
 
     /* Step 2: counters. */

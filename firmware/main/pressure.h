@@ -37,7 +37,7 @@ extern "C" {
 #endif
 
 /** Bit mask reported in VEDGA_ATTR_CHANNEL_STATUS (bits 0..2 are the sensor
- *  diagnostics; bit 3 is added by pressure_channel_status()). */
+ *  diagnostics; bit 3 is reserved). */
 #define VEDGA_SENSOR_PRESENT  0x01 /* sensor ACKed on the bus */
 #define VEDGA_SENSOR_READ_ERR 0x02 /* last read failed */
 #define VEDGA_SENSOR_BUS_ERR  0x04 /* the I2C bus could not be created */
@@ -73,9 +73,8 @@ void pressure_report_ep(uint8_t index);
 /** Snapshot of one sensor (index 0 = cold/EP1, 1 = hot/EP2). */
 const pressure_values_t *pressure_values(uint8_t index);
 
-/** Composed ChannelStatus of one channel: sensor bits 0..2 plus bit 3 when
- *  the reed contact of this channel has been noisy since power-on (LP bounce
- *  diagnostics). Reported in the custom cluster and used by report_mgr. */
+/** ChannelStatus of one channel: the sensor bits only (bit 3 is reserved).
+ *  Reported in the custom cluster and used by report_mgr. */
 uint8_t pressure_channel_status(uint8_t index);
 
 

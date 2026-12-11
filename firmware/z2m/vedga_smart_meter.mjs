@@ -24,26 +24,41 @@ const VEDGA_CLUSTER = 0xFC00;
 const VEDGA_CLUSTER_NAME = '64512';
 const VEDGA_MANUF = 0x1234;
 
-/* Attribute IDs of the custom cluster 0xFC00 — FROZEN since 0.17.0 (task 20):
- * never renumber, never reuse; new attributes take the next free ID. */
+/* Attribute IDs of the custom cluster 0xFC00 — renumbered without gaps in
+ * 0.20.0 (flow/leak removed) and FROZEN again (task 20 convention): never
+ * renumber, never reuse; new attributes take the next free ID (0x0009). */
 const ATTR = {
     pulseCount: 0x0000,
     mlPerPulse: 0x0001,
-    leakAfterMinutes: 0x0002,
-    leakAck: 0x0003,
-    flowWindowSeconds: 0x0004,
-    setCurrentVolumeMl: 0x0005,
-    boardType: 0x0006,
-    batteryMv: 0x0007,
-    pressureSetPointMbar: 0x0008,
-    tempSetPoint: 0x0009,
-    channelStatus: 0x000a,
-    deviceStatus: 0x000b,
+    setCurrentVolumeMl: 0x0002,
+    boardType: 0x0003,
+    batteryMv: 0x0004,
+    pressureSetPointMbar: 0x0005,
+    tempSetPoint: 0x0006,
+    channelStatus: 0x0007,
+    deviceStatus: 0x0008,
 };
 
 // Basic cluster HWVersion -> board variant (interview reads genBasic 0-7,
 // so this path works even if custom-cluster reads are unreliable).
 const BOARD_NAMES = {1: 'devkitc1', 2: 'supermini'};
+
+/* Home Assistant long-term statistics metadata (v21). z2m derives
+ * device_class/state_class from the expose NAME (NUMERIC_DISCOVERY_LOOKUP in
+ * its homeassistant extension, e.g. "water_consumed"); our per-endpoint names
+ * are not in that table, so without this the entities carry only the unit and
+ * HA keeps no statistics (water also never appears in the Energy dashboard).
+ * The exposes API has no such fields, so the metadata is injected through
+ * meta.overrideHaDiscoveryPayload, matched by the property in value_template.
+ * See AGENTS.md section 24. */
+const HA_METADATA = {
+    water_1: {device_class: 'water', state_class: 'total_increasing'},
+    water_2: {device_class: 'water', state_class: 'total_increasing'},
+    pressure_bar_1: {device_class: 'pressure', state_class: 'measurement'},
+    pressure_bar_2: {device_class: 'pressure', state_class: 'measurement'},
+    temperature_1: {device_class: 'temperature', state_class: 'measurement'},
+    temperature_2: {device_class: 'temperature', state_class: 'measurement'},
+};
 
 const writeCustom = async (entity, attribute, value, type) => {
     // NOTE: attributes are registered without a manufacturer code (Espressif
@@ -96,30 +111,30 @@ const fzVedgaMeter = {
             const ml = Number(msg.data.currentSummDelivered);
             result[`water_${ep}`] = Math.round(ml / 100) / 10000;
         }
-        if (msg.data.instantaneousDemand !== undefined) {
-            result[`flow_${ep}`] = Number(msg.data.instantaneousDemand); // L/h
-        }
         if (msg.data.status !== undefined) {
-            result[`leak_${ep}`] = (Number(msg.data.status) & 0x01) !== 0;
+            // ZCL Metering Status (water): bit0 = CheckMeter ("a non-fatal
+            // problem on the meter"). The firmware sets it from the LP bounce
+            // diagnostics when the reed contact looks noisy (0.20.0; the old
+            // custom leak flag lived in this bit, which the standard reads as
+            // CheckMeter anyway).
+            result[`check_meter_${ep}`] = (Number(msg.data.status) & 0x01) !== 0;
         }
         return result;
     },
 };
 
-// Standard Pressure/Temperature Measurement clusters (0x0403 / 0x0402).
-// 0x8000 (INT16_MIN) means "invalid" per ZCL: publish null (sensor absent).
+// Standard Pressure Measurement cluster (0x0403): the raw value is in 0.1 kPa
+// steps, published in bar (0.0001 bar steps). 0x8000 (INT16_MIN) means
+// "invalid" per ZCL: publish null (sensor absent). v21 removed the duplicate
+// kPa property — one pressure entity per channel.
 const fzVedgaPressure = {
     cluster: 'msPressureMeasurement',
     type: ['attributeReport', 'readResponse'],
     convert: (model, msg, publish, options, meta) => {
         if (msg.data.measuredValue === undefined) return {};
         const raw = Number(msg.data.measuredValue);
-        const kpa = raw === -32768 ? null : Math.round(raw) / 10;
         const bar = raw === -32768 ? null : Math.round(raw) / 1000;
-        return {
-            [`pressure_${msg.endpoint.ID}`]: kpa,
-            [`pressure_bar_${msg.endpoint.ID}`]: bar,
-        };
+        return {[`pressure_bar_${msg.endpoint.ID}`]: bar};
     },
 };
 
@@ -159,19 +174,12 @@ const fzVedgaCustom = {
             result[`channel_status_${ep}`] = st;
             result[`sensor_present_${ep}`] = (st & 0x01) !== 0;
             result[`sensor_error_${ep}`] = (st & 0x06) !== 0;
-            result[`counter_noisy_${ep}`] = (st & 0x08) !== 0;
         }
         if (data[ATTR.pulseCount] !== undefined) {
             result[`pulses_${ep}`] = Number(data[ATTR.pulseCount]);
         }
         if (data[ATTR.mlPerPulse] !== undefined) {
             result[`liters_per_pulse_${ep}`] = Number(data[ATTR.mlPerPulse]) / 1000;
-        }
-        if (data[ATTR.leakAfterMinutes] !== undefined) {
-            result[`leak_after_minutes_${ep}`] = Number(data[ATTR.leakAfterMinutes]);
-        }
-        if (data[ATTR.flowWindowSeconds] !== undefined) {
-            result[`flow_window_${ep}`] = Number(data[ATTR.flowWindowSeconds]);
         }
         return result;
     },
@@ -182,24 +190,15 @@ const tzVedgaCustom = {
     // manometer or thermometer shows; the device captures its own raw reading
     // at the next sample (~1 s in the service window) as the calibration
     // point. No raw values cross the air.
-    key: ['leak_after_minutes', 'flow_window', 'current', 'leak_ack',
-          'pressure_cal', 'temp_cal', 'liters_per_pulse'],
+    key: ['current', 'pressure_cal', 'temp_cal', 'liters_per_pulse'],
     convertSet: async (entity, key, value, meta) => {
-        if (key.startsWith('leak_after_minutes')) {
-            const minutes = Math.max(0, Math.round(Number(value)));
-            await writeCustom(entity, ATTR.leakAfterMinutes, minutes, Zcl.DataType.UINT16);
-        } else if (key.startsWith('liters_per_pulse')) {
+        if (key.startsWith('liters_per_pulse')) {
             const ml = Math.max(1, Math.round(Number(value) * 1000));
             await writeCustom(entity, ATTR.mlPerPulse, ml, Zcl.DataType.UINT32);
-        } else if (key.startsWith('flow_window')) {
-            const seconds = Math.max(10, Math.min(3600, Math.round(Number(value))));
-            await writeCustom(entity, ATTR.flowWindowSeconds, seconds, Zcl.DataType.UINT16);
         } else if (key.startsWith('current')) {
             // "The meter now reads X m³": the device recomputes its offset.
             const ml = Math.max(0, Math.round(Number(value) * 1e6));
             await writeCustom(entity, ATTR.setCurrentVolumeMl, ml, Zcl.DataType.UINT48);
-        } else if (key.startsWith('leak_ack')) {
-            await writeCustom(entity, ATTR.leakAck, 1, Zcl.DataType.UINT16);
         } else if (key.startsWith('pressure_cal')) {
             // 0 → capture the zero point; >0 → capture the reference point (bar → mbar).
             const mbar = Math.max(0, Math.round(Number(value) * 1000));
@@ -225,8 +224,22 @@ const definition = {
     zigbeeModel: ['Vedga Smart Meter'],
     model: 'Vedga Smart Meter',
     vendor: 'Vedga',
-    description: 'Two water meters: m³ totals, flow L/h, leak alarm, configurable base reading',
+    description: 'Two water meters: m³ totals, pressure and temperature sensors',
     ota: true,
+    meta: {
+        /* Inject the HA statistics metadata above. SET-only exposes become
+         * "number" entities (command_topic present) — they are not sensors. */
+        overrideHaDiscoveryPayload: (payload) => {
+            if (payload.command_topic) return;
+            const template = payload.value_template ?? '';
+            for (const [property, metadata] of Object.entries(HA_METADATA)) {
+                if (template.includes(`"${property}"`)) {
+                    Object.assign(payload, metadata);
+                    return;
+                }
+            }
+        },
+    },
     /* Bump when configure() changes: z2m re-runs configure on all devices
      * whose stored meta.configured differs from this version.
      * v2: custom cluster attrs re-registered without a manufacturer code.
@@ -258,8 +271,19 @@ const definition = {
      * v19: task 22 concluded — the JHM1200 cannot detect the 15-150 Hz
      *       pulsation (fixed ~8 ms no-read window caps the burst at ~80 Hz).
      *       Removed the ripple and reed attributes (0x0100-0x0108) and the
-     *       ChannelStatus bit4 anomaly. */
-    version: '19',
+     *       ChannelStatus bit4 anomaly.
+     * v20: flow and leak removed (1 impulse = 10 l makes both meaningless:
+     *       demand quantises to 600 L/h per pulse, the leak latch cannot
+     *       trigger across deep-sleep cycles). Custom-cluster attributes
+     *       renumbered without gaps (0x0000-0x0008, frozen again). The noisy
+     *       reed contact moved into the standard Metering Status bit0
+     *       (CheckMeter) and is exposed as check_meter.
+     * v21: Home Assistant long-term statistics: device_class/state_class
+     *       injected via overrideHaDiscoveryPayload — water_1/2 (water,
+     *       total_increasing, Energy dashboard), pressure_bar_1/2 (pressure),
+     *       temperature_1/2 (temperature). Removed the duplicate kPa
+     *       pressure_1/2 properties — one pressure entity per channel. */
+    version: '21',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -271,22 +295,10 @@ const definition = {
         e.voltage(),
         e.numeric('water_1', ea.STATE).withUnit('m³').withValueStep(0.0001).withDescription('Meter 1 total volume'),
         e.numeric('water_2', ea.STATE).withUnit('m³').withValueStep(0.0001).withDescription('Meter 2 total volume'),
-        e.numeric('flow_1', ea.STATE).withUnit('L/h').withDescription('Meter 1 instantaneous flow'),
-        e.numeric('pressure_1', ea.STATE).withUnit('kPa').withDescription('Cold water pressure (sensor EP1)'),
         e.numeric('temperature_1', ea.STATE).withUnit('°C').withDescription('Cold water temperature (sensor EP1)'),
-        e.numeric('pressure_2', ea.STATE).withUnit('kPa').withDescription('Hot water pressure (sensor EP2)'),
         e.numeric('temperature_2', ea.STATE).withUnit('°C').withDescription('Hot water temperature (sensor EP2)'),
-        e.numeric('flow_2', ea.STATE).withUnit('L/h').withDescription('Meter 2 instantaneous flow'),
         e.numeric('pressure_bar_1', ea.STATE).withUnit('bar').withValueStep(0.001).withDescription('Cold water pressure (sensor EP1)'),
         e.numeric('pressure_bar_2', ea.STATE).withUnit('bar').withValueStep(0.001).withDescription('Hot water pressure (sensor EP2)'),
-        e.binary('leak_1', ea.STATE, true, false).withDescription('Meter 1 continuous-flow (leak) alarm'),
-        e.binary('leak_2', ea.STATE, true, false).withDescription('Meter 2 continuous-flow (leak) alarm'),
-        e.numeric('leak_after_minutes_1', ea.ALL).withUnit('min').withValueMin(0).withValueMax(65535).withValueStep(1)
-            .withDescription('Meter 1: continuous-flow (leak) threshold, 0 = off'),
-        e.numeric('leak_after_minutes_2', ea.ALL).withUnit('min').withValueMin(0).withValueMax(65535).withValueStep(1)
-            .withDescription('Meter 2: continuous-flow (leak) threshold, 0 = off'),
-        e.numeric('flow_window_1', ea.ALL).withUnit('s').withValueMin(10).withValueMax(3600),
-        e.numeric('flow_window_2', ea.ALL).withUnit('s').withValueMin(10).withValueMax(3600),
         e.numeric('liters_per_pulse_1', ea.ALL).withUnit('L').withValueMin(0.1).withValueMax(1000).withValueStep(0.1)
             .withDescription('Meter 1: pulse weight, litres per impulse (10 = 1 impulse per 10 l)'),
         e.numeric('liters_per_pulse_2', ea.ALL).withUnit('L').withValueMin(0.1).withValueMax(1000).withValueStep(0.1)
@@ -305,16 +317,18 @@ const definition = {
             .withDescription('Sensor 2: the temperature is now X (service window)'),
         e.numeric('pulses_1', ea.STATE).withDescription('Meter 1 pulse count').withCategory('diagnostic'),
         e.numeric('pulses_2', ea.STATE).withDescription('Meter 2 pulse count').withCategory('diagnostic'),
-        e.enum('leak_ack_1', ea.SET, ['ack']).withDescription('Acknowledge the meter 1 leak alarm'),
-        e.enum('leak_ack_2', ea.SET, ['ack']).withDescription('Acknowledge the meter 2 leak alarm'),
+        e.binary('check_meter_1', ea.STATE, true, false).withCategory('diagnostic')
+            .withDescription('Meter 1: check meter (noisy reed contact detected since power-on)'),
+        e.binary('check_meter_2', ea.STATE, true, false).withCategory('diagnostic')
+            .withDescription('Meter 2: check meter (noisy reed contact detected since power-on)'),
         e.enum('board', ea.STATE, ['devkitc1', 'supermini']).withCategory('diagnostic')
             .withDescription('Board variant (read-only)'),
         e.numeric('battery_mv', ea.STATE).withUnit('mV').withCategory('diagnostic')
             .withDescription('Battery voltage, exact (read-only)'),
         e.numeric('channel_status_1', ea.STATE).withCategory('diagnostic')
-            .withDescription('Channel 1 status bits (1 sensor present, 2 read error, 4 bus error, 8 noisy reed)'),
+            .withDescription('Channel 1 status bits (1 sensor present, 2 read error, 4 bus error)'),
         e.numeric('channel_status_2', ea.STATE).withCategory('diagnostic')
-            .withDescription('Channel 2 status bits (1 sensor present, 2 read error, 4 bus error, 8 noisy reed)'),
+            .withDescription('Channel 2 status bits (1 sensor present, 2 read error, 4 bus error)'),
         e.binary('sensor_present_1', ea.STATE, true, false).withCategory('diagnostic')
             .withDescription('Sensor 1 detected on the bus'),
         e.binary('sensor_present_2', ea.STATE, true, false).withCategory('diagnostic')
@@ -323,10 +337,6 @@ const definition = {
             .withDescription('Sensor 1 read/bus error'),
         e.binary('sensor_error_2', ea.STATE, true, false).withCategory('diagnostic')
             .withDescription('Sensor 2 read/bus error'),
-        e.binary('counter_noisy_1', ea.STATE, true, false).withCategory('diagnostic')
-            .withDescription('Meter 1: noisy reed contact detected since power-on'),
-        e.binary('counter_noisy_2', ea.STATE, true, false).withCategory('diagnostic')
-            .withDescription('Meter 2: noisy reed contact detected since power-on'),
         e.numeric('device_status', ea.STATE).withCategory('diagnostic')
             .withDescription('Device status bits (1 = LP core was restarted)'),
         e.binary('device_lp_restarted', ea.STATE, true, false).withCategory('diagnostic')
@@ -342,16 +352,16 @@ const definition = {
         await reporting.bind(ep2, coordinatorEndpoint, ['seMetering']);
 
         // Initial reads so values appear without waiting for the first report.
-        await ep1.read('seMetering', ['currentSummDelivered', 'instantaneousDemand', 'status']).catch(() => {});
-        await ep2.read('seMetering', ['currentSummDelivered', 'instantaneousDemand', 'status']).catch(() => {});
+        await ep1.read('seMetering', ['currentSummDelivered', 'status']).catch(() => {});
+        await ep2.read('seMetering', ['currentSummDelivered', 'status']).catch(() => {});
         await ep1.read('genPowerCfg', ['batteryPercentageRemaining', 'batteryVoltage']).catch(() => {});
         await ep1.read('genBasic', ['locationDesc']).catch(() => {});
         await ep2.read('genBasic', ['locationDesc']).catch(() => {});
 
-        // The custom-cluster read must be split: one Read Attributes with all
-        // 15 attributes overflows a single ZCL frame (~80 bytes) and the whole
-        // response is lost (values stay N/A in the frontend).
-        const vedgaCore = [ATTR.pulseCount, ATTR.mlPerPulse, ATTR.leakAfterMinutes, ATTR.flowWindowSeconds];
+        // The custom-cluster read must be split: one 15-attr read overflows a
+        // single ZCL frame (~80 bytes) and the whole response is lost (values
+        // stay N/A in the frontend).
+        const vedgaCore = [ATTR.pulseCount, ATTR.mlPerPulse];
 
         for (const ep of [ep1, ep2]) {
             await ep.read(VEDGA_CLUSTER, vedgaCore).catch(() => {});
@@ -394,7 +404,6 @@ const definition = {
 
             await ep.configureReporting('seMetering', [
                 {attribute: 'currentSummDelivered', minimumReportInterval: 1, maximumReportInterval: 3600, reportableChange: 1000},
-                {attribute: 'instantaneousDemand', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 5},
                 {attribute: 'status', minimumReportInterval: 60, maximumReportInterval: 3600, reportableChange: 1},
             ]).catch(() => {});
 

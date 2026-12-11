@@ -27,8 +27,6 @@ void report_mgr_snapshot(wake_cur_t *cur)
     for (uint8_t i = 0; i < 2; i++) {
         cur->total_ml[i] = meter_total_ml(i);
         cur->pulses[i]   = meter_pulse_count(i);
-        const uint32_t lph = meter_flow_lph(i);
-        cur->lph[i]      = lph > UINT16_MAX ? UINT16_MAX : (uint16_t)lph;
         cur->status[i]   = meter_status_bits(i);
 
         const pressure_values_t *pv = pressure_values(i);
@@ -37,7 +35,7 @@ void report_mgr_snapshot(wake_cur_t *cur)
             cur->mbar[i]      = pv->mbar;
             cur->temp[i]      = pv->temp;
         }
-        /* ChannelStatus: sensor bits + the noisy-reed bit (task 20). */
+        /* ChannelStatus: the sensor bits (bit 3 is reserved). */
         cur->sensor_status[i] = pressure_channel_status(i);
     }
 

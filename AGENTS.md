@@ -369,8 +369,8 @@ OTA-клиент), расхождения исключены. Image type уни�
 | Логика входа | LP-ядро; фронты ANYEDGE, импульс = пара стабильных переходов |
 | Антидребезг | окно 50 мс, `LPC_COUNTER_DEBOUNCE_MS` в коде LP (из z2m не настраивается) |
 | Цена импульса | 1 импульс = 1 литр (настраивается); внутренний учёт — в мл |
-| Хранение | NVS, namespace `vedga`: `m1_cnt`, `m1_base`, `m1_ppl`, `m1_leak`, `m1_win`, `m1_lflag`, `m1_loc` |
-| Сохранение | при изменениях: через 5 с после последнего импульса, но не реже 60 с при непрерывном потоке |
+| Хранение | NVS, namespace `vedga`: `m1_cnt`, `m1_base`, `m1_mlpp`, `m1_loc` |
+| Сохранение | в каждом цикле пробуждения при ненулевой дельте (deep-sleep цикл, задача 19) |
 
 ### 6.1.1. Датчики давления холодной/горячей воды (JHM1200, реализовано в 0.12.5)
 
@@ -440,9 +440,11 @@ raw_t 40474). Абсолютное давление требует CAL_L/CAL_H
 **двум точкам калибровки**, записываемым через z2m и хранимым в NVS:
 `PressureZeroRaw` (raw при 0 бар), `PressureRefRaw` (raw при опорном
 давлении), `PressureRefMbar` (опорное давление, мбар), плюс `TempOffset`.
-Диагностика (0.17.0): `ChannelStatus` (bit0 present, bit1 read error,
-bit2 bus error, bit3 шумный контакт геркона — серия дребезга выше порога
-`VEDGA_COUNTER_NOISY_SERIES` с включения). Сырые значения (`PressureRaw`,
+Диагностика (0.20.0): `ChannelStatus` (bit0 present, bit1 read error,
+bit2 bus error; bit3 зарезервирован). Шумный контакт геркона (серия дребезга
+выше порога `VEDGA_COUNTER_NOISY_SERIES` с загрузки LP) с 0.20.0 живёт в
+стандартном бите Metering `Status` bit0 CheckMeter (раздел 8.3); в z2m —
+`check_meter_1/2`. Сырые значения (`PressureRaw`,
 `TempRaw`) и наружные калибровки (`PressureZeroRaw/RefRaw/RefMbar`,
 `TempOffset/TempScale`) удалены: калибровка — set-point действиями
 (`PressureSetPointMbar`, `TempSetPoint`, раздел 20), математику считает
@@ -672,44 +674,43 @@ OTA Upgrade `0x0019` — **client** на EP1.
 |---|---|
 | MeteringDeviceType | `0x02` (Water) |
 | UnitOfMeasure | `0x05` (litres) |
-| CurrentSummationDelivered | объём в **миллилитрах** (uint48), `SummationFormatting=3` → 3 знака после запятой |
-| InstantaneousDemand | мгновенный расход, int24, **л/ч**; окно — `FlowWindowSeconds` |
+| CurrentSummationDelivered | объём в **миллилитрах** (uint48), `SummationFormatting=3` |
 | Multiplier / Divisor | `1` / `1` (uint24) |
-| DemandFormatting | `0x00` (целые л/ч) |
-| Status | bitmap8: bit0 — защёлкнутая протечка, остальные 0 |
+| Status | bitmap8 (вода): bit0 CheckMeter — шумный контакт геркона (`series_max ≥ VEDGA_COUNTER_NOISY_SERIES` с загрузки LP); остальные 0 |
 | SummationFormatting | `0x03` |
 
-`CurrentSummationDelivered` = base + импульсы × 1000 / `PulsesPerLiter`, где
-base вычисляется устройством при записи `SetCurrentVolumeMl` (0xFC00/0x0005):
+`CurrentSummationDelivered` = base + импульсы × `MillilitersPerPulse`, где
+base вычисляется устройством при записи `SetCurrentVolumeMl` (0xFC00/0x0002):
 base = введённое показание − уже насчитанное.
-z2m публикует `water_1/2` в м³ с 3 знаками (`raw / 1e6`).
+z2m публикует `water_1/2` в м³ с 4 знаками (`raw / 1e6`).
+`InstantaneousDemand`/`DemandFormatting` удалены в 0.20.0: при 1 импульсе =
+10 л квант расхода — 600 л/ч, значения фиктивны; расход при необходимости
+считает HA по истории объёма (раздел 24).
 
 ### 8.4. Кастомный кластер Vedga `0xFC00` (оба EP)
 
-> **⚠️ IDs заморожены с 0.17.0** (0.17.0 — перенумерация без дыр; дальше ID не
-> меняются и не переиспользуются, новые атрибуты получают следующий свободный).
-> Перенумерация допустима была только потому, что устройств в эксплуатации нет;
-> с релизом 0.17.0 прошивка, конвертер (v16) и документация меняются одной
-> версией, на стенде — обновить конвертер → OTA → re-pair.
+> **⚠️ IDs заморожены с 0.20.0** (0.20.0 — перенумерация без дыр после удаления
+> flow/leak, раздел 24; предыдущая — 0.17.0). Дальше ID не меняются и не
+> переиспользуются, новые атрибуты получают следующий свободный (0x0009).
+> Перенумерация допустима только пока устройств в эксплуатации нет; прошивка,
+> конвертер (v20) и документация меняются одной версией, на стенде — обновить
+> конвертер → прошить устройство → factory reset → чистая пара.
 
 | ID | Атрибут | Тип | Доступ | Смысл |
 |---|---|---|---|---|
 | `0x0000` | PulseCount | uint32 | read + report | импульсы с загрузки LP |
-| `0x0001` | PulsesPerLiter | uint16 | read/write + persist | импульсов на литр |
-| `0x0002` | LeakAfterMinutes | uint16 | read/write + persist | непрерывный поток → протечка; 0 = off; **default 120** |
-| `0x0003` | LeakAck | uint16 | write (действие) | сброс защёлкнутой протечки |
-| `0x0004` | FlowWindowSeconds | uint16 | read/write + persist | окно расхода, 10–3600 с |
-| `0x0005` | SetCurrentVolumeMl | uint48 | write (действие) | «сейчас на счётчике X мл» → устройство само пересчитывает смещение (`base = X − посчитано`) |
-| `0x0006` | BoardType | uint8 | read-only | вариант платы (репортится на join) |
-| `0x0007` | BatteryVoltageMv | uint16 | read + report | напряжение батареи, мВ |
-| `0x0008` | PressureSetPointMbar | uint16 | write (действие) | «сейчас давление X мбар» → снять текущий raw как точку калибровки: 0 = ноль, >0 = опорная |
-| `0x0009` | TempSetPoint | int16 (0.01 °C) | write (действие) | «сейчас температура X» → 1-я точка = смещение, 2-я (ΔT ≥ 2 °C) = ещё и наклон |
-| `0x000A` | ChannelStatus | uint8 | read + report | bit0 датчик присутствует; bit1 ошибка чтения; bit2 ошибка шины; bit3 шумный контакт геркона |
-| `0x000B` | DeviceStatus | uint8 | read + report (EP1) | bit0 LP-ядро перезапускалось страховкой; 1–7 резерв |
+| `0x0001` | MillilitersPerPulse | uint32 | read/write + persist | мл на импульс; default 10000 = 10 л/имп |
+| `0x0002` | SetCurrentVolumeMl | uint48 | write (действие) | «сейчас на счётчике X мл» → устройство само пересчитывает смещение (`base = X − посчитано`) |
+| `0x0003` | BoardType | uint8 | read-only | вариант платы (репортится на join) |
+| `0x0004` | BatteryVoltageMv | uint16 | read + report | напряжение батареи, мВ |
+| `0x0005` | PressureSetPointMbar | uint16 | write (действие) | «сейчас давление X мбар» → снять текущий raw как точку калибровки: 0 = ноль, >0 = опорная |
+| `0x0006` | TempSetPoint | int16 (0.01 °C) | write (действие) | «сейчас температура X» → 1-я точка = смещение, 2-я (ΔT ≥ 2 °C) = ещё и наклон |
+| `0x0007` | ChannelStatus | uint8 | read + report | bit0 датчик присутствует; bit1 ошибка чтения; bit2 ошибка шины; bit3 зарезервирован |
+| `0x0008` | DeviceStatus | uint8 | read + report (EP1) | bit0 LP-ядро перезапускалось страховкой; 1–7 резерв |
 
 Кластер manufacturer-specific (ID 0xFC00); атрибуты зарегистрированы БЕЗ
 manufacturer code (std-паттерн) — z2m читает/пишет по числовым ID.
-Write-действия (`LeakAck`, `SetCurrentVolumeMl`, `PressureSetPointMbar`,
+Write-действия (`SetCurrentVolumeMl`, `PressureSetPointMbar`,
 `TempSetPoint`) в колбэке только ставят флаг/сохраняют значение: чтение I2C
 и NVS делает цикл (сервисное окно, раздел 20). Формула давления — прежняя
 двухточечная, но точки снимает устройство само; математика — `calib_core`
@@ -730,19 +731,20 @@ Write-действия (`LeakAck`, `SetCurrentVolumeMl`, `PressureSetPointMbar`,
 - Файл конвертера кладётся в `external_converters/` (рядом с
   `configuration.yaml`).
 - `zigbeeModel` = `Vedga Smart Meter`, `vendor` = `Vedga`, `ota: true`.
-- Показывает `water_1`/`water_2` (**м³, 3 знака**), `flow_1/2` (л/ч),
-  `leak_1/2`, `leak_after_minutes_1/2` (мин, default 120), `flow_window_1/2`,
-  `pulses_1/2`, `location_1/2`, `board` (вариант платы), `battery_mv`
-  (точное напряжение батареи в мВ, diagnostic), `battery`/`voltage`
-  (стандартные, напряжение в вольтах).
-- **Действия (v16, set-point, раздел 20):** `current_1/2` (м³ с циферблата —
-  устройство само пересчитает смещение), `pressure_cal_1/2` (мбар: 0 = снять
-  точку нуля, >0 = опорную точку), `temp_cal_1/2` (°C: 1-я запись = смещение,
-  2-я при другой температуре = ещё и наклон), `leak_ack_1/2`. Работают в
+- Показывает `water_1`/`water_2` (**м³, 4 знака**), `pulses_1/2`,
+  `pressure_bar_1/2` (бар), `temperature_1/2` (°C),
+  `liters_per_pulse_1/2` (вес импульса, л), `location_1/2`, `board` (вариант
+  платы), `battery_mv` (точное напряжение батареи в мВ, diagnostic),
+  `battery`/`voltage` (стандартные, напряжение в вольтах).
+- **Действия (set-point, раздел 20):** `current_1/2` (м³ с циферблата —
+  устройство само пересчитает смещение), `pressure_cal_1/2` (бар: 0 = снять
+  точку нуля, >0 = опорная точка), `temp_cal_1/2` (°C: 1-я запись = смещение,
+  2-я при другой температуре = ещё и наклон). Работают в
   **сервисном окне** по BOOT (короткие нажатия BOOT; иначе команда до
   спящего устройства не доходит).
-- **Диагностика (v16):** `channel_status_1/2` + binary `sensor_present_1/2`,
-  `sensor_error_1/2`, `counter_noisy_1/2`; `device_status` + binary
+- **Диагностика:** `channel_status_1/2` + binary `sensor_present_1/2`,
+  `sensor_error_1/2`; `check_meter_1/2` (binary: шумный контакт геркона —
+  стандартный Metering `Status` bit0 CheckMeter); `device_status` + binary
   `device_lp_restarted` (EP1).
 - **Отчёты — только изменённое** (плюс полный раз в час и после входа в сеть):
   z2m хранит последние значения, поэтому это штатно; latency последнего
@@ -751,9 +753,22 @@ Write-действия (`LeakAck`, `SetCurrentVolumeMl`, `PressureSetPointMbar`,
   `pressure_ref_raw_*`, `pressure_ref_mbar_*`, `temp_offset_*`, `temp_scale_*`,
   `base_*` (→ `current_*`), `leak_after_hours_*` (→ минуты), `lp_restarts`
   (→ бит `device_status`), `radio_active_permille` (0.16.0).
-- Версия конвертера — **16** (IDs атрибутов 0xFC00 перенумерованы и заморожены;
+- Удалены в v20: `flow_1/2`, `leak_1/2`, `leak_after_minutes_1/2`,
+  `flow_window_1/2`, `leak_ack_1/2`, `counter_noisy_1/2` (шумный геркон →
+  Metering `Status` bit0 CheckMeter → `check_meter_1/2`); причина — 1 импульс
+  = 10 л (раздел 24).
+- Удалены в v21: `pressure_1/2` (кПа) — дубль `pressure_bar_1/2`, один датчик
+  давления на канал.
+- **HA-метаданные (v21):** z2m берёт `device_class`/`state_class` из
+  встроенной таблицы по **имени expose** (`water_consumed`, `temperature`…);
+  имена с суффиксом эндпоинта в неё не попадают, а exposes API этих полей не
+  имеет. Конвертер задаёт их через `meta.overrideHaDiscoveryPayload`:
+  `water_1/2` → `water`/`total_increasing` (долгосрочная статистика и
+  дашборд «Энергия»), `pressure_bar_1/2` → `pressure`/`measurement`,
+  `temperature_1/2` → `temperature`/`measurement` (раздел 24).
+- Версия конвертера — **21** (IDs атрибутов 0xFC00 заморожены с 0.20.0;
   bump версии заставляет z2m заново выполнить configure на устройстве).
-- **Вариант платы** определяется атрибутом `BoardType` (0xFC00/0x0006): конвертер
+- **Вариант платы** определяется атрибутом `BoardType` (0xFC00/0x0003): конвертер
   маппит `1→devkitc1`, `2→supermini`. При появлении новых ревизий — добавить в
   `BOARD_NAMES` в конвертере.
 - configure (и чтение `board`) выполняется **только при подключении
@@ -762,11 +777,13 @@ Write-действия (`LeakAck`, `SetCurrentVolumeMl`, `PressureSetPointMbar`,
   (или bump `version` конвертера: z2m сам пере-конфигурирует устройства при
   следующем событии lastSeen/announce).
 - **Кластер Metering `0x0702` в herdsman называется `seMetering`**, атрибуты:
-  `currentSummDelivered` (сырые мл), `instantaneousDemand` (л/ч), `status`
-  (bit0 — протечка). Не `msMetering`/`currentSummationDelivered`.
-- Reporting: устройство само настраивает min 1 с / max 3600 с для суммации,
-  min 60 с для расхода/статуса; z2m переопределяет через Configure Reporting
-  (конвертер тоже настраивает).
+  `currentSummDelivered` (сырые мл), `status` (bit0 — CheckMeter/шумный
+  геркон). Не `msMetering`/`currentSummationDelivered`.
+- Reporting: configure конвертера настраивает Configure Reporting
+  (currentSummDelivered, status, pulseCount, channelStatus, battery_mv,
+  давление/температура/батарея), но реальный путь в deep-sleep прошивке —
+  явные отчёты устройства «только изменённое»; записи, созданные
+  Configure Reporting до перезагрузки устройства, кадров не доставляют.
 - Батарея `0xFF` (АЦП выключен) в конвертере фильтруется, чтобы не показывать
   фиктивные 127 %.
 - Кастомный кластер `0xFC00` z2m видит как неизвестный numeric-кластер:
@@ -1363,7 +1380,7 @@ Namespace `vedga` — только счётчики и настройки. По�
 
 | Модуль | Ключи | Задача-владелец | Триггер |
 |---|---|---|---|
-| `meter.c` `meter_persist_locked` | `m{1,2}_cnt/base/ppl/leak/win/lflag` | `meter` | дебаунс: 5 с после импульса / 60 с при потоке; leak-latch — сразу |
+| `meter.c` `meter_persist_locked` | `m{1,2}_cnt/base/mlpp` | цикл (wake_mgr `apply_delta`) | каждый цикл при ненулевой дельте (0.20.0; ключи `ppl/leak/win/lflag` удалены, чистятся factory reset) |
 | `main.c` `location_persist` | `m{1,2}_loc` | `ctrl` (через `CTRL_SAVE_LOCATION`) | запись LocationDescription из z2m |
 | `pressure.c` `pressure_persist_dirty` | `p{1,2}_zero/refraw/refmbar/toff` | `pressure` (task notification) | запись калибровки из z2m |
 | `meter.c` `meter_erase_nvs` | `erase_all` | `ctrl` | factory reset |
@@ -1463,9 +1480,9 @@ cd firmware
 VEDGA_SELFTEST=1 ./tools/build.sh devkitc1 build flash
 ```
 
-Текущее покрытие: host **43** (lpc_core 14 + wake_core 29: отчёты/тень/
-инвалидация/flow-кольцо/план сна/предел цикла/сетевая машина), конвертер
-**22**, стенд `ALL_TESTS_PASS`, самотест прошивки `SELF_TEST_PASS`.
+Текущее покрытие: host **51** (lpc_core 14 + wake_core 25: отчёты/тень/
+инвалидация/план сна/предел цикла/сетевая машина + calib_core 12), конвертер
+**28**, стенд `ALL_TESTS_PASS`, самотест прошивки `SELF_TEST_PASS`.
 
 ## 18. Задание на разработку: LPC — счётчики, таймеры, протокол с HPC
 
@@ -2163,7 +2180,9 @@ unjoined → проверка «импульс = полный цикл, засч
 индикация, отдельная оптимизация позже. Энергия: ~2.5 мА·ч на использование.
 
 ### 20.2. Атрибуты 0xFC00 — новая нумерация, **IDs замораживаются**
-(дальше ID не меняются и не переиспользуются; новые — следующие свободные)
+(дальше ID не меняются и не переиспользуются; новые — следующие свободные.
+0.20.0: перенумерация без дыр после удаления flow/leak — см. раздел 24;
+таблица ниже историческая, для 0.17.0)
 
 | ID | Атрибут | Тип / доступ | Смысл |
 |---|---|---|---|
@@ -2572,3 +2591,89 @@ debug-конвертер `vedga_smart_meter_debug.mjs`) удалён. Сохра
 `ChannelStatus` bit4 удалены из прошивки и конвертера (v19). Release-сборки
 обеих плат без эксперимента; debug-сборка по-прежнему несёт эксперимент за
 `CONFIG_VEDGA_RIPPLE_EXPERIMENT`.
+
+
+---
+
+## 24. Удаление flow/leak, перенумерация 0xFC00, CheckMeter в Metering Status (0.20.0)
+
+Дата: 2026-12-11. Конвертер **v20**, прошивка **0.20.0** (`0x14000000`,
+APP_VERSION 29). **Причина:** после перехода на 1 импульс = 10 л (раздел 23)
+обе функции потеряли практический смысл и в deep-sleep прошивке фактически не
+работали:
+
+- **Расход** (`InstantaneousDemand` + окно `FlowWindowSeconds`): корзина
+  кольца — период пробуждения 60 с, квант — один импульс: **600 л/ч**;
+  значение пересчитывалось только при приходе импульса (`apply_delta()` выходил
+  при нулевой дельте), поэтому каждые 10 л давали фиктивную вспышку
+  `flow_N: 0 → 600 → 0` независимо от реального расхода. Настройками не
+  лечится: минимальное окно = период, максимум (3600 с) — среднее за час с
+  квантом 10 л/ч, что HA считает по истории объёма лучше.
+- **Протечка** (`LeakAfterMinutes`/`LeakAck`): защёлка требовала второй импульс
+  не раньше чем через `leak_after_min` минут после первого **в одной загрузке**
+  (`flow_start_us` — обычная RAM, обнуляется при каждом пробуждении), а
+  бодрствующие сессии ≤ 5 мин (сервисное окно). При дефолте 120 мин — никогда;
+  при пороге < 5 мин — ложные срабатывания от двух обычных водоразборов.
+- Попутно: старый флаг протечки жил в bit0 `Status`, что по стандарту для воды
+  означает «CheckMeter» (стандартный LeakDetect — bit5).
+
+### Реализация
+
+- Удалены на устройстве: Metering `InstantaneousDemand` (0x0400),
+  `DemandFormatting` (0x0304); 0xFC00 `LeakAfterMinutes`/`LeakAck`/
+  `FlowWindowSeconds` (0x0002–0x0004 старой нумерации); кольцо расхода в
+  `wake_core` (−1 КБ RTC RAM); NVS-ключи `m{1,2}_leak/win/lflag` (на импульс —
+  3 NVS-записи вместо 6); мёртвые константы `VEDGA_REPORT_MIN_S/MAX_S`,
+  `VEDGA_SUMMATION_REPORT_DELTA_ML`, `VEDGA_DEMAND_REPORT_DELTA_LPH`.
+- **Шумный геркон перенесён в стандартный `Status`**: bit0 CheckMeter
+  (`EZB_ZCL_METERING_WATER_CHECK_METER`), значение считается живьём из
+  `lpc_link_series_max() >= VEDGA_COUNTER_NOISY_SERIES`;
+  `meter_report_ep()` записывает его в атрибут под уже взятым Zigbee-lock
+  перед явными отчётами — иначе отчёт ушёл бы со значением, засеянным при
+  загрузке, а тень запомнила бы новое, и изменение потерялось бы до
+  следующего boot'а. `ChannelStatus` — только биты датчика, bit3
+  зарезервирован. `DeviceStatus` — без изменений (состояние устройства на оба
+  канала, а не одного счётчика).
+- **0xFC00 перенумерован без дыр** (0x0000–0x0008) и заморожен снова,
+  следующий свободный — 0x0009 (раздел 8.4). Конвертер **v20**:
+  `check_meter_1/2` вместо `counter_noisy_*`, без flow/leak; configure без
+  чтения/настройки удалённых атрибутов.
+- **`WAKE_CORE_MAGIC`/`wake_core_state_ok()` удалены**: валидность
+  RTC-состояния цикла определяется причиной сброса
+  (`cold = reason != ESP_RST_DEEPSLEEP`), из сна другая прошивка стартовать не
+  может; сторож-таймер LPC — обычный deep-sleep wake (тот же критерий, что в
+  `lpc_link.c` для состояния LP, комментарий там прямо называет сторож).
+- Отчёт группы счётчика — 3 кадра (объём, статус, импульсы) вместо 4.
+- Тесты: host **51** (lpc 14 + wake 25 + calib 12), конвертер **28**; сборки
+  обеих плат — OK.
+
+### Переход
+
+- Обновлять только парой «конвертер v20 + прошивка 0.20.0» (на объекте стоит
+  0.13.0). Пока конвертер новый, а прошивка старая: `board`, `battery_mv`,
+  `channel_status_*` — мусор, `current_*`/`pressure_cal_*`/`temp_cal_*` не
+  применяются; `water_*`, `pulses_*`, давление и температура корректны. В этом
+  окне устройство не калибровать.
+- NVS-ключи `m*_leak/win/lflag` чистятся factory reset (пользователь делает
+  после прошивки; заодно чистая пара с конвертером v20).
+- Если когда-нибудь понадобится расход — считать по интервалу между импульсами
+  (10 л / Δt), а не по окну; защита от протечек — сторона HA (ночной расход /
+  непрерывное потребление), устройство отдаёт каждый импульс за секунды.
+
+### Конвертер v21 (11.12): Home Assistant метаданные и один датчик давления
+
+Без `state_class` HA не ведёт долгосрочную статистику
+(`statistics_metadata_missing`), и водные датчики не попадали в дашборд
+«Энергия». z2m берёт `device_class`/`state_class` из встроенной таблицы по
+**имени expose** (`water_consumed` и т.п.); имена с суффиксом эндпоинта в неё
+не попадают, а exposes API z2m 2.14 этих полей не имеет (`withHomeAssistant`
+умеет только `deviceClass` и удаляет `name` сущности). Решение —
+`meta.overrideHaDiscoveryPayload` (поддерживаемый API, используется
+официальными конвертерами lumi/bosch): `water_1/2` → `water` /
+`total_increasing`, `pressure_bar_1/2` → `pressure` / `measurement`,
+`temperature_1/2` → `temperature` / `measurement`. `pressure_1/2` (кПа)
+удалены — дубль `bar` (сырое значение 0,1 кПа = 0,0001 бар, потерь точности
+нет). Нюансы: долгосрочная статистика начинается с момента обновления
+(ретроактивно нет); синхронизация показаний вверх (`current_N`) засчитывается
+как расход, вниз — как сброс счётчика. `pulses_1/2` и `battery_mv` метаданных
+не получили (диагностика; `battery`/`voltage` уже отслеживаются стандартно).
