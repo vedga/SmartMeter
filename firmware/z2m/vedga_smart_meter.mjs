@@ -60,6 +60,15 @@ const HA_METADATA = {
     temperature_2: {device_class: 'temperature', state_class: 'measurement'},
 };
 
+/* The number properties that get the box input mode (see the hook below):
+ * the SET-only exposes. Matched by the property in value_template. */
+const NUMBER_BOX_MODE = [
+    'current_1', 'current_2',
+    'pressure_cal_1', 'pressure_cal_2',
+    'temp_cal_1', 'temp_cal_2',
+    'liters_per_pulse_1', 'liters_per_pulse_2',
+];
+
 const writeCustom = async (entity, attribute, value, type) => {
     // NOTE: attributes are registered without a manufacturer code (Espressif
     // custom cluster pattern) — frames must NOT carry a manufacturer code,
@@ -243,9 +252,19 @@ const definition = {
             }
 
             /* "number" entities (the SET-only exposes): HA renders a slider by
-             * default — useless for these ranges, force the typed input. */
+             * default — useless for these ranges, force the typed input.
+             * v23: matched explicitly. The blanket command_topic check of v22
+             * also hit text.location_1/2 — the text platform has no "mode",
+             * HA rejected those payloads and the locations went
+             * restored/unavailable. */
             if (payload.command_topic && payload.device_class !== 'firmware') {
-                payload.mode = 'box';
+                const template = payload.value_template ?? '';
+                for (const property of NUMBER_BOX_MODE) {
+                    if (template.includes(`"${property}"`)) {
+                        payload.mode = 'box';
+                        break;
+                    }
+                }
                 return;
             }
 
@@ -308,8 +327,13 @@ const definition = {
      *       rejected the entity), all "number" entities are forced to the box
      *       input mode, and the update entity renders the semantic version
      *       (0.X.Y) instead of the raw Zigbee file version. temp_cal_1/2
-     *       range set to the sensor span (-40..150 C). */
-    version: '22',
+     *       range set to the sensor span (-40..150 C).
+     * v23: fixed the v22 regression — mode:box was applied to every payload
+     *       with a command topic, including text.location_1/2, whose platform
+     *       has no "mode": HA rejected those payloads and the locations went
+     *       restored/unavailable. Now only the number properties in
+     *       NUMBER_BOX_MODE get the box input. */
+    version: '23',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),

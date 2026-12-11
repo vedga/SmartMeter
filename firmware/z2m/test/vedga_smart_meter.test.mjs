@@ -85,8 +85,8 @@ test('endpoint map keeps the _1/_2 suffix routing', () => {
     assert.deepEqual(definition.endpoint({}), {default: 1, '1': 1, '2': 2});
 });
 
-test('converter version is v22 (HA discovery fixes: number.current, update versions)', () => {
-    assert.equal(definition.version, '22');
+test('converter version is v23 (mode:box regression fixed)', () => {
+    assert.equal(definition.version, '23');
 });
 
 test('custom-cluster fromZigbee matches the decimal cluster name', () => {
@@ -310,11 +310,30 @@ test('overrideHaDiscoveryPayload forces box mode on number entities, leaves thei
     assert.equal(number.device_class, undefined);
     assert.equal(number.state_class, undefined);
 
+    const cal = haPayload('pressure_cal_1', {command_topic: true});
+    apply(cal);
+    assert.equal(cal.mode, 'box');
+
     /* Sensors that are not in the table keep whatever z2m derived. */
     const battery = haPayload('battery', {device_class: 'battery', state_class: 'measurement'});
     apply(battery);
     assert.equal(battery.mode, undefined);
     assert.deepEqual(battery, {device_class: 'battery', state_class: 'measurement', value_template: battery.value_template});
+});
+
+test('overrideHaDiscoveryPayload does not touch text entities (v22 regression)', () => {
+    const apply = definition.meta.overrideHaDiscoveryPayload;
+
+    /* text.location_1/2: the text platform has no "mode", HA rejected the
+     * whole payload when v22 added it (locations went restored/unavailable). */
+    const location = haPayload('location_1', {command_topic: true, state_topic: true});
+    apply(location);
+    assert.equal(location.mode, undefined);
+    assert.deepEqual(Object.keys(location).sort(), ['command_topic', 'state_topic', 'value_template']);
+
+    const location2 = haPayload('location_2', {command_topic: true, state_topic: true});
+    apply(location2);
+    assert.equal(location2.mode, undefined);
 });
 
 test('overrideHaDiscoveryPayload renders the semantic version in the update entity', () => {
