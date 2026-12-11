@@ -17,6 +17,11 @@
  * v21: HA long-term statistics metadata (device_class/state_class) injected
  * via meta.overrideHaDiscoveryPayload; the duplicate kPa pressure properties
  * (pressure_1/2) were removed — one pressure entity per channel (bar).
+ *
+ * v22: HA discovery fixes — current_1/2 expose a range HA accepts (step >=
+ * 0.001 for m³, explicit 0..99999.999), all number entities are forced to the
+ * box input mode, the update entity renders the semantic version instead of
+ * the raw Zigbee file version, temp_cal_1/2 span the sensor range.
  */
 
 import test from 'node:test';
@@ -80,8 +85,8 @@ test('endpoint map keeps the _1/_2 suffix routing', () => {
     assert.deepEqual(definition.endpoint({}), {default: 1, '1': 1, '2': 2});
 });
 
-test('converter version is v21 (HA statistics metadata, kPa pressure removed)', () => {
-    assert.equal(definition.version, '21');
+test('converter version is v22 (HA discovery fixes: number.current, update versions)', () => {
+    assert.equal(definition.version, '22');
 });
 
 test('custom-cluster fromZigbee matches the decimal cluster name', () => {
@@ -294,19 +299,69 @@ test('overrideHaDiscoveryPayload adds HA statistics metadata to state sensors', 
     }
 });
 
-test('overrideHaDiscoveryPayload leaves SET entities and unknown sensors alone', () => {
+test('overrideHaDiscoveryPayload forces box mode on number entities, leaves their values alone', () => {
     const apply = definition.meta.overrideHaDiscoveryPayload;
 
     /* SET-only exposes become "number" entities (command_topic). */
-    const number = haPayload('current_1', {command_topic: true, unit_of_measurement: 'm³'});
+    const number = haPayload('current_1', {command_topic: true, unit_of_measurement: 'm³',
+        value_min: 0, value_max: 99999.999, value_step: 0.001});
     apply(number);
+    assert.equal(number.mode, 'box');
     assert.equal(number.device_class, undefined);
     assert.equal(number.state_class, undefined);
 
     /* Sensors that are not in the table keep whatever z2m derived. */
     const battery = haPayload('battery', {device_class: 'battery', state_class: 'measurement'});
     apply(battery);
+    assert.equal(battery.mode, undefined);
     assert.deepEqual(battery, {device_class: 'battery', state_class: 'measurement', value_template: battery.value_template});
+});
+
+test('overrideHaDiscoveryPayload renders the semantic version in the update entity', () => {
+    const apply = definition.meta.overrideHaDiscoveryPayload;
+
+    /* The template z2m 2.14.3 generates for the update entity. */
+    const raw = `{% if "update" in value_json %}` +
+        `{"latest_version":"{{ value_json['update']['latest_version'] }}",` +
+        `"installed_version":"{{ value_json['update']['installed_version'] }}",` +
+        `"update_percentage":{{ value_json['update'].get('progress', 'null') }},` +
+        `"in_progress":{{ (value_json['update'].get('state') == 'updating')|lower }}}{% endif %}`;
+    const payload = {device_class: 'firmware',
+        command_topic: 'zigbee2mqtt/bridge/request/device/ota_update/update',
+        value_template: raw};
+    apply(payload);
+
+    /* Raw passthrough is gone, the semantic-version expression is in. */
+    assert.ok(!payload.value_template.includes(`{{ value_json['update']['latest_version'] }}`));
+    assert.ok(!payload.value_template.includes(`{{ value_json['update']['installed_version'] }}`));
+    assert.match(payload.value_template, /'0\.%d\.%d' % \(v \/\/ 16777216, \(v \/\/ 65536\) % 256\)/);
+    assert.ok(payload.value_template.includes('update_percentage')); /* the rest is kept */
+    assert.ok(payload.value_template.includes('in_progress'));
+
+    /* The Jinja expression must mirror this computation of the OTA version
+     * scheme [minor][patch]0000: 0x14000000 is "0.20.0". */
+    const toSemantic = (v) => `0.${v >>> 24}.${(v >>> 16) & 255}`;
+    assert.equal(toSemantic(0x14000000), '0.20.0');
+});
+
+test('current_1/2 expose a range HA accepts (step >= 0.001 for m³)', () => {
+    for (const prop of ['current_1', 'current_2']) {
+        const exp = definition.exposes.find((e) => e.property === prop);
+        assert.ok(exp, `${prop} expose`);
+        assert.equal(exp.value_min, 0);
+        assert.equal(exp.value_max, 99999.999);
+        assert.equal(exp.value_step, 0.001);
+        assert.equal(exp.access, 2); /* ea.SET */
+    }
+});
+
+test('temp_cal_1/2 span the sensor range (-40..150 C)', () => {
+    for (const prop of ['temp_cal_1', 'temp_cal_2']) {
+        const exp = definition.exposes.find((e) => e.property === prop);
+        assert.ok(exp, `${prop} expose`);
+        assert.equal(exp.value_min, -40);
+        assert.equal(exp.value_max, 150);
+    }
 });
 
 test('new v16 set-point properties are exposed as write-only', () => {

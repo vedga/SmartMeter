@@ -227,10 +227,30 @@ const definition = {
     description: 'Two water meters: m³ totals, pressure and temperature sensors',
     ota: true,
     meta: {
-        /* Inject the HA statistics metadata above. SET-only exposes become
-         * "number" entities (command_topic present) — they are not sensors. */
         overrideHaDiscoveryPayload: (payload) => {
-            if (payload.command_topic) return;
+            /* The update entity: z2m passes the raw Zigbee file version (e.g.
+             * 335544320 = 0x14000000) straight into HA. Render the semantic
+             * version instead (the OTA scheme is [minor][patch]0000, AGENTS
+             * section 10). Surgical replace: if z2m ever changes the template
+             * shape, this no-ops and the raw versions stay. */
+            if (payload.device_class === 'firmware' && typeof payload.value_template === 'string') {
+                const semantic = (name) => `{% set v = value_json['update']['${name}'] | int %}` +
+                    `{{ 'unknown' if v < 0 else '0.%d.%d' % (v // 16777216, (v // 65536) % 256) }}`;
+                payload.value_template = payload.value_template
+                    .replace(`{{ value_json['update']['latest_version'] }}`, semantic('latest_version'))
+                    .replace(`{{ value_json['update']['installed_version'] }}`, semantic('installed_version'));
+                return;
+            }
+
+            /* "number" entities (the SET-only exposes): HA renders a slider by
+             * default — useless for these ranges, force the typed input. */
+            if (payload.command_topic && payload.device_class !== 'firmware') {
+                payload.mode = 'box';
+                return;
+            }
+
+            /* Inject the HA statistics metadata (see HA_METADATA above).
+             * State-only exposes are sensors; the rest is left as z2m built it. */
             const template = payload.value_template ?? '';
             for (const [property, metadata] of Object.entries(HA_METADATA)) {
                 if (template.includes(`"${property}"`)) {
@@ -282,8 +302,14 @@ const definition = {
      *       injected via overrideHaDiscoveryPayload — water_1/2 (water,
      *       total_increasing, Energy dashboard), pressure_bar_1/2 (pressure),
      *       temperature_1/2 (temperature). Removed the duplicate kPa
-     *       pressure_1/2 properties — one pressure entity per channel. */
-    version: '21',
+     *       pressure_1/2 properties — one pressure entity per channel.
+     * v22: HA discovery fixes — number.current_1/2 got a range HA accepts
+     *       (step >= 0.001 for m³, explicit 0..99999.999; the 1..100 defaults
+     *       rejected the entity), all "number" entities are forced to the box
+     *       input mode, and the update entity renders the semantic version
+     *       (0.X.Y) instead of the raw Zigbee file version. temp_cal_1/2
+     *       range set to the sensor span (-40..150 C). */
+    version: '22',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -303,17 +329,23 @@ const definition = {
             .withDescription('Meter 1: pulse weight, litres per impulse (10 = 1 impulse per 10 l)'),
         e.numeric('liters_per_pulse_2', ea.ALL).withUnit('L').withValueMin(0.1).withValueMax(1000).withValueStep(0.1)
             .withDescription('Meter 2: pulse weight, litres per impulse (10 = 1 impulse per 10 l)'),
-        e.numeric('current_1', ea.SET).withUnit('m³').withValueStep(0.0001)
+        /* HA constraints for m³ numbers: step >= 0.001 (0.0001 made HA reject
+         * the whole discovery), and HA defaults are min 1 / max 100 — a water
+         * meter can legitimately read more, so the range is explicit.
+         * 0.001 m³ = 1 l, finer than the 10 l pulse. */
+        e.numeric('current_1', ea.SET).withUnit('m³').withValueMin(0).withValueMax(99999.999).withValueStep(0.001)
             .withDescription('Meter 1: enter the reading on the dial to sync'),
-        e.numeric('current_2', ea.SET).withUnit('m³').withValueStep(0.0001)
+        e.numeric('current_2', ea.SET).withUnit('m³').withValueMin(0).withValueMax(99999.999).withValueStep(0.001)
             .withDescription('Meter 2: enter the reading on the dial to sync'),
         e.numeric('pressure_cal_1', ea.SET).withUnit('bar').withValueMin(0).withValueStep(0.001)
             .withDescription('Sensor 1: the pressure is now X bar (0 → zero point; service window)'),
         e.numeric('pressure_cal_2', ea.SET).withUnit('bar').withValueMin(0).withValueStep(0.001)
             .withDescription('Sensor 2: the pressure is now X bar (0 → zero point; service window)'),
-        e.numeric('temp_cal_1', ea.SET).withUnit('°C')
+        /* Sensor span (JHM1200): without min/max HA defaults to 1..100 °C,
+         * which blocks 0.x and negative temperatures. */
+        e.numeric('temp_cal_1', ea.SET).withUnit('°C').withValueMin(-40).withValueMax(150)
             .withDescription('Sensor 1: the temperature is now X (service window)'),
-        e.numeric('temp_cal_2', ea.SET).withUnit('°C')
+        e.numeric('temp_cal_2', ea.SET).withUnit('°C').withValueMin(-40).withValueMax(150)
             .withDescription('Sensor 2: the temperature is now X (service window)'),
         e.numeric('pulses_1', ea.STATE).withDescription('Meter 1 pulse count').withCategory('diagnostic'),
         e.numeric('pulses_2', ea.STATE).withDescription('Meter 2 pulse count').withCategory('diagnostic'),
