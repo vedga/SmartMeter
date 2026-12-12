@@ -14,13 +14,13 @@
 /* ZCL character strings are length-prefixed. */
 #define VEDGA_MANUFACTURER_NAME "\x05" "Vedga"
 #define VEDGA_MODEL_IDENTIFIER  "\x11" "Vedga Smart Meter"
-#define VEDGA_DATE_CODE         "\x08" "20261207"
+#define VEDGA_DATE_CODE         "\x08" "20261212"
 
 /* Plain firmware version string (for logs); keep in sync with the length prefix. */
-#define VEDGA_FW_VERSION  "0.20.0"
+#define VEDGA_FW_VERSION  "0.21.0"
 #define VEDGA_SW_BUILD_ID "\x06" VEDGA_FW_VERSION
 
-#define VEDGA_APP_VERSION 29
+#define VEDGA_APP_VERSION 30
 
 /* ------------------------------------------------------------------------- */
 /* Board selection (pins, LED layout, console, OTA image type)               */
@@ -66,6 +66,17 @@
 /* Fast poll interval used right after network activity, in milliseconds. */
 #define VEDGA_FAST_POLL_INTERVAL_MS 200
 
+/* ------------------------------------------------------------------------- */
+/* Device wall clock (ZCL Time, task 25)                                     */
+/* ------------------------------------------------------------------------- */
+/* Pull the coordinator's clock once per hour; while the clock is not valid
+ * (right after a boot) retry in every networked cycle instead. No repeats
+ * inside one cycle: a lost answer is retried in the next slot, the discovery
+ * runs on every sync (the device cannot distinguish a lost answer from a
+ * moved server). */
+#define VEDGA_TIME_SYNC_PERIOD_S 3600
+#define VEDGA_TIME_SYNC_RETRY_S  60
+
 /* Pressure/temperature sampling period, seconds. 60 s is the production value
  * (water pressure changes slowly, the sensors are nearly free energy-wise);
  * shorter values are for bench tests only. */
@@ -87,7 +98,7 @@
 /* ZCL file version: [app release][app build][stack release][stack build].
  * 0.12.5 -> app 0.12 / build 5; stack 0.0 / build 0. Must increase monotonically.
  * VEDGA_OTA_IMAGE_TYPE (per board) comes from the board header above. */
-#define VEDGA_OTA_FILE_VERSION  0x14000000u
+#define VEDGA_OTA_FILE_VERSION  0x15000000u
 
 /* ------------------------------------------------------------------------- */
 /* Endpoints                                                                 */

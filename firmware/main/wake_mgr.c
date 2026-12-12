@@ -16,6 +16,7 @@
 #include "report_mgr.h"
 #include "ota.h"
 #include "status_led.h"
+#include "time_sync.h"
 #include "wake_core.h"
 
 #include "esp_attr.h"
@@ -460,6 +461,10 @@ void wake_mgr_run(void)
     const bool cold = (reason != ESP_RST_DEEPSLEEP);
     if (cold) {
         wake_core_reset(&s_state);
+        /* The wall clock too: after a RESET/power-on the RTC reference is
+         * gone, so the clock is invalid until the next sync from the
+         * coordinator (a deep-sleep wake keeps it). */
+        time_sync_reset(cold);
     }
 
     /* A user-initiated boot — power-on or the EN/RESET button (both report
@@ -552,6 +557,16 @@ void wake_mgr_run(void)
         if (fresh_join && status_led_mode() == LED_MODE_SERVICE) {
             status_led_set_mode(LED_MODE_OFF);
         }
+
+        /* Pull the coordinator's clock (task 25): the first networked cycle
+         * after a boot, then hourly. Both the request and the answer live in
+         * this awake window. The sync needs a fast poll: after the settle the
+         * cadence is the 3-s keepalive and the answer would miss the window
+         * (measured 12.12: the match desc response took ~1.6 s). Runs before
+         * the OTA query so the extra awake time is shared with it. */
+        set_poll_fast(true);
+        time_sync_poll(now_rtc());
+        set_poll_fast(false);
 
         /* Ask the coordinator for a newer image (throttled inside ota.c): the
          * server cannot push an Image Notify to a sleeping device, so the

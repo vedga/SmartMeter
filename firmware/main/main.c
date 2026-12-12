@@ -23,6 +23,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#include "time_sync.h"
 
 #if VEDGA_LED_TEST && VEDGA_CONSOLE_USB
 #include "driver/usb_serial_jtag.h"
@@ -40,6 +41,7 @@
 #include "ezbee/zcl/cluster/metering_desc.h"
 #include "ezbee/zcl/cluster/ota_upgrade_desc.h"
 #include "ezbee/zcl/cluster/power_config_desc.h"
+#include "ezbee/zcl/cluster/time_desc.h"
 #include "ezbee/zcl/zcl_desc.h"
 #include "ezbee/zdo/zdo_dev_srv_disc.h"
 
@@ -562,6 +564,70 @@ static void add_ota_cluster(ezb_af_ep_desc_t ep_desc)
     ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
 }
 
+/**
+ * ZCL Time cluster (0x000A, task 25): server = the standard attributes a
+ * client reads (Time, TimeStatus, TimeZone/DST rule, LocalTime, LastSetTime),
+ * client = the hourly pull of the coordinator's clock. The values are seeded
+ * from the RTC state, so a read right after the join returns the real clock
+ * (0xFFFFFFFF = not synced yet). LocalTime and TimeStatus are marked
+ * reportable (the explicit report of the wake cycle, WAKE_GROUP_TIME).
+ */
+static void add_time_cluster(ezb_af_ep_desc_t ep_desc)
+{
+    time_sync_values_t v;
+    time_sync_values(&v);
+
+    const ezb_zcl_time_cluster_server_config_t cfg = {
+        .time        = v.utc_s,
+        .time_status = v.status,
+    };
+    ezb_zcl_cluster_desc_t desc = ezb_zcl_time_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_SERVER);
+
+    /* StandardTime = Time + TimeZone; LocalTime is the synced local offset
+     * applied (kept by the interface/report path, see time_sync.c). */
+    int32_t  zone          = v.zone_s;
+    uint32_t dst_start     = v.dst_start;
+    uint32_t dst_end       = v.dst_end;
+    int32_t  dst_shift     = v.dst_shift;
+    uint32_t standard_time = v.utc_s + (uint32_t)v.zone_s;
+    uint32_t local_time    = v.local_s;
+    uint32_t last_set      = v.last_set_s;
+
+    /* Optional attributes: the return codes are the E1 evidence (which of
+     * them the lib already registers itself). */
+    const struct {
+        uint16_t    id;
+        const char *name;
+        const void *value;
+    } attrs[] = {
+        {EZB_ZCL_ATTR_TIME_TIME_ZONE_ID,     "TimeZone",    &zone},
+        {EZB_ZCL_ATTR_TIME_DST_START_ID,     "DstStart",    &dst_start},
+        {EZB_ZCL_ATTR_TIME_DST_END_ID,       "DstEnd",      &dst_end},
+        {EZB_ZCL_ATTR_TIME_DST_SHIFT_ID,     "DstShift",    &dst_shift},
+        {EZB_ZCL_ATTR_TIME_STANDARD_TIME_ID, "StandardTime", &standard_time},
+        {EZB_ZCL_ATTR_TIME_LOCAL_TIME_ID,    "LocalTime",   &local_time},
+        {EZB_ZCL_ATTR_TIME_LAST_SET_TIME_ID, "LastSetTime", &last_set},
+    };
+
+    char results[sizeof(attrs) / sizeof(attrs[0]) * 16 + 1];
+    size_t pos = 0;
+    for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
+        const ezb_err_t arc = ezb_zcl_time_cluster_desc_add_attr(desc, attrs[i].id,
+                                                                 attrs[i].value);
+        pos += snprintf(results + pos, sizeof(results) - pos, " %s=0x%x", attrs[i].name, arc);
+    }
+    ESP_LOGI(TAG, "time cluster attrs add:%s (0 = added, non-zero = already present/rejected)",
+             results);
+
+    cluster_mark_reportable(desc, EZB_ZCL_ATTR_TIME_LOCAL_TIME_ID);
+    cluster_mark_reportable(desc, EZB_ZCL_ATTR_TIME_TIME_STATUS_ID);
+
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
+
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(
+        ep_desc, ezb_zcl_time_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_CLIENT)));
+}
+
 static esp_err_t add_meter_endpoint(ezb_af_device_desc_t dev_desc, uint8_t ep_id, uint8_t index, bool device_services)
 {
     ezb_af_ep_config_t ep_cfg = {
@@ -591,6 +657,8 @@ static esp_err_t add_meter_endpoint(ezb_af_device_desc_t dev_desc, uint8_t ep_id
         add_power_config_cluster(ep_desc);
         ESP_LOGD(TAG, "ep %u: ota", ep_id);
         add_ota_cluster(ep_desc);
+        ESP_LOGD(TAG, "ep %u: time", ep_id);
+        add_time_cluster(ep_desc);
     }
 
     ESP_LOGD(TAG, "ep %u: attach", ep_id);
@@ -613,6 +681,9 @@ static esp_err_t create_device(void)
     ESP_LOGD(TAG, "device desc registered");
 
     ota_setup(VEDGA_EP_METER1);
+    /* The Time interface must be registered after the cluster is created
+     * (ezbee: the interface is looked up per endpoint instance). */
+    time_sync_interface_register();
 
     return ESP_OK;
 }
@@ -622,6 +693,9 @@ static esp_err_t create_device(void)
 /* ------------------------------------------------------------------------- */
 static void core_action_handler(ezb_zcl_core_action_callback_id_t callback_id, void *message)
 {
+    if (time_sync_handle_core_action(callback_id, message)) {
+        return;
+    }
     if (ota_handle_core_action(callback_id, message)) {
         return;
     }

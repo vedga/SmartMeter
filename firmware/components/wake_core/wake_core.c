@@ -82,7 +82,13 @@ uint32_t wake_core_report_plan(const wake_state_t *st, int64_t now_us, const wak
         *full = due_full;
     }
     if (due_full) {
-        return WAKE_GROUPS_ALL;
+        /* The full report refreshes everything - except the wall clock while
+         * it is invalid (nothing to report: LocalTime would be "not set"). */
+        uint32_t all = WAKE_GROUPS_ALL;
+        if (!cur->time_valid) {
+            all &= ~WAKE_GROUP_BIT(WAKE_GROUP_TIME);
+        }
+        return all;
     }
 
     uint32_t mask = 0;
@@ -110,6 +116,14 @@ uint32_t wake_core_report_plan(const wake_state_t *st, int64_t now_us, const wak
     if (!(st->valid & WAKE_GROUP_BIT(WAKE_GROUP_BOARD)) || cur->board != st->sent_board ||
         cur->device_status != st->sent_device_status) {
         mask |= WAKE_GROUP_BIT(WAKE_GROUP_BOARD);
+    }
+    /* Device time (task 25): report every cycle while the clock is valid -
+     * the LocalTime value moves every second, so the shadow never sticks. */
+    if (cur->time_valid &&
+        (!(st->valid & WAKE_GROUP_BIT(WAKE_GROUP_TIME)) ||
+         cur->local_time_s != st->sent_local_time ||
+         cur->time_status != st->sent_time_status)) {
+        mask |= WAKE_GROUP_BIT(WAKE_GROUP_TIME);
     }
 
     return mask;
@@ -143,6 +157,10 @@ void wake_core_report_commit(wake_state_t *st, int64_t now_us, uint32_t mask, bo
     if (mask & WAKE_GROUP_BIT(WAKE_GROUP_BOARD)) {
         st->sent_board        = cur->board;
         st->sent_device_status = cur->device_status;
+    }
+    if (mask & WAKE_GROUP_BIT(WAKE_GROUP_TIME)) {
+        st->sent_local_time  = cur->local_time_s;
+        st->sent_time_status = cur->time_status;
     }
 
     st->valid |= mask;

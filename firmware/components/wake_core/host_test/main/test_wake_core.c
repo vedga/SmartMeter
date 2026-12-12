@@ -39,6 +39,10 @@ static wake_cur_t cur_base(void)
     c.pct             = 180;
     c.mv              = 4000;
     c.board           = 1;
+    /* Device clock (task 25): synced and steady, like the rest of the base. */
+    c.time_valid      = true;
+    c.local_time_s    = 850000000;
+    c.time_status     = 0x02;
     return c;
 }
 
@@ -127,6 +131,76 @@ static void test_status_change_reports(void)
     bool full;
     TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_METER1),
                              wake_core_report_plan(&st, now + 2 * SEC, &cur, &full));
+}
+
+/* --- device wall clock (task 25, WAKE_GROUP_TIME) -------------------------- */
+
+/* While the clock is not synced the group stays silent (0xFFFFFFFF would be
+ * published as "unknown" otherwise) — also inside the hourly full report. */
+static void test_time_not_reported_while_invalid(void)
+{
+    wake_state_t st;
+    int64_t now;
+    steady_state(&st, &now);
+
+    wake_cur_t cur = cur_base();
+    cur.time_valid = false;
+    bool full;
+    TEST_ASSERT_EQUAL_UINT32(0, wake_core_report_plan(&st, now + 2 * SEC, &cur, &full));
+
+    /* Due full report: everything except the wall clock. */
+    st.last_full_report_us = now - (int64_t)WAKE_REPORT_ALL_S * SEC;
+    const uint32_t mask = wake_core_report_plan(&st, now + 2 * SEC, &cur, &full);
+    TEST_ASSERT_TRUE(full);
+    TEST_ASSERT_EQUAL_UINT32(WAKE_GROUPS_ALL & ~WAKE_GROUP_BIT(WAKE_GROUP_TIME), mask);
+}
+
+/* Once synced, LocalTime moves every second: every cycle reports the group,
+ * and the shadow never sticks. */
+static void test_time_reported_every_cycle_when_valid(void)
+{
+    wake_state_t st;
+    int64_t now;
+    steady_state(&st, &now);
+
+    wake_cur_t cur = cur_base();
+    cur.time_valid   = true;
+    cur.local_time_s = cur_base().local_time_s + 60; /* the clock moved */
+    cur.time_status  = 0x02;
+
+    bool full;
+    uint32_t mask = wake_core_report_plan(&st, now + 2 * SEC, &cur, &full);
+    TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_TIME), mask);
+
+    /* Commit and repeat with the SAME value: no re-report (a cycle can repeat
+     * within the loop, step 5). */
+    wake_core_report_commit(&st, now + 2 * SEC, mask, false, &cur);
+    mask = wake_core_report_plan(&st, now + 3 * SEC, &cur, &full);
+    TEST_ASSERT_EQUAL_UINT32(0, mask);
+
+    /* The clock moved: report again. */
+    cur.local_time_s += 60;
+    mask = wake_core_report_plan(&st, now + 62 * SEC, &cur, &full);
+    TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_TIME), mask);
+}
+
+/* TimeStatus rides in the same group: losing the sync bit must reach the
+ * coordinator even if LocalTime stayed the same. */
+static void test_time_status_change_reports(void)
+{
+    wake_state_t st;
+    int64_t now;
+    steady_state(&st, &now);
+
+    wake_cur_t cur = cur_base();
+    cur.time_status = 0; /* desynchronized (fresh boot with a stale clock) */
+    bool full;
+    uint32_t mask = wake_core_report_plan(&st, now + 2 * SEC, &cur, &full);
+    TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_TIME), mask);
+    wake_core_report_commit(&st, now + 2 * SEC, mask, false, &cur);
+
+    mask = wake_core_report_plan(&st, now + 4 * SEC, &cur, &full);
+    TEST_ASSERT_EQUAL_UINT32(0, mask);
 }
 
 /* Pressure: >= 0.5 kPa; temperature: >= 0.2 C. */
@@ -514,6 +588,9 @@ void app_main(void)
     RUN_TEST(test_factory_reset_plan);
     RUN_TEST(test_window_led_policy);
     RUN_TEST(test_status_change_reports);
+    RUN_TEST(test_time_not_reported_while_invalid);
+    RUN_TEST(test_time_reported_every_cycle_when_valid);
+    RUN_TEST(test_time_status_change_reports);
     RUN_TEST(test_sensor_thresholds);
     RUN_TEST(test_sensor_absent_reports_status_only);
     RUN_TEST(test_battery_deltas);

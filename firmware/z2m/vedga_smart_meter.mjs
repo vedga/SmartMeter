@@ -24,6 +24,13 @@ const VEDGA_CLUSTER = 0xFC00;
 const VEDGA_CLUSTER_NAME = '64512';
 const VEDGA_MANUF = 0x1234;
 
+/* ZCL UTCTime: seconds since 2000-01-01 00:00:00 UTC (0xFFFFFFFF = not set).
+ * The device serves the standard Time cluster 0x000A (task 25, AGENTS.md 25):
+ * `localTime` is "seconds since 2000-01-01 00:00:00 LOCAL" — a wall clock, so
+ * it is formatted as naive digits (the seconds are interpreted as UTC). */
+const TIME_EPOCH_2000_MS = Date.parse('2000-01-01T00:00:00Z');
+const TIME_UNKNOWN = 0xFFFFFFFF;
+
 /* Attribute IDs of the custom cluster 0xFC00 — renumbered without gaps in
  * 0.20.0 (flow/leak removed) and FROZEN again (task 20 convention): never
  * renumber, never reuse; new attributes take the next free ID (0x0009). */
@@ -58,6 +65,17 @@ const HA_METADATA = {
     pressure_bar_2: {device_class: 'pressure', state_class: 'measurement'},
     temperature_1: {device_class: 'temperature', state_class: 'measurement'},
     temperature_2: {device_class: 'temperature', state_class: 'measurement'},
+    /* Device clock drift (v24): "duration" gives HA statistics for the
+     * seconds-scale offset (device clock minus coordinator clock). */
+    time_offset: {device_class: 'duration', state_class: 'measurement'},
+};
+
+/* Format a device wall clock (LocalTime) as "YYYY-MM-DD HH:MM:SS". */
+const formatWallClock = (localSecs) => {
+    const d = new Date(TIME_EPOCH_2000_MS + localSecs * 1000);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ` +
+        `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
 };
 
 /* The number properties that get the box input mode (see the hook below):
@@ -154,6 +172,31 @@ const fzVedgaTemperature = {
         if (msg.data.measuredValue === undefined) return {};
         const raw = Number(msg.data.measuredValue);
         return {[`temperature_${msg.endpoint.ID}`]: raw === -32768 ? null : Math.round(raw) / 100};
+    },
+};
+
+/* Standard Time cluster (0x000A, v24): the device serves the attributes and
+ * reports LocalTime every wake cycle. `time_offset` compares the device
+ * clock with the z2m host clock AT RECEPTION — both are "local seconds since
+ * 2000", so the difference is the clock error (≈0 right after a sync, the RC
+ * drift between syncs). ±1 s of quantisation/transit jitter is normal. */
+const fzVedgaTime = {
+    cluster: 'genTime',
+    type: ['attributeReport', 'readResponse'],
+    convert: (model, msg, publish, options, meta) => {
+        const result = {};
+        if (msg.data.timeStatus !== undefined) {
+            result.time_synced = (Number(msg.data.timeStatus) & 0x02) !== 0;
+        }
+        if (msg.data.localTime === undefined) return result;
+        const local = Number(msg.data.localTime);
+        if (local === TIME_UNKNOWN) return result;
+
+        result.local_time = formatWallClock(local);
+        const hostLocal = (Date.now() - TIME_EPOCH_2000_MS) / 1000 -
+            new Date().getTimezoneOffset() * 60;
+        result.time_offset = Math.round(local - hostLocal);
+        return result;
     },
 };
 
@@ -277,6 +320,18 @@ const definition = {
                     return;
                 }
             }
+
+            /* Device time (v24): HA's "timestamp" device class wants ISO 8601
+             * with an offset, the z2m state is a naive wall clock. The offset
+             * is taken from now() — the HA host lives in the same timezone as
+             * the coordinator and the device by design (AGENTS.md 25). */
+            if (template.includes('"local_time"')) {
+                payload.device_class = 'timestamp';
+                payload.value_template =
+                    `{% if "local_time" in value_json %}` +
+                    `{{ (value_json["local_time"] | replace(' ', 'T')) ~ now().strftime('%z') }}{% endif %}`;
+                return;
+            }
         },
     },
     /* Bump when configure() changes: z2m re-runs configure on all devices
@@ -332,13 +387,19 @@ const definition = {
      *       with a command topic, including text.location_1/2, whose platform
      *       has no "mode": HA rejected those payloads and the locations went
      *       restored/unavailable. Now only the number properties in
-     *       NUMBER_BOX_MODE get the box input. */
-    version: '23',
+     *       NUMBER_BOX_MODE get the box input.
+     * v24: device wall clock (task 25, AGENTS.md 25) — the device serves the
+     *       standard Time cluster 0x000A and reports LocalTime every cycle.
+     *       Exposed: local_time (wall clock, HA timestamp), time_synced
+     *       (TimeStatus bit1), time_offset (device clock minus coordinator
+     *       clock at report reception, seconds). configure reads genTime on
+     *       EP1. */
+    version: '24',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
     fromZigbee: [fzVedgaBattery, fzVedgaBasic, fzVedgaMeter, fzVedgaCustom,
-                 fzVedgaPressure, fzVedgaTemperature],
+                 fzVedgaPressure, fzVedgaTemperature, fzVedgaTime],
     toZigbee: [tzVedgaCustom, tzVedgaLocation],
     exposes: [
         e.battery(),
@@ -399,6 +460,12 @@ const definition = {
             .withDescription('LP core was restarted by the safety net since power-on'),
         e.text('location_1', ea.ALL).withDescription('Meter 1 location'),
         e.text('location_2', ea.ALL).withDescription('Meter 2 location'),
+        e.text('local_time', ea.STATE).withCategory('diagnostic')
+            .withDescription('Device date and time (local, synced from the coordinator)'),
+        e.binary('time_synced', ea.STATE, true, false).withCategory('diagnostic')
+            .withDescription('Device clock is synchronized with the coordinator'),
+        e.numeric('time_offset', ea.STATE).withUnit('s').withCategory('diagnostic')
+            .withDescription('Device clock minus coordinator clock at report reception (+ = device ahead)'),
     ],
     configure: async (device, coordinatorEndpoint, logger) => {
         const ep1 = device.getEndpoint(1);
@@ -433,6 +500,11 @@ const definition = {
         await ep1.read('msTemperatureMeasurement', ['measuredValue']).catch(() => {});
         await ep2.read('msPressureMeasurement', ['measuredValue']).catch(() => {});
         await ep2.read('msTemperatureMeasurement', ['measuredValue']).catch(() => {});
+
+        // Device time (v24, standard genTime): the values arrive by explicit
+        // reports; a read makes them appear right after the join. On older
+        // firmware without the cluster the read fails harmlessly.
+        await ep1.read('genTime', ['time', 'timeStatus', 'localTime']).catch(() => {});
 
         // battery_mv is a custom-cluster attribute: configure its reporting too,
         // otherwise the device only sends it on demand (BOOT/configure).

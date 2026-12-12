@@ -22,6 +22,10 @@
  * 0.001 for m³, explicit 0..99999.999), all number entities are forced to the
  * box input mode, the update entity renders the semantic version instead of
  * the raw Zigbee file version, temp_cal_1/2 span the sensor range.
+ *
+ * v24: device wall clock (task 25, AGENTS.md 25) — the device serves the
+ * standard Time cluster 0x000A (LocalTime reported every cycle); exposed as
+ * local_time / time_synced / time_offset, genTime read in configure.
  */
 
 import test from 'node:test';
@@ -85,8 +89,8 @@ test('endpoint map keeps the _1/_2 suffix routing', () => {
     assert.deepEqual(definition.endpoint({}), {default: 1, '1': 1, '2': 2});
 });
 
-test('converter version is v23 (mode:box regression fixed)', () => {
-    assert.equal(definition.version, '23');
+test('converter version is v24 (device wall clock, task 25)', () => {
+    assert.equal(definition.version, '24');
 });
 
 test('custom-cluster fromZigbee matches the decimal cluster name', () => {
@@ -121,6 +125,59 @@ test('pressure becomes bar, temperature becomes °C; invalid 0x8000 becomes null
 test('location is published per endpoint', () => {
     assert.deepEqual(convert('genBasic', {locationDesc: 'Кухня'}), {location_1: 'Кухня'});
     assert.deepEqual(convert('genBasic', {locationDesc: 'Ванная'}, 2), {location_2: 'Ванная'});
+});
+
+/* --- genTime: device wall clock (v24, task 25) --------------------------- */
+
+const TIME_EPOCH_2000 = Date.parse('2000-01-01T00:00:00Z');
+
+function convertTime(data, ep = 1) {
+    return fromZigbee('genTime').convert({}, message(data, ep), () => {}, {}, {});
+}
+
+/* localTime encodes a WALL clock ("seconds since 2000-01-01 00:00:00 local");
+ * the digits must not depend on the host timezone. */
+test('local_time is formatted as naive wall-clock digits', () => {
+    assert.equal(convertTime({localTime: 0, timeStatus: 0x02}).local_time, '2000-01-01 00:00:00');
+    assert.equal(convertTime({localTime: 86399, timeStatus: 0x02}).local_time, '2000-01-01 23:59:59');
+    assert.equal(convertTime({localTime: 86400, timeStatus: 0x02}).local_time, '2000-01-02 00:00:00');
+});
+
+test('time_synced follows TimeStatus bit1', () => {
+    assert.equal(convertTime({timeStatus: 0x02}).time_synced, true);
+    assert.equal(convertTime({timeStatus: 0}).time_synced, false);
+    /* z2m's master value 0b1101 has bit1 CLEAR (it is the master, not a
+     * slave) — the device never sends that, but do not misread it either. */
+    assert.equal(convertTime({timeStatus: 0b1101}).time_synced, false);
+});
+
+test('time_offset compares the device clock with the host clock at reception', (t) => {
+    t.mock.method(Date, 'now', () => Date.UTC(2026, 11, 12, 14, 5, 59));
+    /* Host local seconds since 2000 (same naive clock the device reports). */
+    const hostLocal = (Date.UTC(2026, 11, 12, 14, 5, 59) - TIME_EPOCH_2000) / 1000 -
+        new Date().getTimezoneOffset() * 60;
+
+    /* Device 3 s behind. */
+    const behind = convertTime({localTime: hostLocal - 3, timeStatus: 0x02});
+    assert.equal(behind.time_offset, -3);
+    assert.equal(behind.time_synced, true);
+    assert.match(behind.local_time, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+
+    /* Device 2 s ahead. */
+    const ahead = convertTime({localTime: hostLocal + 2});
+    assert.equal(ahead.time_offset, 2);
+});
+
+test('localTime 0xFFFFFFFF (not synced) publishes no wall clock', () => {
+    const out = convertTime({localTime: 0xFFFFFFFF, timeStatus: 0});
+    assert.deepEqual(out, {time_synced: false});
+});
+
+test('fromZigbee survives an empty message (regression: missing data)', () => {
+    assert.deepEqual(convert('64512', {}), {});
+    assert.deepEqual(convert('seMetering', {}), {});
+    assert.deepEqual(convert('genPowerCfg', {}), {});
+    assert.deepEqual(convert('genTime', {}), {});
 });
 
 /* --- custom cluster: fromZigbee ----------------------------------------- */
@@ -268,6 +325,14 @@ test('removed v21 properties (duplicate kPa pressure) are gone from exposes', ()
     }
 });
 
+test('v24 exposes the device time diagnostics as state-only sensors', () => {
+    for (const prop of ['local_time', 'time_synced', 'time_offset']) {
+        const exp = definition.exposes.find((e) => e.property === prop);
+        assert.ok(exp, `${prop} expose`);
+        assert.equal(exp.access, 1, `${prop} is STATE`); /* ea.STATE = 1 */
+    }
+});
+
 /* --- Home Assistant metadata (meta.overrideHaDiscoveryPayload) ---------- */
 
 function haPayload(property, extra = {}) {
@@ -334,6 +399,30 @@ test('overrideHaDiscoveryPayload does not touch text entities (v22 regression)',
     const location2 = haPayload('location_2', {command_topic: true, state_topic: true});
     apply(location2);
     assert.equal(location2.mode, undefined);
+});
+
+test('overrideHaDiscoveryPayload makes local_time an HA timestamp sensor', () => {
+    const apply = definition.meta.overrideHaDiscoveryPayload;
+
+    const payload = haPayload('local_time', {name: 'Meter'});
+    apply(payload);
+    assert.equal(payload.device_class, 'timestamp');
+    /* The naive wall clock gets an offset from now() (HA host timezone =
+     * coordinator timezone = device timezone by design). */
+    assert.match(payload.value_template, /\{% if "local_time" in value_json %\}/);
+    assert.match(payload.value_template, /replace\(' ', 'T'\)/);
+    assert.match(payload.value_template, /now\(\)\.strftime\('%z'\)/);
+    assert.equal(payload.name, 'Meter');
+});
+
+test('overrideHaDiscoveryPayload gives time_offset duration statistics', () => {
+    const apply = definition.meta.overrideHaDiscoveryPayload;
+
+    const payload = haPayload('time_offset', {name: 'Meter', unit_of_measurement: 's'});
+    apply(payload);
+    assert.equal(payload.device_class, 'duration');
+    assert.equal(payload.state_class, 'measurement');
+    assert.equal(payload.unit_of_measurement, 's');
 });
 
 test('overrideHaDiscoveryPayload renders the semantic version in the update entity', () => {
@@ -490,4 +579,16 @@ test('configure reads the sensor clusters on both endpoints', async () => {
         assert.ok(calls.some((c) => c.kind === 'read' && c.ep === ep && c.cluster === 'msTemperatureMeasurement'));
         assert.ok(calls.some((c) => c.kind === 'reporting' && c.ep === ep && c.cluster === 'seMetering'));
     }
+});
+
+test('configure reads genTime on EP1 only (device time, v24)', async () => {
+    const {calls, device, coordinator} = fakeDevice();
+    await definition.configure(device, coordinator, console);
+
+    const reads = calls.filter((c) => c.kind === 'read' && c.cluster === 'genTime');
+    assert.equal(reads.length, 1);
+    assert.equal(reads[0].ep, 1);
+    assert.deepEqual([...reads[0].attrs].sort(), ['localTime', 'time', 'timeStatus']);
+    /* The device reports the time itself — no configure-reporting for it. */
+    assert.ok(!calls.some((c) => c.kind === 'reporting' && c.cluster === 'genTime'));
 });

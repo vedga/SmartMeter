@@ -38,7 +38,8 @@ enum {
     WAKE_GROUP_SENSOR1 = 3, /* EP2: same */
     WAKE_GROUP_BATTERY = 4, /* voltage, percentage, exact mV */
     WAKE_GROUP_BOARD   = 5, /* board type (once, at join) */
-    WAKE_GROUP_COUNT   = 6,
+    WAKE_GROUP_TIME    = 6, /* EP1: LocalTime (every cycle), TimeStatus (task 25) */
+    WAKE_GROUP_COUNT   = 7,
 };
 
 #define WAKE_GROUP_BIT(g) (1u << (g))
@@ -62,6 +63,11 @@ typedef struct {
     uint8_t  pct;         /* 0.5 % units */
     uint16_t mv;          /* exact millivolts (custom cluster) */
     uint8_t  board;
+    /* device wall clock (task 25): LocalTime is reported every cycle while
+     * the clock is valid (it moves every second), TimeStatus on change. */
+    bool     time_valid;
+    uint32_t local_time_s;
+    uint8_t  time_status;
 } wake_cur_t;
 
 /** Persistent state: the adapter keeps it in RTC memory. */
@@ -90,6 +96,8 @@ typedef struct {
     uint8_t  sent_pct;
     uint16_t sent_mv;
     uint8_t  sent_board;
+    uint32_t sent_local_time;
+    uint8_t  sent_time_status;
 } wake_state_t;
 
 /** Initialise the state (cold start, RESET, power-on): everything invalid. */
