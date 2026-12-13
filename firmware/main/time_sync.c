@@ -285,6 +285,14 @@ void time_sync_reset(bool cold)
     if (!cold) {
         return; /* deep-sleep wake: the clock keeps running */
     }
+
+    /* Cold start (power-on, RESET, an OTA reboot): the RTC memory may hold
+     * garbage from a previous firmware with a different RTC layout - the
+     * lock must be re-initialised before its first use (task 26 fix). Safe
+     * without a critical section: the Zigbee task does not exist yet, only
+     * the wake cycle runs. */
+    spinlock_initialize(&s_mux);
+
     portENTER_CRITICAL(&s_mux);
     time_core_reset(&s_state);
     portEXIT_CRITICAL(&s_mux);

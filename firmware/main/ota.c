@@ -35,6 +35,15 @@ static bool s_hold_awake;
 /** RTC memory: the throttle spans deep sleep. */
 static RTC_DATA_ATTR int64_t s_last_query_us;
 
+void ota_reset(void)
+{
+    /* Cold start (power-on, RESET, an OTA reboot): the RTC throttle may hold
+     * garbage from a previous firmware with a different RTC layout (task 26
+     * fix) - with a garbage "last query" timestamp the device would never
+     * poll for a new image. */
+    s_last_query_us = 0;
+}
+
 bool ota_poll_upgrade(void)
 {
     const int64_t now = esp_rtc_get_time_us();

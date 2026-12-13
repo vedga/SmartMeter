@@ -61,6 +61,10 @@ uint8_t  meter_status_bits(uint8_t index);
  */
 void meter_update_pipe_empty(uint8_t index, bool sensor_ok, int16_t mbar);
 
+/** Clear the PipeEmpty hysteresis state of both channels: cold start (the
+ *  RTC state may hold garbage from a previous firmware, task 26 fix). */
+void meter_reset_pipe_empty(void);
+
 /**
  * Zigbee write callback for the meter's custom-cluster attributes
  * (millilitres-per-pulse, base volume; pressure calibration is forwarded to

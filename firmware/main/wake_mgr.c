@@ -463,8 +463,17 @@ void wake_mgr_run(void)
         wake_core_reset(&s_state);
         /* The wall clock too: after a RESET/power-on the RTC reference is
          * gone, so the clock is invalid until the next sync from the
-         * coordinator (a deep-sleep wake keeps it). */
+         * coordinator (a deep-sleep wake keeps it). time_sync_reset also
+         * re-initialises the RTC spinlock: after an OTA reboot the RTC
+         * memory holds garbage from the previous firmware, and its first
+         * use would hang (interrupt WDT -> bootloader rolls the new image
+         * back). */
         time_sync_reset(cold);
+        /* The same RTC-garbage class for the parts that cannot self-heal:
+         * the PipeEmpty hysteresis and the OTA query throttle (else the
+         * device would never ask for a new image after an OTA, task 26). */
+        meter_reset_pipe_empty();
+        ota_reset();
     }
 
     /* A user-initiated boot — power-on or the EN/RESET button (both report

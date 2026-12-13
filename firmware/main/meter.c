@@ -126,6 +126,17 @@ void meter_update_pipe_empty(uint8_t index, bool sensor_ok, int16_t mbar)
     }
 }
 
+void meter_reset_pipe_empty(void)
+{
+    /* Cold start (power-on, RESET, an OTA reboot): the RTC state may hold
+     * garbage from a previous firmware with a different RTC layout (task 26
+     * fix) - a stale "true" would publish a spurious PipeEmpty until the
+     * first pressure reading. */
+    for (int i = 0; i < METER_COUNT; i++) {
+        s_pipe_empty[i] = false;
+    }
+}
+
 static inline uint8_t meter_calc_status(uint8_t index)
 {
     return wake_core_meter_status(lpc_link_series_max(index) >= VEDGA_COUNTER_NOISY_SERIES,

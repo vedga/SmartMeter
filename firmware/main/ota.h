@@ -27,6 +27,11 @@ void ota_hold_awake(bool hold);
  */
 bool ota_poll_upgrade(void);
 
+/** Clear the OTA query throttle: cold start (the RTC state may hold garbage
+ *  from a previous firmware with a different RTC layout, task 26 fix —
+ *  otherwise the device would never query for a new image). */
+void ota_reset(void);
+
 /** True while an OTA download keeps the device awake. */
 bool ota_is_holding_awake(void);
 

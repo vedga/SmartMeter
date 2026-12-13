@@ -217,7 +217,7 @@ image tool.
 
 ## Status
 
-Release **v0.22.0**: the HP core runs the deep-sleep wake cycle described
+Release **v0.22.1**: the HP core runs the deep-sleep wake cycle described
 above. Verified end-to-end on both boards: pairing / interview / configure in
 zigbee2mqtt, litre -> z2m, changed-only reports (plus an hourly full report),
 pressure/temperature and battery read every cycle, the device clock (ZCL
