@@ -12,6 +12,11 @@
 # Output (in firmware/dist/):
 #   - <manuf>-<image>-<version>-ota-file.zigbee   the OTA image
 #   - index-<board>.json                          a z2m OTA override index entry
+#   - index.json                                  merged index of both boards
+#                                                 (absolute urls; attached to
+#                                                 the GitHub release and used
+#                                                 as the z2m override index,
+#                                                 task 27)
 #
 # To publish an update:
 #   1. Bump VEDGA_FW_VERSION and VEDGA_OTA_FILE_VERSION in
@@ -19,10 +24,14 @@
 #      version currently running on the devices).
 #   2. Rebuild both boards: tools/build.sh devkitc1 build
 #                           tools/build.sh supermini build
-#   3. Run this script per board.
-#   4a. Frontend: upload the .zigbee file in the z2m OTA page.
-#   4b. Or: copy index-<board>.json + .zigbee into the z2m data dir and run a
-#       per-request check/update with the index path (no global config).
+#   3. Run this script per board (the merged dist/index.json appears after
+#      both boards are done).
+#   4. Publish a GitHub release with the images + dist/index.json attached
+#      (the z2m override index points to releases/latest/download/index.json,
+#      so the image urls use the releases/latest/download base too).
+#   5. In z2m: "Schedule update" for the device (the automatic check runs
+#      once per ota.update_check_interval, default 1 day, and only marks the
+#      state; the install itself needs one click).
 #
 set -euo pipefail
 
@@ -117,3 +126,27 @@ PY
 
 echo "Wrote $OUT_FILE"
 echo "Wrote $OUT_DIR/index-${BOARD}.json"
+
+# Task 27: after BOTH boards are built, merge the per-board indexes into one
+# dist/index.json with ABSOLUTE urls. The z2m override index points to
+# https://github.com/vedga/SmartMeter/releases/latest/download/index.json
+# (always the latest release), so the image urls use the same base and
+# resolve to the assets of that release. The base is overridable for forks.
+if [ "$(find "$OUT_DIR" -maxdepth 1 -name 'index-*.json' | wc -l)" -ge 2 ]; then
+    python3 - "$OUT_DIR" "${VEDGA_OTA_URL_BASE:-https://github.com/vedga/SmartMeter/releases/latest/download}" <<'PY'
+import sys, json, glob, os
+
+out, base = sys.argv[1:3]
+base = base.rstrip('/')
+entries = []
+for idx_path in sorted(glob.glob(os.path.join(out, 'index-*.json'))):
+    if os.path.basename(idx_path) == 'index.json':
+        continue
+    entry = json.load(open(idx_path, encoding='utf-8'))[0]
+    entry['url'] = f"{base}/{entry['fileName']}"
+    entries.append(entry)
+json.dump(entries, open(os.path.join(out, 'index.json'), 'w', encoding='utf-8'),
+          indent=2, ensure_ascii=False)
+print(f"Wrote {os.path.join(out, 'index.json')} ({len(entries)} entries, base {base})")
+PY
+fi

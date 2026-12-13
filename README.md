@@ -60,7 +60,8 @@ Both channels use **KY-3V3-IIC** modules (JHM1200 die, 0…10 bar, I2C address
 - I2C runs at 100 kHz with internal pull-ups; both modules ship with the same
   address (`0x78`) — they live on **two separate buses**, one per channel.
 - Sensors are optional: connect/disconnect them at runtime, presence is
-  reported as `sensor_present_1/2` in zigbee2mqtt.
+  reported as `sensor_reliability_1/2` (`ok` / `no_sensor` / `read_error` /
+  `bus_error` — the standard Analog Input Reliability attribute).
 
 ## Requirements
 
@@ -112,12 +113,15 @@ idf.py -p /dev/ttyACM0 flash
      dashboard ready (`water`, `total_increasing`);
    - `pressure_bar_1/2` (bar), `temperature_1/2` (°C) — with Home Assistant
      long-term statistics;
-   - `check_meter_1/2` — noisy reed contact detected since power-on
-     (standard Metering `Status` bit0, CheckMeter);
+   - `check_meter_1/2` — check meter: noisy reed contact of the channel, or
+     the pulse-counter core was restarted (standard Metering `Status` bit0,
+     CheckMeter);
    - `location_1` / `location_2` — free-text location (persisted on the device);
    - battery (`battery`, `voltage`) on EP1;
-   - diagnostics: `pulses_1/2`, `channel_status_1/2`, `sensor_present_1/2`,
-     `sensor_error_1/2`, `device_status` (LP core restarts).
+   - diagnostics: `pulses_1/2`, `sensor_reliability_1/2` (standard Analog
+     Input Reliability: ok / no_sensor / read_error / bus_error),
+     `sensor_error_1/2`, `pipe_empty_1/2`, `device_status` (LP core
+     restarts), `local_time` / `time_synced` / `time_offset` (device clock).
 
    To sync the totals with the physical meter register, enter the dial reading
    into `current_1/2` (m³): the device recomputes its offset so the reported
@@ -144,20 +148,45 @@ VEDGA_DEBUG=1 ./tools/build.sh supermini openocd-flash   # debug: live flashing
 
 ## OTA update
 
+Updates are delivered through zigbee2mqtt, and the GitHub releases of this
+repository serve as the update source (task 27):
+
+- every release carries the `.zigbee` images (one per board) plus the merged
+  `index.json`;
+- z2m is pointed at the index once:
+
+  ```yaml
+  # configuration.yaml
+  ota:
+    zigbee_ota_override_index_location: https://github.com/vedga/SmartMeter/releases/latest/download/index.json
+  ```
+
+  `releases/latest/download/index.json` always resolves to the index of the
+  latest release, so new releases are picked up without touching z2m again.
+- z2m checks the index once per `ota.update_check_interval` (default 1 day)
+  when the device polls, and marks the update as `available` in the state.
+- Install: "Schedule update" for the device in the z2m frontend. The device
+  fetches the image over HTTPS (sha512-verified) on its next wake cycle and
+  applies it. A direct "Update" does not work for a sleeping device — the
+  image notify is not delivered (`Device didn't respond to OTA request`).
+
+To cut a release:
+
 1. Bump `VEDGA_FW_VERSION` and `VEDGA_OTA_FILE_VERSION` in
    `firmware/main/app_config.h` (the OTA version must be higher than the
    version running on the device).
-2. Build and create the OTA image (from `firmware/`):
+2. Build both boards and create the images (from `firmware/`):
 
    ```bash
-   idf.py build
-   ./tools/make_ota_image.sh
+   ./tools/build.sh devkitc1 build
+   ./tools/build.sh supermini build
+   ./tools/make_ota_image.sh devkitc1
+   ./tools/make_ota_image.sh supermini   # also regenerates dist/index.json
    ```
 
    Set `ESP_ZIGBEE_SDK` if the SDK is not at `/opt/esp-zigbee-sdk`.
-3. Upload `firmware/dist/*-ota-file.zigbee` via the z2m frontend OTA page, or
-   use `firmware/dist/index.json` with a per-request OTA check (no global
-   config change needed).
+3. Publish a GitHub release with the two images and `dist/index.json`
+   attached.
 4. Verify the running partition and version in the device log and in z2m.
 
 Recommended z2m OTA settings for this board: **50-byte blocks**, 50 ms
@@ -188,14 +217,16 @@ image tool.
 
 ## Status
 
-Release **v0.16.0**: the HP core runs the deep-sleep wake cycle described
+Release **v0.22.0**: the HP core runs the deep-sleep wake cycle described
 above. Verified end-to-end on both boards: pairing / interview / configure in
 zigbee2mqtt, litre -> z2m, changed-only reports (plus an hourly full report),
-pressure/temperature and battery read every cycle, the unjoined mode (5 min
-steering window after RESET or a pulse, then sleep until the next pulse or
-RESET), BOOT-button gestures (report / network reset / factory reset) and OTA
-with rollback. The LP core counts the reed pulses independently of the HP
-core; the counters and the cycle state survive deep sleep.
+pressure/temperature and battery read every cycle, the device clock (ZCL
+Time, hourly sync from the coordinator), the standard Analog Input (Basic)
+sensor diagnostics, the unjoined mode (5 min steering window after RESET or a
+pulse, then sleep until the next pulse or RESET), BOOT-button gestures
+(report / network reset / factory reset) and OTA with rollback. The LP core
+counts the reed pulses independently of the HP core; the counters and the
+cycle state survive deep sleep.
 
 Measured on the Super Mini (18650, 60 s period): 0.88 mA floor, 44.8 mA wake
 peak. The floor is dominated by the WS2812 quiescent current and the board
