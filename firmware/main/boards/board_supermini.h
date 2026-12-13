@@ -10,13 +10,8 @@
  */
 #pragma once
 
-/* Human-readable board id (also used by the z2m converter via BoardType). */
-#define VEDGA_BOARD_NAME "supermini"
-
-/* 0xFC00 custom cluster, BoardType attribute (read-only). */
-#define VEDGA_BOARD_TYPE 2
-
-/* Basic cluster HWVersion attribute. */
+/* Basic cluster HWVersion attribute (the board code, mapped to the board
+ * name by the z2m converter). */
 #define VEDGA_HW_VERSION 2
 
 /* Status LEDs. AUX LED is configured but stays off by default. */

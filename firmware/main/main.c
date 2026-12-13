@@ -37,6 +37,7 @@
 #include "hal/usb_serial_jtag_ll.h"
 #endif
 #include "ezbee/zha.h"
+#include "ezbee/zcl/cluster/analog_input_desc.h"
 #include "ezbee/zcl/cluster/custom.h"
 #include "ezbee/zcl/cluster/metering_desc.h"
 #include "ezbee/zcl/cluster/ota_upgrade_desc.h"
@@ -405,20 +406,13 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
     };
     ezb_zcl_cluster_desc_t desc = ezb_zcl_custom_create_cluster_desc(&cfg, EZB_ZCL_CLUSTER_SERVER);
 
-    uint32_t pulses        = meter_pulse_count(index);
-    uint32_t ml_per_pulse  = meter_ml_per_pulse(index);
-    uint8_t  board_type    = VEDGA_BOARD_TYPE; /* read-only board variant id */
-    uint16_t battery_mv    = 0; /* updated by battery.c via ezb_zcl_set_attr_value */
+    uint32_t pulses       = meter_pulse_count(index);
+    uint32_t ml_per_pulse = meter_ml_per_pulse(index);
+    uint16_t battery_mv   = 0; /* updated by battery.c via ezb_zcl_set_attr_value */
     /* Seed everything from the preloaded snapshot: a read right after join
      * must return real values, not the defaults (pressure.c fills this in
      * by pressure_init(), before the device is created). */
     const pressure_values_t *pv = pressure_values(index);
-
-    /* Per-channel diagnostics: the sensor bits of the last reading
-     * (bit 3 of ChannelStatus is reserved). */
-    uint8_t channel_status = pv ? pv->status : 0;
-    /* Device-wide diagnostics (EP1): the LP safety net restarted the counter. */
-    uint8_t device_status = (lpc_link_restart_count() != 0) ? 0x01 : 0x00;
 
     /* Write-only calibration actions are seeded with the values a fresh read
      * would produce: after the device captures its own point, the reported
@@ -433,14 +427,12 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
         uint8_t    access;
         const void *value;
     } attrs[] = {
-        {VEDGA_ATTR_PULSE_COUNT,       EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &pulses},
-        {VEDGA_ATTR_ML_PER_PULSE,      EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &ml_per_pulse},
-        {VEDGA_ATTR_SET_CURRENT_ML,    EZB_ZCL_ATTR_TYPE_UINT48, EZB_ZCL_ATTR_ACCESS_WRITE,                                &set_current_ml},
-        {VEDGA_ATTR_BOARD_TYPE,        EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &board_type},
-        {VEDGA_ATTR_BATTERY_MV,        EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv},
-        {VEDGA_ATTR_PRESSURE_SET_MBAR, EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_WRITE,                                &pressure_set_mbar},
-        {VEDGA_ATTR_TEMP_SET_POINT,    EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_WRITE,                                &temp_set_point},
-        {VEDGA_ATTR_CHANNEL_STATUS,    EZB_ZCL_ATTR_TYPE_UINT8,  EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &channel_status},
+        {VEDGA_ATTR_PULSE_COUNT,    EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &pulses},
+        {VEDGA_ATTR_ML_PER_PULSE,   EZB_ZCL_ATTR_TYPE_UINT32, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE,     &ml_per_pulse},
+        {VEDGA_ATTR_SET_CURRENT_ML, EZB_ZCL_ATTR_TYPE_UINT48, EZB_ZCL_ATTR_ACCESS_WRITE,                                &set_current_ml},
+        {VEDGA_ATTR_BATTERY_MV,     EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv},
+        {VEDGA_ATTR_PRESSURE_SET_MBAR, EZB_ZCL_ATTR_TYPE_UINT16, EZB_ZCL_ATTR_ACCESS_WRITE, &pressure_set_mbar},
+        {VEDGA_ATTR_TEMP_SET_POINT,    EZB_ZCL_ATTR_TYPE_INT16,  EZB_ZCL_ATTR_ACCESS_WRITE, &temp_set_point},
     };
 
     for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
@@ -455,8 +447,10 @@ static void add_custom_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
         }
     }
 
-    /* Device-wide diagnostics live on EP1 only. */
+    /* Device-wide diagnostics live on EP1 only: the LP safety net restarted
+     * the counter (bit0). */
     if (index == 0) {
+        uint8_t device_status = (lpc_link_restart_count() != 0) ? 0x01 : 0x00;
         ezb_err_t err = ezb_zcl_custom_cluster_desc_add_attr(desc, VEDGA_ATTR_DEVICE_STATUS,
                                                              EZB_ZCL_ATTR_TYPE_UINT8,
                                                              EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING,
@@ -628,6 +622,70 @@ static void add_time_cluster(ezb_af_ep_desc_t ep_desc)
         ep_desc, ezb_zcl_time_create_cluster_desc(NULL, EZB_ZCL_CLUSTER_CLIENT)));
 }
 
+/**
+ * Analog Input (Basic) cluster (0x000C, task 26): the standard diagnostics
+ * of the channel's pressure sensor - Reliability (NoSensor/OpenLoop/
+ * UnreliableOther), StatusFlags (Fault/OutOfService), OutOfService - plus
+ * PresentValue in kPa (NaN while the reading is unreliable). Kept ALONGSIDE
+ * Pressure Measurement (0x0403), which stays the native pressure point for
+ * generic gateways. Seed values come from the sensor snapshot (NaN +
+ * NoSensor while the sensor is absent).
+ */
+static void add_analog_input_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
+{
+    const pressure_values_t *pv = pressure_values(index);
+    float   present_kpa;
+    uint8_t reliability, status_flags;
+    bool    out_of_service;
+    wake_core_analog_input(pv ? pv->status : 0, pv ? pv->mbar : 0, &present_kpa, &reliability,
+                           &status_flags, &out_of_service);
+
+    const ezb_zcl_analog_input_cluster_server_config_t cfg = {
+        .out_of_service = out_of_service,
+        .present_value  = present_kpa,
+        .status_flags   = status_flags,
+    };
+    ezb_zcl_cluster_desc_t desc = ezb_zcl_analog_input_create_cluster_desc(&cfg,
+                                                                           EZB_ZCL_CLUSTER_SERVER);
+
+    /* Optional attributes: the return codes show what the lib registers
+     * itself. EngineeringUnits is expected to be kilopascals (0x0103) - to
+     * be confirmed on the bench. */
+    uint8_t  reliability_seed = reliability;
+    float    fmin             = 0.0f;
+    float    fmax             = 1000.0f; /* 10 bar, as in Pressure Measurement */
+    uint16_t units            = 0x0103;  /* kilopascals (ZCL EngineeringUnits) */
+    uint32_t app_type         = EZB_ZCL_ANALOG_INPUT_APPLICATION_TYPE_PRESSURE;
+
+    const struct {
+        uint16_t    id;
+        const char *name;
+        const void *value;
+    } attrs[] = {
+        {EZB_ZCL_ATTR_ANALOG_INPUT_RELIABILITY_ID,       "Reliability",      &reliability_seed},
+        {EZB_ZCL_ATTR_ANALOG_INPUT_MIN_PRESENT_VALUE_ID, "MinPresentValue",  &fmin},
+        {EZB_ZCL_ATTR_ANALOG_INPUT_MAX_PRESENT_VALUE_ID, "MaxPresentValue",  &fmax},
+        {EZB_ZCL_ATTR_ANALOG_INPUT_ENGINEERING_UNITS_ID, "EngineeringUnits", &units},
+        {EZB_ZCL_ATTR_ANALOG_INPUT_APPLICATION_TYPE_ID,  "ApplicationType",  &app_type},
+    };
+
+    char results[sizeof(attrs) / sizeof(attrs[0]) * 20 + 1];
+    size_t pos = 0;
+    for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
+        const ezb_err_t arc = ezb_zcl_analog_input_cluster_desc_add_attr(desc, attrs[i].id,
+                                                                         attrs[i].value);
+        pos += snprintf(results + pos, sizeof(results) - pos, " %s=0x%x", attrs[i].name, arc);
+    }
+    ESP_LOGI(TAG, "analog input attrs add:%s (0 = added, non-zero = already present/rejected)",
+             results);
+
+    cluster_mark_reportable(desc, EZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID);
+    cluster_mark_reportable(desc, EZB_ZCL_ATTR_ANALOG_INPUT_STATUS_FLAGS_ID);
+    cluster_mark_reportable(desc, EZB_ZCL_ATTR_ANALOG_INPUT_RELIABILITY_ID);
+
+    ESP_ERROR_CHECK(ezb_af_endpoint_add_cluster_desc(ep_desc, desc));
+}
+
 static esp_err_t add_meter_endpoint(ezb_af_device_desc_t dev_desc, uint8_t ep_id, uint8_t index, bool device_services)
 {
     ezb_af_ep_config_t ep_cfg = {
@@ -651,6 +709,8 @@ static esp_err_t add_meter_endpoint(ezb_af_device_desc_t dev_desc, uint8_t ep_id
     add_pressure_cluster(ep_desc, index);
     ESP_LOGD(TAG, "ep %u: temperature", ep_id);
     add_temperature_cluster(ep_desc, index);
+    ESP_LOGD(TAG, "ep %u: analog input", ep_id);
+    add_analog_input_cluster(ep_desc, index);
 
     if (device_services) {
         ESP_LOGD(TAG, "ep %u: power config", ep_id);

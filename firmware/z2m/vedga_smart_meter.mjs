@@ -31,24 +31,29 @@ const VEDGA_MANUF = 0x1234;
 const TIME_EPOCH_2000_MS = Date.parse('2000-01-01T00:00:00Z');
 const TIME_UNKNOWN = 0xFFFFFFFF;
 
-/* Attribute IDs of the custom cluster 0xFC00 — renumbered without gaps in
- * 0.20.0 (flow/leak removed) and FROZEN again (task 20 convention): never
- * renumber, never reuse; new attributes take the next free ID (0x0009). */
+/* Attribute IDs of the custom cluster 0xFC00. Task 26 (0.22.0) moved the
+ * board code to the standard Basic HWVersion and the sensor diagnostics to
+ * the standard Analog Input (Basic) cluster; per the 12.12 decision the IDs
+ * 0x0003 and 0x0007 are FREE and this converter does NOT process them (they
+ * may be assigned to new attributes once every device runs >= 0.22.0). */
 const ATTR = {
     pulseCount: 0x0000,
     mlPerPulse: 0x0001,
     setCurrentVolumeMl: 0x0002,
-    boardType: 0x0003,
     batteryMv: 0x0004,
     pressureSetPointMbar: 0x0005,
     tempSetPoint: 0x0006,
-    channelStatus: 0x0007,
     deviceStatus: 0x0008,
 };
 
-// Basic cluster HWVersion -> board variant (interview reads genBasic 0-7,
-// so this path works even if custom-cluster reads are unreliable).
+// Basic cluster HWVersion -> board variant (interview reads genBasic 0-7, so
+// this path works even if custom-cluster reads are unreliable).
 const BOARD_NAMES = {1: 'devkitc1', 2: 'supermini'};
+
+/* Analog Input (Basic) Reliability codes served by the device (task 26):
+ * NoSensor when absent, OpenLoop on a bus failure, UnreliableOther on a
+ * failed read (values follow the ZCL enumeration of the cluster). */
+const AI_RELIABILITY_NAMES = {0: 'ok', 1: 'no_sensor', 4: 'bus_error', 7: 'read_error'};
 
 /* Home Assistant long-term statistics metadata (v21). z2m derives
  * device_class/state_class from the expose NAME (NUMERIC_DISCOVERY_LOOKUP in
@@ -68,6 +73,9 @@ const HA_METADATA = {
     /* Device clock drift (v24): "duration" gives HA statistics for the
      * seconds-scale offset (device clock minus coordinator clock). */
     time_offset: {device_class: 'duration', state_class: 'measurement'},
+    /* Sensor fault binaries (v25): HA renders them as "OK/Problem". */
+    sensor_error_1: {device_class: 'problem'},
+    sensor_error_2: {device_class: 'problem'},
 };
 
 /* Format a device wall clock (LocalTime) as "YYYY-MM-DD HH:MM:SS". */
@@ -122,6 +130,12 @@ const fzVedgaBasic = {
         if (msg.data.locationDesc !== undefined) {
             result[`location_${ep}`] = msg.data.locationDesc;
         }
+        /* Board code (task 26): the standard HWVersion replaces the former
+         * custom BoardType attribute. Device-wide, EP1 only. */
+        if (ep === 1 && msg.data.hwVersion !== undefined) {
+            const board = BOARD_NAMES[Number(msg.data.hwVersion)];
+            result.board = board ?? Number(msg.data.hwVersion);
+        }
         return result;
     },
 };
@@ -139,12 +153,15 @@ const fzVedgaMeter = {
             result[`water_${ep}`] = Math.round(ml / 100) / 10000;
         }
         if (msg.data.status !== undefined) {
+            const status = Number(msg.data.status);
             // ZCL Metering Status (water): bit0 = CheckMeter ("a non-fatal
-            // problem on the meter"). The firmware sets it from the LP bounce
-            // diagnostics when the reed contact looks noisy (0.20.0; the old
-            // custom leak flag lived in this bit, which the standard reads as
-            // CheckMeter anyway).
-            result[`check_meter_${ep}`] = (Number(msg.data.status) & 0x01) !== 0;
+            // problem on the meter"). The firmware sets it for a noisy reed
+            // contact of this channel OR an LP-core restart (both channels);
+            // the cause is told apart by device_lp_restarted (task 26).
+            result[`check_meter_${ep}`] = (status & 0x01) !== 0;
+            // bit3 = PipeEmpty (task 26): inferred from the channel pressure
+            // near zero (gauge), with hysteresis; never set without a sensor.
+            result[`pipe_empty_${ep}`] = (status & 0x08) !== 0;
         }
         return result;
     },
@@ -200,6 +217,29 @@ const fzVedgaTime = {
     },
 };
 
+/* Standard Analog Input (Basic) cluster (0x000C, v24/task 26): the standard
+ * diagnostics of the channel's pressure sensor. PresentValue (NaN while
+ * unreliable) is NOT published - pressure_bar comes from the native Pressure
+ * Measurement cluster, which generic gateways also understand. */
+const fzVedgaAnalogInput = {
+    cluster: 'genAnalogInput',
+    type: ['attributeReport', 'readResponse'],
+    convert: (model, msg, publish, options, meta) => {
+        const result = {};
+        const ep = msg.endpoint.ID;
+        if (msg.data.statusFlags !== undefined) {
+            // bit1 = Fault (read or bus error); OutOfService (bit3) is part of
+            // the no_sensor case, which reliability names exactly.
+            result[`sensor_error_${ep}`] = (Number(msg.data.statusFlags) & 0x02) !== 0;
+        }
+        if (msg.data.reliability !== undefined) {
+            const rel = Number(msg.data.reliability);
+            result[`sensor_reliability_${ep}`] = AI_RELIABILITY_NAMES[rel] ?? String(rel);
+        }
+        return result;
+    },
+};
+
 const fzVedgaCustom = {
     // herdsman reports unknown numeric clusters under their decimal ID as a string.
     cluster: VEDGA_CLUSTER_NAME,
@@ -209,10 +249,6 @@ const fzVedgaCustom = {
         const data = msg.data;
         const ep = msg.endpoint.ID;
 
-        if (ep === 1 && data[ATTR.boardType] !== undefined) {
-            const board = BOARD_NAMES[Number(data[ATTR.boardType])];
-            result.board = board ?? Number(data[ATTR.boardType]);
-        }
         if (ep === 1 && data[ATTR.batteryMv] !== undefined) {
             result.battery_mv = Number(data[ATTR.batteryMv]);
         }
@@ -220,12 +256,6 @@ const fzVedgaCustom = {
             const dev = Number(data[ATTR.deviceStatus]);
             result.device_status = dev;
             result.device_lp_restarted = (dev & 0x01) !== 0;
-        }
-        if (data[ATTR.channelStatus] !== undefined) {
-            const st = Number(data[ATTR.channelStatus]);
-            result[`channel_status_${ep}`] = st;
-            result[`sensor_present_${ep}`] = (st & 0x01) !== 0;
-            result[`sensor_error_${ep}`] = (st & 0x06) !== 0;
         }
         if (data[ATTR.pulseCount] !== undefined) {
             result[`pulses_${ep}`] = Number(data[ATTR.pulseCount]);
@@ -393,13 +423,21 @@ const definition = {
      *       Exposed: local_time (wall clock, HA timestamp), time_synced
      *       (TimeStatus bit1), time_offset (device clock minus coordinator
      *       clock at report reception, seconds). configure reads genTime on
-     *       EP1. */
-    version: '24',
+     *       EP1.
+     * v25: attribute tidy-up (task 26, AGENTS.md 26) — the board code moved
+     *       to the standard Basic HWVersion (board), the sensor diagnostics
+     *       to the standard Analog Input (Basic) 0x000C: sensor_reliability
+     *       (ok/no_sensor/read_error/bus_error) + sensor_error (problem
+     *       binary) replace channel_status and sensor_present; new
+     *       pipe_empty (Metering Status bit3, pressure near zero with
+     *       hysteresis); check_meter now also covers an LP-core restart.
+     *       The free custom IDs 0x0003/0x0007 are NOT processed. */
+    version: '25',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
     fromZigbee: [fzVedgaBattery, fzVedgaBasic, fzVedgaMeter, fzVedgaCustom,
-                 fzVedgaPressure, fzVedgaTemperature, fzVedgaTime],
+                 fzVedgaPressure, fzVedgaTemperature, fzVedgaTime, fzVedgaAnalogInput],
     toZigbee: [tzVedgaCustom, tzVedgaLocation],
     exposes: [
         e.battery(),
@@ -435,25 +473,27 @@ const definition = {
         e.numeric('pulses_1', ea.STATE).withDescription('Meter 1 pulse count').withCategory('diagnostic'),
         e.numeric('pulses_2', ea.STATE).withDescription('Meter 2 pulse count').withCategory('diagnostic'),
         e.binary('check_meter_1', ea.STATE, true, false).withCategory('diagnostic')
-            .withDescription('Meter 1: check meter (noisy reed contact detected since power-on)'),
+            .withDescription('Meter 1: check meter (noisy reed contact, or the pulse counter core was restarted)'),
         e.binary('check_meter_2', ea.STATE, true, false).withCategory('diagnostic')
-            .withDescription('Meter 2: check meter (noisy reed contact detected since power-on)'),
+            .withDescription('Meter 2: check meter (noisy reed contact, or the pulse counter core was restarted)'),
         e.enum('board', ea.STATE, ['devkitc1', 'supermini']).withCategory('diagnostic')
             .withDescription('Board variant (read-only)'),
         e.numeric('battery_mv', ea.STATE).withUnit('mV').withCategory('diagnostic')
             .withDescription('Battery voltage, exact (read-only)'),
-        e.numeric('channel_status_1', ea.STATE).withCategory('diagnostic')
-            .withDescription('Channel 1 status bits (1 sensor present, 2 read error, 4 bus error)'),
-        e.numeric('channel_status_2', ea.STATE).withCategory('diagnostic')
-            .withDescription('Channel 2 status bits (1 sensor present, 2 read error, 4 bus error)'),
-        e.binary('sensor_present_1', ea.STATE, true, false).withCategory('diagnostic')
-            .withDescription('Sensor 1 detected on the bus'),
-        e.binary('sensor_present_2', ea.STATE, true, false).withCategory('diagnostic')
-            .withDescription('Sensor 2 detected on the bus'),
+        e.enum('sensor_reliability_1', ea.STATE, ['ok', 'no_sensor', 'read_error', 'bus_error'])
+            .withCategory('diagnostic')
+            .withDescription('Sensor 1 state (standard Analog Input Reliability)'),
+        e.enum('sensor_reliability_2', ea.STATE, ['ok', 'no_sensor', 'read_error', 'bus_error'])
+            .withCategory('diagnostic')
+            .withDescription('Sensor 2 state (standard Analog Input Reliability)'),
         e.binary('sensor_error_1', ea.STATE, true, false).withCategory('diagnostic')
             .withDescription('Sensor 1 read/bus error'),
         e.binary('sensor_error_2', ea.STATE, true, false).withCategory('diagnostic')
             .withDescription('Sensor 2 read/bus error'),
+        e.binary('pipe_empty_1', ea.STATE, true, false).withCategory('diagnostic')
+            .withDescription('Meter 1: pipe empty (pressure near zero, inferred)'),
+        e.binary('pipe_empty_2', ea.STATE, true, false).withCategory('diagnostic')
+            .withDescription('Meter 2: pipe empty (pressure near zero, inferred)'),
         e.numeric('device_status', ea.STATE).withCategory('diagnostic')
             .withDescription('Device status bits (1 = LP core was restarted)'),
         e.binary('device_lp_restarted', ea.STATE, true, false).withCategory('diagnostic')
@@ -478,7 +518,7 @@ const definition = {
         await ep1.read('seMetering', ['currentSummDelivered', 'status']).catch(() => {});
         await ep2.read('seMetering', ['currentSummDelivered', 'status']).catch(() => {});
         await ep1.read('genPowerCfg', ['batteryPercentageRemaining', 'batteryVoltage']).catch(() => {});
-        await ep1.read('genBasic', ['locationDesc']).catch(() => {});
+        await ep1.read('genBasic', ['locationDesc', 'hwVersion']).catch(() => {});
         await ep2.read('genBasic', ['locationDesc']).catch(() => {});
 
         // The custom-cluster read must be split: one 15-attr read overflows a
@@ -488,11 +528,14 @@ const definition = {
 
         for (const ep of [ep1, ep2]) {
             await ep.read(VEDGA_CLUSTER, vedgaCore).catch(() => {});
-            await ep.read(VEDGA_CLUSTER, [ATTR.channelStatus]).catch(() => {});
+            // Sensor diagnostics (v25): the standard Analog Input (Basic)
+            // attributes. On pre-0.22.0 firmware the cluster is absent and
+            // the read fails harmlessly.
+            await ep.read('genAnalogInput', ['presentValue', 'statusFlags', 'reliability']).catch(() => {});
         }
-        /* EP1-only attributes: board variant, exact battery voltage, and the
-         * device-wide status. */
-        await ep1.read(VEDGA_CLUSTER, [ATTR.boardType, ATTR.batteryMv]).catch(() => {});
+        /* EP1-only attributes: exact battery voltage and the device-wide
+         * status. The board code comes from genBasic.hwVersion above. */
+        await ep1.read(VEDGA_CLUSTER, [ATTR.batteryMv]).catch(() => {});
         await ep1.read(VEDGA_CLUSTER, [ATTR.deviceStatus]).catch(() => {});
 
         // Sensor clusters (0x0403 / 0x0402): initial values, 0x8000 = absent.

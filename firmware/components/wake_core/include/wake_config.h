@@ -45,6 +45,13 @@
  *  (the leave is never answered; the grace expires). */
 #define WAKE_RESET_GRACE_MS 5000
 
+/** PipeEmpty inference (task 26): a gauge pressure near zero marks an empty
+ *  or vented pipe. Set/clear thresholds in mbar, with hysteresis. Initial
+ *  values chosen above the sensor noise floor by estimate; to be tuned from
+ *  the object's graphs (the sensors stay at the object). */
+#define WAKE_PIPE_EMPTY_SET_MBAR   50
+#define WAKE_PIPE_EMPTY_CLEAR_MBAR 100
+
 /** Service window opened by a short BOOT press, seconds: the device stays
  *  awake with a fast poll (z2m commands are guaranteed to arrive) and the
  *  sensors are re-read ~once a second, so calibration entries show up

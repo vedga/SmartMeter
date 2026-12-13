@@ -49,6 +49,19 @@ uint64_t meter_base_ml(uint8_t index);
 uint8_t  meter_status_bits(uint8_t index);
 
 /**
+ * Feed the PipeEmpty hysteresis of one channel with the fresh reading
+ * (task 26). Called by the report snapshot, which owns the sensor values;
+ * the decision itself is pure logic (wake_core_pipe_empty) and the state
+ * survives deep sleep in RTC memory. The standard Metering Status bit3 is
+ * composed live in meter_status_bits().
+ *
+ * @param[in] index     Channel index, 0 or 1.
+ * @param[in] sensor_ok The sensor answered and the read is reliable.
+ * @param[in] mbar      Gauge pressure, mbar.
+ */
+void meter_update_pipe_empty(uint8_t index, bool sensor_ok, int16_t mbar);
+
+/**
  * Zigbee write callback for the meter's custom-cluster attributes
  * (millilitres-per-pulse, base volume; pressure calibration is forwarded to
  * pressure.c). Runs in the Zigbee task: only mutates state and asks for a

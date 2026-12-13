@@ -16,8 +16,9 @@
 extern "C" {
 #endif
 
-/** Gather the current values of this cycle from the modules. */
-void report_mgr_snapshot(wake_cur_t *cur);
+/** Gather the current values of this cycle from the modules. Also feeds the
+ *  PipeEmpty hysteresis (the sensor readings are the input). */
+void report_mgr_snapshot(wake_state_t *st, wake_cur_t *cur);
 
 /**
  * Decide and send the reports of the changed groups.

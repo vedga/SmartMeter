@@ -17,10 +17,10 @@
 #define VEDGA_DATE_CODE         "\x08" "20261212"
 
 /* Plain firmware version string (for logs); keep in sync with the length prefix. */
-#define VEDGA_FW_VERSION  "0.21.0"
+#define VEDGA_FW_VERSION  "0.22.0"
 #define VEDGA_SW_BUILD_ID "\x06" VEDGA_FW_VERSION
 
-#define VEDGA_APP_VERSION 30
+#define VEDGA_APP_VERSION 31
 
 /* ------------------------------------------------------------------------- */
 /* Board selection (pins, LED layout, console, OTA image type)               */
@@ -98,7 +98,7 @@
 /* ZCL file version: [app release][app build][stack release][stack build].
  * 0.12.5 -> app 0.12 / build 5; stack 0.0 / build 0. Must increase monotonically.
  * VEDGA_OTA_IMAGE_TYPE (per board) comes from the board header above. */
-#define VEDGA_OTA_FILE_VERSION  0x15000000u
+#define VEDGA_OTA_FILE_VERSION  0x16000000u
 
 /* ------------------------------------------------------------------------- */
 /* Endpoints                                                                 */
@@ -112,19 +112,23 @@
 #define VEDGA_CLUSTER_ID_CUSTOM 0xFC00
 
 /* Attribute IDs are frozen as of 0.20.0 (renumbered without gaps when the
- * leak/flow attributes were removed): do not renumber or reuse IDs, new
+ * leak/flow attributes were removed). Task 26 (0.22.0) removed BoardType
+ * (0x0003, moved to the standard Basic HWVersion) and ChannelStatus (0x0007,
+ * moved to the standard Analog Input Basic attributes): per the 12.12
+ * decision these two IDs are FREE and may be assigned to new attributes in a
+ * release after ALL devices run >= 0.22.0 (the converter must not process
+ * them before that). Other IDs are never renumbered or reused; new
  * attributes continue from 0x0009. */
 enum {
     VEDGA_ATTR_PULSE_COUNT       = 0x0000, /* uint32, read + report */
     VEDGA_ATTR_ML_PER_PULSE      = 0x0001, /* uint32, read/write + persist (ml per pulse; 10000 = 10 l/pulse) */
     VEDGA_ATTR_SET_CURRENT_ML    = 0x0002, /* uint48, write action: set the current meter reading (m3*1e6) */
-    VEDGA_ATTR_BOARD_TYPE        = 0x0003, /* uint8, read-only (reported on join): board variant */
+    /* 0x0003: FREE (was BoardType; the board code is Basic HWVersion now) */
     VEDGA_ATTR_BATTERY_MV        = 0x0004, /* uint16, read-only (reported): pack voltage, mV */
-    /* Per-channel calibration and diagnostics (one instance per endpoint) */
+    /* Per-channel calibration (one instance per endpoint) */
     VEDGA_ATTR_PRESSURE_SET_MBAR = 0x0005, /* uint16, write action: the current raw is captured for this pressure */
     VEDGA_ATTR_TEMP_SET_POINT    = 0x0006, /* int16, write action (0.01 C): the current raw_t is captured for this temperature */
-    VEDGA_ATTR_CHANNEL_STATUS    = 0x0007, /* uint8, read + report: bit0 sensor present, bit1 read error,
-                                             * bit2 bus error; bit3 reserved */
+    /* 0x0007: FREE (was ChannelStatus; now the Analog Input Basic attributes) */
     /* Device-wide diagnostics */
     VEDGA_ATTR_DEVICE_STATUS     = 0x0008, /* uint8, read + report (EP1): bit0 LP core was restarted
                                              * by the safety net; 1..7 reserved */

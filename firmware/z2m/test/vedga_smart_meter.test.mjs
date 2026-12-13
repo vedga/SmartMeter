@@ -26,6 +26,13 @@
  * v24: device wall clock (task 25, AGENTS.md 25) — the device serves the
  * standard Time cluster 0x000A (LocalTime reported every cycle); exposed as
  * local_time / time_synced / time_offset, genTime read in configure.
+ *
+ * v25: attribute tidy-up (task 26, AGENTS.md 26) — the board code moved to
+ * the standard Basic HWVersion, the sensor diagnostics to the standard
+ * Analog Input (Basic) 0x000C (sensor_reliability enum + sensor_error
+ * binary replace channel_status/sensor_present); new pipe_empty from the
+ * Metering Status bit3; check_meter also covers an LP-core restart. The
+ * free custom IDs 0x0003/0x0007 are not processed.
  */
 
 import test from 'node:test';
@@ -36,23 +43,23 @@ import {Zcl} from 'zigbee-herdsman';
 import definition from '../vedga_smart_meter.mjs';
 
 const VEDGA_CLUSTER = 0xFC00;
-/* Frozen attribute IDs of the firmware (0.20.0) — keep in sync with the
- * VEDGA_ATTR_* enum in main/app_config.h. */
+/* Attribute IDs of the firmware's custom cluster — keep in sync with the
+ * VEDGA_ATTR_* enum in main/app_config.h. 0x0003 (former BoardType) and
+ * 0x0007 (former ChannelStatus) are FREE since 0.22.0 (task 26) and MUST NOT
+ * be processed by the converter (regression test below). */
 const ATTR = {
     pulseCount: 0x0000,
     mlPerPulse: 0x0001,
     setCurrentVolumeMl: 0x0002,
-    boardType: 0x0003,
     batteryMv: 0x0004,
     pressureSetPointMbar: 0x0005,
     tempSetPoint: 0x0006,
-    channelStatus: 0x0007,
     deviceStatus: 0x0008,
 };
 /* Attributes the firmware registers as write-only actions. */
 const WRITE_ONLY = ['setCurrentVolumeMl', 'pressureSetPointMbar', 'tempSetPoint'];
 /* Attributes that only exist on EP1. */
-const EP1_ONLY = ['boardType', 'batteryMv', 'deviceStatus'];
+const EP1_ONLY = ['batteryMv', 'deviceStatus'];
 /* Reported by the device (send_attr_report), not read in configure. */
 const REPORT_ONLY = [];
 
@@ -89,8 +96,8 @@ test('endpoint map keeps the _1/_2 suffix routing', () => {
     assert.deepEqual(definition.endpoint({}), {default: 1, '1': 1, '2': 2});
 });
 
-test('converter version is v24 (device wall clock, task 25)', () => {
-    assert.equal(definition.version, '24');
+test('converter version is v25 (attribute tidy-up, task 26)', () => {
+    assert.equal(definition.version, '25');
 });
 
 test('custom-cluster fromZigbee matches the decimal cluster name', () => {
@@ -99,14 +106,22 @@ test('custom-cluster fromZigbee matches the decimal cluster name', () => {
 
 /* --- meter / battery / sensors ----------------------------------------- */
 
-test('metering reports become m3 and check_meter', () => {
+test('metering reports become m3, check_meter and pipe_empty', () => {
     assert.deepEqual(convert('seMetering', {currentSummDelivered: 123456}), {water_1: 0.1235});
-    assert.deepEqual(convert('seMetering', {status: 1}), {check_meter_1: true});
-    assert.deepEqual(convert('seMetering', {status: 2}, 2), {check_meter_2: false});
+    /* bit0 CheckMeter + bit3 PipeEmpty (v25): the firmware sets CheckMeter
+     * for a noisy reed OR an LP-core restart; PipeEmpty is the pressure-near-
+     * zero inference (0x08). */
+    assert.deepEqual(convert('seMetering', {status: 0x01}),
+        {check_meter_1: true, pipe_empty_1: false});
+    assert.deepEqual(convert('seMetering', {status: 0x08}),
+        {check_meter_1: false, pipe_empty_1: true});
+    assert.deepEqual(convert('seMetering', {status: 0x09}),
+        {check_meter_1: true, pipe_empty_1: true});
+    assert.deepEqual(convert('seMetering', {status: 0x20}, 2),
+        {check_meter_2: false, pipe_empty_2: false});
     /* v20: InstantaneousDemand no longer exists on the device — ignore it if
-     * an old firmware still sends it; only bit0 of Status is exposed. */
+     * an old firmware still sends it; only the standard water bits are read. */
     assert.deepEqual(convert('seMetering', {instantaneousDemand: 42}), {});
-    assert.deepEqual(convert('seMetering', {status: 0x20}), {check_meter_1: false});
 });
 
 test('battery 0xff (ADC disabled) is filtered out', () => {
@@ -125,6 +140,65 @@ test('pressure becomes bar, temperature becomes °C; invalid 0x8000 becomes null
 test('location is published per endpoint', () => {
     assert.deepEqual(convert('genBasic', {locationDesc: 'Кухня'}), {location_1: 'Кухня'});
     assert.deepEqual(convert('genBasic', {locationDesc: 'Ванная'}, 2), {location_2: 'Ванная'});
+});
+
+/* Board code from the standard Basic HWVersion (v25: the custom BoardType
+ * attribute is gone). */
+test('board variant comes from genBasic hwVersion on EP1', () => {
+    assert.deepEqual(convert('genBasic', {hwVersion: 1}), {board: 'devkitc1'});
+    assert.deepEqual(convert('genBasic', {hwVersion: 2}), {board: 'supermini'});
+    /* Device-wide: EP2 carries no board expose. */
+    assert.deepEqual(convert('genBasic', {hwVersion: 2}, 2), {});
+    /* An unknown code passes through as the number. */
+    assert.deepEqual(convert('genBasic', {hwVersion: 3}), {board: 3});
+    /* Location-only reports keep the board out. */
+    assert.deepEqual(convert('genBasic', {locationDesc: 'Кухня', hwVersion: 2}),
+        {location_1: 'Кухня', board: 'supermini'});
+});
+
+/* --- genAnalogInput: sensor diagnostics (v25, task 26) ------------------- */
+
+const AI_RELIABILITY = {0: 'ok', 1: 'no_sensor', 4: 'bus_error', 7: 'read_error'};
+
+function convertAnalog(data, ep = 1) {
+    return fromZigbee('genAnalogInput').convert({}, message(data, ep), () => {}, {}, {});
+}
+
+test('Analog Input reliability becomes the sensor state enum', () => {
+    for (const [code, name] of Object.entries(AI_RELIABILITY)) {
+        assert.deepEqual(convertAnalog({reliability: Number(code)}),
+            {[`sensor_reliability_1`]: name});
+    }
+    /* An unknown code passes through as the number. */
+    assert.deepEqual(convertAnalog({reliability: 9}), {sensor_reliability_1: '9'});
+    assert.deepEqual(convertAnalog({reliability: 7}, 2), {sensor_reliability_2: 'read_error'});
+});
+
+test('Analog Input statusFlags bit1 becomes sensor_error', () => {
+    assert.deepEqual(convertAnalog({statusFlags: 0x02}), {sensor_error_1: true});
+    assert.deepEqual(convertAnalog({statusFlags: 0x08}), {sensor_error_1: false});
+    assert.deepEqual(convertAnalog({statusFlags: 0x0A}, 2), {sensor_error_2: true});
+});
+
+test('Analog Input presentValue is not published (pressure_bar stays on the measurement cluster)', () => {
+    assert.deepEqual(convertAnalog({presentValue: 40.06, statusFlags: 0}), {sensor_error_1: false});
+    assert.deepEqual(convertAnalog({presentValue: NaN}), {});
+});
+
+test('fromZigbee survives an empty message (regression: missing data)', () => {
+    assert.deepEqual(convert('64512', {}), {});
+    assert.deepEqual(convert('seMetering', {}), {});
+    assert.deepEqual(convert('genPowerCfg', {}), {});
+    assert.deepEqual(convert('genTime', {}), {});
+    assert.deepEqual(convert('genAnalogInput', {}), {});
+});
+
+/* The free custom IDs (0x0003 former BoardType, 0x0007 former ChannelStatus)
+ * must NOT be processed: a future release may assign new attributes to them. */
+test('free custom IDs 0x0003/0x0007 are not processed (task 26)', () => {
+    assert.deepEqual(convert('64512', {0x0003: 2}), {});
+    assert.deepEqual(convert('64512', {0x0007: 1}), {});
+    assert.deepEqual(convert('64512', {0x0003: 2, 0x0007: 1}), {});
 });
 
 /* --- genTime: device wall clock (v24, task 25) --------------------------- */
@@ -182,12 +256,6 @@ test('fromZigbee survives an empty message (regression: missing data)', () => {
 
 /* --- custom cluster: fromZigbee ----------------------------------------- */
 
-test('board variant is mapped and unknown ids are passed through', () => {
-    assert.deepEqual(convert('64512', {[ATTR.boardType]: 1}), {board: 'devkitc1'});
-    assert.deepEqual(convert('64512', {[ATTR.boardType]: 2}), {board: 'supermini'});
-    assert.deepEqual(convert('64512', {[ATTR.boardType]: 3}), {board: 3});
-});
-
 test('battery_mv and device status live on endpoint 1 only', () => {
     assert.deepEqual(convert('64512', {[ATTR.batteryMv]: 4123, [ATTR.deviceStatus]: 1}),
         {battery_mv: 4123, device_status: 1, device_lp_restarted: true});
@@ -198,15 +266,6 @@ test('battery_mv and device status live on endpoint 1 only', () => {
 test('per-endpoint attributes are published for both meters', () => {
     assert.deepEqual(convert('64512', {[ATTR.pulseCount]: 7}, 2), {pulses_2: 7});
     assert.deepEqual(convert('64512', {[ATTR.mlPerPulse]: 5000}), {liters_per_pulse_1: 5});
-});
-
-test('channel status is split into number and derived binaries', () => {
-    assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x01}),
-        {channel_status_1: 1, sensor_present_1: true, sensor_error_1: false});
-    assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x02}),
-        {channel_status_1: 2, sensor_present_1: false, sensor_error_1: true});
-    assert.deepEqual(convert('64512', {[ATTR.channelStatus]: 0x07}, 2),
-        {channel_status_2: 7, sensor_present_2: true, sensor_error_2: true});
 });
 
 test('pulse weight (mlPerPulse) is exposed as litres per pulse', () => {
@@ -322,6 +381,28 @@ test('removed v20 properties (flow/leak) are gone; check_meter replaces counter_
 test('removed v21 properties (duplicate kPa pressure) are gone from exposes', () => {
     for (const prop of ['pressure_1', 'pressure_2']) {
         assert.ok(!definition.exposes.some((e) => e.property === prop), `${prop} is not exposed`);
+    }
+});
+
+test('removed v25 properties (task 26: statuses moved to standard clusters) are gone', () => {
+    for (const prop of ['channel_status_1', 'channel_status_2', 'sensor_present_1', 'sensor_present_2']) {
+        assert.ok(!definition.exposes.some((e) => e.property === prop), `${prop} is not exposed`);
+    }
+    /* The new standard-cluster views are in. */
+    for (const prop of ['sensor_reliability_1', 'sensor_reliability_2', 'pipe_empty_1', 'pipe_empty_2']) {
+        const exp = definition.exposes.find((e) => e.property === prop);
+        assert.ok(exp, `${prop} expose`);
+        assert.equal(exp.access, 1, `${prop} is STATE`); /* ea.STATE = 1 */
+    }
+    /* The kept problem binary. */
+    const err = definition.exposes.find((e) => e.property === 'sensor_error_1');
+    assert.ok(err, 'sensor_error_1 expose');
+});
+
+test('v25 sensor_reliability enum spans the device states', () => {
+    for (const prop of ['sensor_reliability_1', 'sensor_reliability_2']) {
+        const exp = definition.exposes.find((e) => e.property === prop);
+        assert.deepEqual(exp.values, ['ok', 'no_sensor', 'read_error', 'bus_error']);
     }
 });
 
@@ -533,9 +614,10 @@ test('configure splits the custom-cluster reads (ZCL frame overflow)', async () 
     await definition.configure(device, coordinator, console);
 
     const custom = calls.filter((c) => c.kind === 'read' && c.cluster === VEDGA_CLUSTER);
-    /* Per endpoint: core + channelStatus; EP1 additionally board/battery and
-     * the device status. */
-    assert.equal(custom.length, 6);
+    /* Per endpoint: core (pulse count + weight); EP1 additionally the exact
+     * battery voltage and the device status. The former board and
+     * channel-status reads are gone (v25). */
+    assert.equal(custom.length, 4);
     for (const group of custom) {
         assert.ok(group.attrs.length <= 8, `group of ${group.attrs.length} attributes`);
     }
@@ -591,4 +673,27 @@ test('configure reads genTime on EP1 only (device time, v24)', async () => {
     assert.deepEqual([...reads[0].attrs].sort(), ['localTime', 'time', 'timeStatus']);
     /* The device reports the time itself — no configure-reporting for it. */
     assert.ok(!calls.some((c) => c.kind === 'reporting' && c.cluster === 'genTime'));
+});
+
+test('configure reads the Analog Input diagnostics and the board code (v25)', async () => {
+    const {calls, device, coordinator} = fakeDevice();
+    await definition.configure(device, coordinator, console);
+
+    /* Sensor diagnostics on both endpoints (pre-0.22.0 firmware: harmless
+     * failed reads). */
+    const ai = calls.filter((c) => c.kind === 'read' && c.cluster === 'genAnalogInput');
+    assert.equal(ai.length, 2);
+    for (const r of ai) {
+        assert.deepEqual([...r.attrs].sort(), ['presentValue', 'reliability', 'statusFlags']);
+    }
+
+    /* The board code from the standard Basic cluster, EP1 only. */
+    const basic = calls.filter((c) => c.kind === 'read' && c.cluster === 'genBasic' &&
+                                     c.attrs.includes('hwVersion'));
+    assert.equal(basic.length, 1);
+    assert.equal(basic[0].ep, 1);
+
+    /* The free custom IDs (0x0003/0x0007) are not read. */
+    const custom = calls.filter((c) => c.kind === 'read' && c.cluster === VEDGA_CLUSTER);
+    assert.ok(!custom.some((c) => c.attrs.includes(0x0003) || c.attrs.includes(0x0007)));
 });

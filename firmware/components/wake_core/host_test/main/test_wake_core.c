@@ -4,6 +4,7 @@
  * Pure logic: no mocks needed. Time is passed in explicitly (RTC microseconds
  * on the device), values of a cycle come from a wake_cur_t.
  */
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,13 +33,13 @@ static wake_cur_t cur_base(void)
     c.mbar[1]         = 2900;
     c.temp[0]         = 1800; /* 18.00 C */
     c.temp[1]         = 1850;
-    c.sensor_status[0] = 1; /* present, no error */
-    c.sensor_status[1] = 1;
+    /* Analog Input Reliability of both sensors (task 26): reliable reading. */
+    c.sensor_status[0] = 0;
+    c.sensor_status[1] = 0;
     c.battery_ok      = true;
     c.volt_100mv      = 40;
     c.pct             = 180;
     c.mv              = 4000;
-    c.board           = 1;
     /* Device clock (task 25): synced and steady, like the rest of the base. */
     c.time_valid      = true;
     c.local_time_s    = 850000000;
@@ -236,8 +237,8 @@ static void test_sensor_absent_reports_status_only(void)
     steady_state(&st, &now);
 
     wake_cur_t cur = cur_base();
-    cur.sensor_ok[1]    = false;
-    cur.sensor_status[1] = 3; /* read error */
+    cur.sensor_ok[1]     = false;
+    cur.sensor_status[1] = WAKE_AI_RELIABILITY_UNRELIABLE_OTHER; /* read error */
     bool full;
     TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_SENSOR1),
                              wake_core_report_plan(&st, now + 2 * SEC, &cur, &full));
@@ -291,18 +292,76 @@ static void test_battery_not_measured(void)
     TEST_ASSERT_EQUAL_UINT32(0, wake_core_report_plan(&st, now + 2 * SEC, &cur, &full));
 }
 
-/* Board type reports once. */
-static void test_board_reports_once(void)
-{
-    wake_state_t st;
-    int64_t now;
-    steady_state(&st, &now);
+/* --- standard status composition (task 26) --------------------------------- */
 
-    wake_cur_t cur = cur_base();
-    cur.board = 2;
-    bool full;
-    TEST_ASSERT_EQUAL_UINT32(WAKE_GROUP_BIT(WAKE_GROUP_BOARD),
-                             wake_core_report_plan(&st, now + 2 * SEC, &cur, &full));
+/* Metering Status: the standard CheckMeter covers BOTH causes (the noisy
+ * reed of this channel and the device-wide LP-core restart), PipeEmpty is
+ * passed through from the hysteresis decision. */
+static void test_meter_status_composition(void)
+{
+    TEST_ASSERT_EQUAL_UINT8(0, wake_core_meter_status(false, false, false));
+    TEST_ASSERT_EQUAL_UINT8(WAKE_METERING_CHECK_METER, wake_core_meter_status(true, false, false));
+    TEST_ASSERT_EQUAL_UINT8(WAKE_METERING_CHECK_METER, wake_core_meter_status(false, true, false));
+    TEST_ASSERT_EQUAL_UINT8(WAKE_METERING_CHECK_METER, wake_core_meter_status(true, true, false));
+    TEST_ASSERT_EQUAL_UINT8(WAKE_METERING_CHECK_METER | WAKE_METERING_PIPE_EMPTY,
+                            wake_core_meter_status(false, true, true));
+}
+
+/* PipeEmpty hysteresis: set near zero, clear above the clear threshold,
+ * unchanged between them and never touched without a valid reading. */
+static void test_pipe_empty_hysteresis(void)
+{
+    /* A valid reading near zero sets the bit (small suction is near zero). */
+    TEST_ASSERT_TRUE(wake_core_pipe_empty(true, 0, false));
+    TEST_ASSERT_TRUE(wake_core_pipe_empty(true, 50, false));
+    TEST_ASSERT_TRUE(wake_core_pipe_empty(true, -30, false));
+    /* Normal pressure clears it. */
+    TEST_ASSERT_FALSE(wake_core_pipe_empty(true, 3500, true));
+    TEST_ASSERT_FALSE(wake_core_pipe_empty(true, 101, true));
+    /* Between the thresholds the previous decision holds. */
+    TEST_ASSERT_TRUE(wake_core_pipe_empty(true, 75, true));
+    TEST_ASSERT_FALSE(wake_core_pipe_empty(true, 75, false));
+    TEST_ASSERT_EQUAL_INT(100, WAKE_PIPE_EMPTY_CLEAR_MBAR); /* 100 is NOT > 100 */
+    /* No sensor: the decision is never touched. */
+    TEST_ASSERT_TRUE(wake_core_pipe_empty(false, 3500, true));
+    TEST_ASSERT_FALSE(wake_core_pipe_empty(false, 0, false));
+}
+
+/* Analog Input mapping: reliable -> the value; absent/bus/read -> NaN with
+ * the standard Reliability and StatusFlags. */
+static void test_analog_input_mapping(void)
+{
+    float   pv;
+    uint8_t rel, flags;
+    bool    oos;
+
+    /* Reliable: kPa = mbar / 100, no flags. */
+    wake_core_analog_input(WAKE_SENSOR_PRESENT, 4006, &pv, &rel, &flags, &oos);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 40.06f, pv);
+    TEST_ASSERT_EQUAL_UINT8(WAKE_AI_RELIABILITY_NO_FAULT, rel);
+    TEST_ASSERT_EQUAL_UINT8(0, flags);
+    TEST_ASSERT_FALSE(oos);
+
+    /* Absent: NoSensor, Fault | OutOfService, NaN. */
+    wake_core_analog_input(0, 0, &pv, &rel, &flags, &oos);
+    TEST_ASSERT_TRUE(isnan(pv));
+    TEST_ASSERT_EQUAL_UINT8(WAKE_AI_RELIABILITY_NO_SENSOR, rel);
+    TEST_ASSERT_EQUAL_UINT8(WAKE_AI_STATUS_FAULT | WAKE_AI_STATUS_OUT_OF_SERVICE, flags);
+    TEST_ASSERT_TRUE(oos);
+
+    /* Bus error wins over the read error (present but the bus failed). */
+    wake_core_analog_input(WAKE_SENSOR_PRESENT | WAKE_SENSOR_BUS_ERR | WAKE_SENSOR_READ_ERR, 0,
+                           &pv, &rel, &flags, &oos);
+    TEST_ASSERT_TRUE(isnan(pv));
+    TEST_ASSERT_EQUAL_UINT8(WAKE_AI_RELIABILITY_OPEN_LOOP, rel);
+    TEST_ASSERT_EQUAL_UINT8(WAKE_AI_STATUS_FAULT, flags);
+    TEST_ASSERT_FALSE(oos);
+
+    /* Read error: present, unreliable. */
+    wake_core_analog_input(WAKE_SENSOR_PRESENT | WAKE_SENSOR_READ_ERR, 0, &pv, &rel, &flags, &oos);
+    TEST_ASSERT_TRUE(isnan(pv));
+    TEST_ASSERT_EQUAL_UINT8(WAKE_AI_RELIABILITY_UNRELIABLE_OTHER, rel);
+    TEST_ASSERT_EQUAL_UINT8(WAKE_AI_STATUS_FAULT, flags);
 }
 
 /* An unsent report is retried on the next cycle (network was absent). */
@@ -591,11 +650,13 @@ void app_main(void)
     RUN_TEST(test_time_not_reported_while_invalid);
     RUN_TEST(test_time_reported_every_cycle_when_valid);
     RUN_TEST(test_time_status_change_reports);
+    RUN_TEST(test_meter_status_composition);
+    RUN_TEST(test_pipe_empty_hysteresis);
+    RUN_TEST(test_analog_input_mapping);
     RUN_TEST(test_sensor_thresholds);
     RUN_TEST(test_sensor_absent_reports_status_only);
     RUN_TEST(test_battery_deltas);
     RUN_TEST(test_battery_not_measured);
-    RUN_TEST(test_board_reports_once);
     RUN_TEST(test_unsent_report_is_retried);
     RUN_TEST(test_invalidate_reports_all);
     RUN_TEST(test_hourly_full_report);

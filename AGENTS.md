@@ -382,7 +382,7 @@ OTA-клиент), расхождения исключены. Image type уни�
 | Питание датчиков | рельса **3V3** (сенсор 1.8–3.6 В; от батареи напрямую нельзя, 5 В — нельзя), 100 нФ у каждого модуля |
 | Потребление | standby 0.1 мкА, замер ~30 мкА на датчик — незначительно для бюджета |
 | Ограничение по температуре | спецификация до **+60 °C** — горячая вода 60–75 °C выше спецификации (см. TODO) |
-| Наличие датчика | **динамическое**: probe каждые 60 с; нет ACK → `MeasuredValue = 0x8000` (invalid) + бит в `ChannelStatus`; 3 ошибки подряд → «отключён», повторный probe ловит подключение на ходу |
+| Наличие датчика | **динамическое**: probe каждые 60 с; нет ACK → `MeasuredValue = 0x8000` (invalid) + статус в Analog Input (Reliability/StatusFlags, 0.22.0); 3 ошибки подряд → «отключён», повторный probe ловит подключение на ходу |
 
 **⚠️ Поправка к более раннему тексту: у ESP32-C6 ОДИН HP-I2C**
 (`SOC_HP_I2C_NUM = 1`; второе значение в `SOC_I2C_NUM` — это LP-I2C).
@@ -440,17 +440,22 @@ raw_t 40474). Абсолютное давление требует CAL_L/CAL_H
 **двум точкам калибровки**, записываемым через z2m и хранимым в NVS:
 `PressureZeroRaw` (raw при 0 бар), `PressureRefRaw` (raw при опорном
 давлении), `PressureRefMbar` (опорное давление, мбар), плюс `TempOffset`.
-Диагностика (0.20.0): `ChannelStatus` (bit0 present, bit1 read error,
-bit2 bus error; bit3 зарезервирован). Шумный контакт геркона (серия дребезга
-выше порога `VEDGA_COUNTER_NOISY_SERIES` с загрузки LP) с 0.20.0 живёт в
-стандартном бите Metering `Status` bit0 CheckMeter (раздел 8.3); в z2m —
-`check_meter_1/2`. Сырые значения (`PressureRaw`,
-`TempRaw`) и наружные калибровки (`PressureZeroRaw/RefRaw/RefMbar`,
-`TempOffset/TempScale`) удалены: калибровка — set-point действиями
-(`PressureSetPointMbar`, `TempSetPoint`, раздел 20), математику считает
-pure-компонент `calib_core` (host-тесты). Стандартные кластеры: Pressure
-Measurement `0x0403` и Temperature Measurement `0x0402` на EP1/EP2
-(MeasuredValue: 0.1 кПа и 0.01 °C; Min/Max/Tolerance заполнены).
+Диагностика (0.22.0, задача 26): штатный Analog Input (Basic) `0x000C` на
+каждом канале — `Reliability` (NoFaultDetected / NoSensor / OpenLoop /
+UnreliableOther), `StatusFlags` (Fault, OutOfService), `OutOfService`;
+`PresentValue` — давление в кПа, NaN при недостоверном чтении. В z2m это
+`sensor_reliability_N` + `sensor_error_N` (problem). До 0.22.0 был кастомный
+`ChannelStatus` (bit0 present, bit1 read error, bit2 bus error). Шумный
+контакт геркона (серия дребезга выше порога `VEDGA_COUNTER_NOISY_SERIES` с
+загрузки LP) — стандартный бит Metering `Status` bit0 CheckMeter (раздел
+8.3); с 0.22.0 CheckMeter ставится и при перезапуске LP. Сырые значения
+(`PressureRaw`, `TempRaw`) и наружные калибровки
+(`PressureZeroRaw/RefRaw/RefMbar`, `TempOffset/TempScale`) удалены ещё в
+0.17.0: калибровка — set-point действиями (`PressureSetPointMbar`,
+`TempSetPoint`, раздел 20), математику считает pure-компонент `calib_core`
+(host-тесты). Стандартные кластеры: Pressure Measurement `0x0403` и
+Temperature Measurement `0x0402` на EP1/EP2 (MeasuredValue: 0.1 кПа и
+0.01 °C; `0x8000` = invalid; Min/Max/Tolerance заполнены).
 
 ### 6.1.2. Reporting: стандартные атрибуты Metering/Power Config (фикс 2026-12-04)
 
@@ -647,11 +652,13 @@ esp_timer) удалена.
 
 | EP | Device ID | Кластеры (server, кроме OTA) |
 |---|---|---|
-| 1 | `0x0053` Meter Interface | Basic `0x0000`, Identify `0x0003`, Metering `0x0702`, Vedga `0xFC00`, Power Config `0x0001`, Time `0x000A` (server + client, 0.21.0) |
-| 2 | `0x0053` Meter Interface | Basic `0x0000`, Identify `0x0003`, Metering `0x0702`, Vedga `0xFC00` |
+| 1 | `0x0053` Meter Interface | Basic `0x0000`, Identify `0x0003`, Metering `0x0702`, Pressure `0x0403`, Temperature `0x0402`, Analog Input `0x000C`, Vedga `0xFC00`, Power Config `0x0001`, Time `0x000A` (server + client) |
+| 2 | `0x0053` Meter Interface | Basic `0x0000`, Identify `0x0003`, Metering `0x0702`, Pressure `0x0403`, Temperature `0x0402`, Analog Input `0x000C`, Vedga `0xFC00` |
 
 OTA Upgrade `0x0019` — **client** на EP1; Time `0x000A` — server (атрибуты
 времени и пояса) + client (часовая синхронизация у z2m) на EP1 (раздел 25).
+Analog Input `0x000C` — диагностика датчика канала (Reliability/StatusFlags/
+OutOfService) и дубль давления в кПа, задача 26.
 
 ### 8.2. Basic (оба EP)
 
@@ -659,12 +666,12 @@ OTA Upgrade `0x0019` — **client** на EP1; Time `0x000A` — server (атри
 |---|---|
 | ZCLVersion | 8 |
 | ApplicationVersion | 16 (`VEDGA_APP_VERSION`, номер сборки) |
-| HWVersion | 1 (DevKitC) / **2 (Super Mini)** |
+| HWVersion | 1 (DevKitC) / **2 (Super Mini)** — код платы; конвертер маппит его в `board` |
 | ManufacturerName | `Vedga` |
 | ModelIdentifier | `Vedga Smart Meter` |
-| DateCode | `20261207` |
+| DateCode | `20261212` |
 | PowerSource | Battery (`0x03`) |
-| SWBuildID | `0.16.0` (из `VEDGA_FW_VERSION`, версия релиза) |
+| SWBuildID | семантическая версия из `VEDGA_FW_VERSION` (например `0.22.0`) |
 | LocationDescription | `0x0010`, строка ≤16 байт, read/write, persist в NVS (`m1_loc`/`m2_loc`) |
 
 > `ModelIdentifier` должен **точно** совпадать с `zigbeeModel` в конвертере z2m.
@@ -677,7 +684,7 @@ OTA Upgrade `0x0019` — **client** на EP1; Time `0x000A` — server (атри
 | UnitOfMeasure | `0x05` (litres) |
 | CurrentSummationDelivered | объём в **миллилитрах** (uint48), `SummationFormatting=3` |
 | Multiplier / Divisor | `1` / `1` (uint24) |
-| Status | bitmap8 (вода): bit0 CheckMeter — шумный контакт геркона (`series_max ≥ VEDGA_COUNTER_NOISY_SERIES` с загрузки LP); остальные 0 |
+| Status | bitmap8 (вода): bit0 CheckMeter — «проверьте счётчик»: шумный контакт геркона этого канала (`series_max ≥ VEDGA_COUNTER_NOISY_SERIES`) или перезапуск LP-ядра (обе причины, причина различается по DeviceStatus); bit3 PipeEmpty — давление близко к нулю (вывод по давлению, гистерезис 50/100 мбар, раздел 26); остальные 0 |
 | SummationFormatting | `0x03` |
 
 `CurrentSummationDelivered` = base + импульсы × `MillilitersPerPulse`, где
@@ -690,23 +697,24 @@ z2m публикует `water_1/2` в м³ с 4 знаками (`raw / 1e6`).
 
 ### 8.4. Кастомный кластер Vedga `0xFC00` (оба EP)
 
-> **⚠️ IDs заморожены с 0.20.0** (0.20.0 — перенумерация без дыр после удаления
-> flow/leak, раздел 24; предыдущая — 0.17.0). Дальше ID не меняются и не
-> переиспользуются, новые атрибуты получают следующий свободный (0x0009).
-> Перенумерация допустима только пока устройств в эксплуатации нет; прошивка,
-> конвертер (v20) и документация меняются одной версией, на стенде — обновить
-> конвертер → прошить устройство → factory reset → чистая пара.
+> **IDs заморожены с 0.20.0** (перенумерация без дыр, раздел 24). Задача 26
+> (0.22.0) удалила BoardType (0x0003 → штатный Basic HWVersion) и ChannelStatus
+> (0x0007 → штатный Analog Input Basic); **по решению 12.12 эти два ID
+> объявлены свободными**: новые атрибуты могут занять их в релизе ПОСЛЕ
+> обновления всех устройств на ≥ 0.22.0, и конвертер v25+ их не обрабатывает.
+> Остальные ID не меняются и не переиспользуются, новые получают следующий
+> свободный (0x0009).
 
 | ID | Атрибут | Тип | Доступ | Смысл |
 |---|---|---|---|---|
 | `0x0000` | PulseCount | uint32 | read + report | импульсы с загрузки LP |
 | `0x0001` | MillilitersPerPulse | uint32 | read/write + persist | мл на импульс; default 10000 = 10 л/имп |
 | `0x0002` | SetCurrentVolumeMl | uint48 | write (действие) | «сейчас на счётчике X мл» → устройство само пересчитывает смещение (`base = X − посчитано`) |
-| `0x0003` | BoardType | uint8 | read-only | вариант платы (репортится на join) |
+| `0x0003` | — свободно — | | | было BoardType (теперь Basic HWVersion, раздел 8.2) |
 | `0x0004` | BatteryVoltageMv | uint16 | read + report | напряжение батареи, мВ |
 | `0x0005` | PressureSetPointMbar | uint16 | write (действие) | «сейчас давление X мбар» → снять текущий raw как точку калибровки: 0 = ноль, >0 = опорная |
 | `0x0006` | TempSetPoint | int16 (0.01 °C) | write (действие) | «сейчас температура X» → 1-я точка = смещение, 2-я (ΔT ≥ 2 °C) = ещё и наклон |
-| `0x0007` | ChannelStatus | uint8 | read + report | bit0 датчик присутствует; bit1 ошибка чтения; bit2 ошибка шины; bit3 зарезервирован |
+| `0x0007` | — свободно — | | | было ChannelStatus (теперь Analog Input Basic, раздел 8.1) |
 | `0x0008` | DeviceStatus | uint8 | read + report (EP1) | bit0 LP-ядро перезапускалось страховкой; 1–7 резерв |
 
 Кластер manufacturer-specific (ID 0xFC00); атрибуты зарегистрированы БЕЗ
@@ -743,10 +751,12 @@ Write-действия (`SetCurrentVolumeMl`, `PressureSetPointMbar`,
   2-я при другой температуре = ещё и наклон). Работают в
   **сервисном окне** по BOOT (короткие нажатия BOOT; иначе команда до
   спящего устройства не доходит).
-- **Диагностика:** `channel_status_1/2` + binary `sensor_present_1/2`,
-  `sensor_error_1/2`; `check_meter_1/2` (binary: шумный контакт геркона —
-  стандартный Metering `Status` bit0 CheckMeter); `device_status` + binary
-  `device_lp_restarted` (EP1).
+- **Диагностика:** `sensor_reliability_1/2`
+  (`ok`/`no_sensor`/`read_error`/`bus_error` — штатный Analog Input Basic
+  Reliability), binary `sensor_error_1/2` (HA device_class `problem`),
+  binary `pipe_empty_1/2` (Metering Status bit3), `device_status` + binary
+  `device_lp_restarted` (EP1). Удалены в v25: `channel_status_1/2` и
+  `sensor_present_1/2` (выводились из ChannelStatus).
 - **Отчёты — только изменённое** (плюс полный раз в час и после входа в сеть):
   z2m хранит последние значения, поэтому это штатно; latency последнего
   сообщения = период пробуждения (60 с) + время цикла.
@@ -778,13 +788,18 @@ Write-действия (`SetCurrentVolumeMl`, `PressureSetPointMbar`,
   отвергал discovery целиком, локации уходили в restored). Теперь box получают
   только number-свойства (`current_*`, `pressure_cal_*`, `temp_cal_*`,
   `liters_per_pulse_*`), остальные commandable-сущности не трогаются.
-- Версия конвертера — **24** (v24: время устройства — `local_time`,
-  `time_synced`, `time_offset` из стандартного кластера `genTime`, раздел 25;
-  IDs атрибутов 0xFC00 заморожены с 0.20.0; bump версии заставляет z2m заново
-  выполнить configure на устройстве).
-- **Вариант платы** определяется атрибутом `BoardType` (0xFC00/0x0003): конвертер
-  маппит `1→devkitc1`, `2→supermini`. При появлении новых ревизий — добавить в
-  `BOARD_NAMES` в конвертере.
+- Версия конвертера — **25** (v25: диагностика датчиков переехала в штатный
+  Analog Input Basic `0x000C` — `sensor_reliability_1/2`
+  (`ok`/`no_sensor`/`read_error`/`bus_error`) + binary `sensor_error_1/2`
+  (`problem`); новый `pipe_empty_1/2` из Metering Status bit3; `board` из
+  `genBasic.hwVersion`; `channel_status_1/2` и `sensor_present_1/2`
+  удалены; check_meter покрывает и перезапуск LP; свободные ID `0x0003`/
+  `0x0007` не обрабатываются. IDs атрибутов 0xFC00: `0x0003`/`0x0007`
+  свободны (раздел 8.4); bump версии заставляет z2m заново выполнить
+  configure на устройстве).
+- **Вариант платы** определяется штатным Basic `HWVersion` (0x0003, раздел
+  8.2): конвертер маппит `1→devkitc1`, `2→supermini`. При появлении новых
+  ревизий — добавить в `BOARD_NAMES` в конвертере.
 - configure (и чтение `board`) выполняется **только при подключении
   устройства к сети** — re-interview его НЕ запускает. Для перечитывания на
   живом устройстве — MQTT `bridge/request/device/configure` `{"id": "<ieee>"}`
@@ -843,17 +858,23 @@ board-заголовка (обёрнуто в `firmware/tools/make_ota_image.sh 
 
 Способы доставки образа в z2m (без глобальных правок конфига):
 
-1. **Frontend-загрузка** (проще всего): в OTA-странице устройства загрузить
-   `dist/*-ota-file.zigbee` **нужной платы**. z2m читает заголовок файла
-   (manufacturer/image type/file version) и сравнивает с `CurrentFileVersion`
-   устройства. Нюанс: ручная загрузка может сразу запустить update, не показывая
-   `available`.
+1. **«Запланировать обновление» с загрузкой файла** (основной путь для
+   спящих устройств): в OTA-диалоге устройства загрузить
+   `dist/*-ota-file.zigbee` **нужной платы** и выбрать **запланировать**, а
+   не «Update» — он шлёт Notify, который спящее устройство не примет, и
+   завершается ошибкой `Device didn't respond to OTA request`, причём файл
+   при этом НЕ назначается. Назначенный образ подхватывается при ближайшем
+   запросе устройства. Эквивалент по MQTT:
+   `bridge/request/device/ota_update/schedule` с
+   `{"id": "...", "url": "<путь к образу внутри контейнера z2m>"}`.
 2. **Per-request check с локальным index**: скопировать `index-<board>.json` +
    `.zigbee` в data-каталог z2m-контейнера и отправить
    `bridge/request/device/ota_update/check` с `{"id":"...","url":"<путь к index>"}`.
    Тогда z2m покажет `update.state: available`. `configuration.yaml` не меняется.
-3. Frontend также может предложить `available`, если сам создаёт запись в
-   локальном индексе — зависит от версии.
+3. **Постоянный локальный индекс**: настройка
+   `ota.zigbee_ota_override_index_location` делает наш индекс частью
+   штатного — тогда работает и автообновление по запросу устройства.
+   Заводить осознанно (включает автообновление).
 
 Проверка заголовка образа перед загрузкой: `python3 tools/inspect_ota.py dist/*.zigbee`.
 
@@ -918,9 +939,10 @@ re-configure.
   вернулось на `ota_0` (v2). Для установки исправленной v3 — flash по USB +
   `erase_region 0xf000 0x2000` (otadata), чтобы загрузиться с `factory`;
   NVS/сеть при этом сохраняются.
- - Текущее состояние: в репозитории **0.21.0 (`0x15000000`)** — релиз задачи 25
-   (время устройства, раздел 25). На объекте — 0.13.0; обновление по плану.
-   История версий — в git-тегах.
+ - Текущее состояние: в репозитории **0.22.0 (`0x16000000`)** — релиз задачи 26
+   (упорядочивание атрибутов, раздел 26). На объекте — 0.20.0; обновление на
+   0.22.0 через «Запланировать обновление» (см. выше). История версий — в
+   git-тегах.
 
 ### Статус-светодиод (RGB WS2812, GPIO8)
 
@@ -2876,5 +2898,147 @@ localTime; `0xFFFFFFFF` → без значения), `time_synced` (TimeStatus 
 - **Статус: релиз 0.21.0** (`0x15000000`, APP_VERSION 30, конвертер v24) —
   задача принята на стенде и опубликована. E2-наблюдение дрейфа продолжается
   фоном (первый замер −6 с/час, устройство спешит); период синхронизации 1 ч
-  покрывает его с запасом. Следующие задачи: 26 (расписание клапана), 27
-  (клапан).
+  покрывает его с запасом. Следующие задачи: 26 (упорядочивание атрибутов —
+  выполнено), 27 (расписание клапана), 28 (клапан).
+- **E2 итог (12.12):** дрейф RC-генератора — −6 с за первый час после каждой
+  загрузки (прогрев платы), далее стабильно ±1–2 с/час; сбоев синхронизации
+  нет за 330 циклов. Часовая синхронизация покрывает дрейф с запасом, задача
+  закрыта.
+
+---
+
+## 26. Задание: упорядочивание атрибутов — Analog Input, стандартные статусы Metering, HWVersion (0.22.0)
+
+Дата: 12.12. Следующая задача после 25. Причина: статусы датчиков и код платы
+жили в кастомном кластере при наличии штатных мест (Analog Input (Basic) для
+диагностики аналоговой точки, Basic HWVersion для варианта платы), а у Metering
+Status для воды остались незадействованные стандартные биты. Цель — сократить
+кастомный кластер с 9 до 7 атрибутов и выразить diagnostics стандартом.
+
+### Решения (согласованы 12.12)
+
+- **Analog Input (Basic) `0x000C` добавляется на оба канала ВМЕСТЕ с
+  Pressure Measurement `0x0403`** (не вместо): универсальные шлюзы получают
+  штатное давление, наш конвертер — диагностику. Оба кластера несёт
+  устройство согласованно.
+- **Reliability / StatusFlags / OutOfService** несут состояние датчика:
+  - датчика нет → Reliability = NoSensor (1), StatusFlags = Fault|OutOfService,
+    OutOfService = true;
+  - ошибка шины → OpenLoop (4), Fault;
+  - ошибка чтения → UnreliableOther (7), Fault;
+  - исправен → NoFaultDetected (0), флаги 0.
+  Приоритет: шина → чтение → отсутствие. **PresentValue при любой ошибке —
+  NaN** (float-аналог 0x8000: шлюз без поддержки Reliability не примет ошибку
+  за реальное значение); при исправном датчике — давление в кПа.
+- **`EngineeringUnits` = килопаскали** (код 0x0103 — сверить на стенде),
+  `ApplicationType` = Pressure, Min/MaxPresentValue = 0/1000 кПа (как в
+  Pressure Measurement). `PresentValue` на нашей стороне read-only.
+- **Metering Status (вода) — стандартные биты:**
+  - bit0 CheckMeter = шумный геркон своего канала ИЛИ перезапуск LP
+    (устройство в целом → оба канала). Конкретную причину определяет
+    `device_lp_restarted`; отдельные биты шума в DeviceStatus НЕ добавлять:
+    после перезапуска LP признак шума недостоверен (возможна наведённая
+    ошибка);
+  - bit3 PipeEmpty = датчик присутствует, чтение достоверно и |P| ≤
+    `WAKE_PIPE_EMPTY_SET_MBAR` (50 мбар), сброс при |P| >
+    `WAKE_PIPE_EMPTY_CLEAR_MBAR` (100 мбар). Гистерезис; при отсутствии
+    датчика или ошибке чтения бит не ставится. Пороги предварительные —
+    уточняются по графикам при снятом давлении на объекте (датчики с платы
+    не переставляются);
+  - bit4 LowPressure — отложено (настраиваемый порог, кастомный атрибут).
+- **BoardType (`0xFC00/0x0003`) удаляется**, код платы остаётся в штатном
+  Basic `HWVersion` (0x0003, то же число). Неиспользуемый макрос
+  `VEDGA_BOARD_NAME` удаляется.
+- **Дыры `0x0003` и `0x0007` объявлены свободными** (решение 12.12,
+  отступление от заморозки 8.4): новые атрибуты могут занять их в релизе
+  ПОСЛЕ обновления всех устройств на ≥ 0.22.0. Конвертер v25 эти ID не
+  обрабатывает вовсе.
+- **DeviceStatus** остаётся кастомным (bit0 — перезапуск LP): штатного
+  «статуса устройства» в ZCL нет; отдельный endpoint под него не заводится.
+
+### Кастомный кластер 0xFC00 после задачи (7 атрибутов)
+
+`0x0000` PulseCount, `0x0001` MillilitersPerPulse, `0x0002` SetCurrentVolumeMl,
+`0x0004` BatteryVoltageMv (EP1), `0x0005` PressureSetPointMbar,
+`0x0006` TempSetPoint, `0x0008` DeviceStatus (EP1). Дыры: `0x0003`, `0x0007`.
+
+### Реализация
+
+- `wake_core` (pure, host-тесты): `wake_core_meter_status()` — сборка битов
+  Metering Status (CheckMeter + PipeEmpty с гистерезисом),
+  `wake_core_pipe_empty()` — логика гистерезиса, `wake_core_analog_input()` —
+  маппинг статуса датчика на PresentValue/Reliability/StatusFlags/
+  OutOfService; поле `board` уходит из `wake_cur_t`/`wake_state_t`.
+- `meter.c`: `meter_calc_status()` через `wake_core_meter_status()`
+  (noisy reed + `lpc_link_restart_count()`); состояние PipeEmpty —
+  `RTC_DATA_ATTR` в meter.c, обновление `meter_update_pipe_empty(ch, ok, mbar)`
+  из snapshot'а отчёта.
+- `pressure.c`: публикация Analog Input (PresentValue/StatusFlags/Reliability/
+  OutOfService) в путях успешного чтения и `publish_invalid`; отчёт
+  `pressure_report_ep` добавляет PresentValue + StatusFlags (+ Reliability);
+  публикация ChannelStatus удаляется вместе с атрибутом.
+- `main.c`: `add_analog_input_cluster()` (оба endpoint'а), из кастомного
+  кластера убраны BoardType и ChannelStatus.
+- `report_mgr.c`: `report_board()` → `report_device_status()` (DeviceStatus
+  вместо BoardType), snapshot принимает `wake_state_t`.
+- Конвертер **v25**: `board` из `genBasic.hwVersion`; новый enum
+  `sensor_reliability_1/2` (`ok`/`no_sensor`/`read_error`/`bus_error`) и
+  binary `pipe_empty_1/2` из Metering Status bit3; `sensor_error_1/2`
+  остаётся (binary `problem`); удаляются exposes `channel_status_1/2` и
+  `sensor_present_1/2`; genAnalogInput обрабатывается, конфигурация читает
+  его на обоих EP и `hwVersion` на EP1; ID `0x0003`/`0x0007` конвертером не
+  обрабатываются.
+
+### Переход
+
+Конвертер v25 первым (работает и со старой прошивкой; окно до OTA:
+статус-сущности датчиков не обновляются, pipe_empty отсутствует), затем OTA
+0.22.0 **без factory reset**: NVS не менялся, ID заморожены.
+
+### Проверки и приёмка
+
+- host: `wake_core` — сборка Metering Status (обе причины CheckMeter,
+  гистерезис PipeEmpty, отсутствие датчика) и маппинг Analog Input (4
+  состояния, NaN); обновлённые тесты без `board`.
+- конвертер: новые сущности, удаление `channel_status`/`sensor_present`,
+  плату из `hwVersion`, обработку `pipe_empty`, и регресс «ID 0x0003/0x0007
+  не обрабатываются».
+- Стенд (DevKitC, датчиков нет): путь «датчика отсутствует» — NaN, NoSensor,
+  OutOfService; набор атрибутов библиотеки и REPORTING-доступ; код
+  EngineeringUnits; округление float в конвертере. Пути «ошибка чтения/
+  шины» и PipeEmpty — на объекте.
+- Обе платы собираются, OTA-образы 0.22.0 (`0x16000000`, APP_VERSION 31).
+
+### Не входит в задачу
+
+LowPressure с настраиваемым порогом (отложено), HighPressure (нет в
+стандарте: ловится автоматизацией HA по `pressure_bar`), реструктуризация
+endpoint'ов (вернуться при задаче клапана), пересмотр состава кастомных
+атрибутов PulseCount/MlPerPulse/SetCurrentVolumeMl/BatteryMv/SetPoints
+(нет штатных аналогов).
+
+### Статус (13.12): реализовано, принято на стенде, релиз 0.22.0
+
+- Прошивка 0.22.0 (`0x16000000`, APP_VERSION 31) на DevKitC (debug, UART):
+  Analog Input создан на обоих endpoint'ах, все необязательные атрибуты
+  добавлены прошивкой (rc=0 — библиотека сама не заводит ни одного, как и с
+  Time); путь «датчика нет» — PresentValue NaN + NoSensor + OutOfService;
+  16+ циклов без предупреждений, спокойный цикл `mask=0x40` (только время),
+  бодрствование 3,15 с, часовой цикл синхронизации 5,8 с.
+- Конвертер v25 в z2m. Тесты: host 69/69 (lpc 14 + wake 30 + calib 12 +
+  time_core 13), конвертер 51/51.
+- Сборки 4 вариантов (2 платы × release/debug) без ошибок; OTA-образы
+  `1234-0001/0002-16000000-ota-file.zigbee` проверены инспектором; образы
+  0.21.0 из `dist/` удалены по правилу релизных артефактов.
+- Ограничение приёмки: датчики остаются на объекте, поэтому пути «ошибка
+  чтения/шины» и PipeEmpty проверяются на объекте после OTA (пороги 50/100
+  мбар — предварительные).
+- **Процедура OTA для спящих устройств (12.12, объект):** «Update» с файлом
+  для спящего устройства не работает — Notify не доставляется
+  (`Device didn't respond to OTA request`), и файл при этом НЕ назначается:
+  запросы устройства отвечаются `NO_IMAGE_AVAILABLE`. Правильный путь —
+  **«Запланировать обновление» с загрузкой файла** (диалог планирования
+  поддерживает файл) либо MQTT `bridge/request/device/ota_update/schedule`
+  с `{"id": "...", "url": "<путь к образу внутри контейнера z2m>"}`; состояние
+  устройства становится `scheduled`, при ближайшем пробуждении начинается
+  загрузка. См. раздел 10.

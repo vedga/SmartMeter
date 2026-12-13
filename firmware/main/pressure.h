@@ -36,8 +36,8 @@
 extern "C" {
 #endif
 
-/** Bit mask reported in VEDGA_ATTR_CHANNEL_STATUS (bits 0..2 are the sensor
- *  diagnostics; bit 3 is reserved). */
+/** Bit mask of the sensor diagnostics (see VEDGA_SENSOR_* values and their
+ *  mapping onto the Analog Input Reliability/StatusFlags, task 26). */
 #define VEDGA_SENSOR_PRESENT  0x01 /* sensor ACKed on the bus */
 #define VEDGA_SENSOR_READ_ERR 0x02 /* last read failed */
 #define VEDGA_SENSOR_BUS_ERR  0x04 /* the I2C bus could not be created */
@@ -72,10 +72,6 @@ void pressure_report_ep(uint8_t index);
 
 /** Snapshot of one sensor (index 0 = cold/EP1, 1 = hot/EP2). */
 const pressure_values_t *pressure_values(uint8_t index);
-
-/** ChannelStatus of one channel: the sensor bits only (bit 3 is reserved).
- *  Reported in the custom cluster and used by report_mgr. */
-uint8_t pressure_channel_status(uint8_t index);
 
 
 /** Handle a write to the custom cluster. Returns true if the attribute is a

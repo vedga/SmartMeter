@@ -34,10 +34,12 @@ typedef enum {
 enum {
     WAKE_GROUP_METER0  = 0, /* EP1: summation, status, pulses */
     WAKE_GROUP_METER1  = 1, /* EP2: same */
-    WAKE_GROUP_SENSOR0 = 2, /* EP1: pressure, temperature, sensor status */
+    WAKE_GROUP_SENSOR0 = 2, /* EP1: pressure, temperature, Analog Input status */
     WAKE_GROUP_SENSOR1 = 3, /* EP2: same */
     WAKE_GROUP_BATTERY = 4, /* voltage, percentage, exact mV */
-    WAKE_GROUP_BOARD   = 5, /* board type (once, at join) */
+    WAKE_GROUP_BOARD   = 5, /* EP1: DeviceStatus (LP restart); named after the
+                             * former BoardType attribute, which moved to the
+                             * standard Basic HWVersion in task 26 */
     WAKE_GROUP_TIME    = 6, /* EP1: LocalTime (every cycle), TimeStatus (task 25) */
     WAKE_GROUP_COUNT   = 7,
 };
@@ -56,13 +58,14 @@ typedef struct {
     bool     sensor_ok[2];
     int16_t  mbar[2];     /* 0.1 kPa */
     int16_t  temp[2];     /* 0.01 C */
-    uint8_t  sensor_status[2];
-    /* battery + board */
+    uint8_t  sensor_status[2]; /* Analog Input Reliability (the SENSOR group
+                                * change key; the Fault/OutOfService flags are
+                                * derived from it deterministically) */
+    /* battery */
     bool     battery_ok;  /* false: no measurement (ADC disabled) */
     uint8_t  volt_100mv;
     uint8_t  pct;         /* 0.5 % units */
     uint16_t mv;          /* exact millivolts (custom cluster) */
-    uint8_t  board;
     /* device wall clock (task 25): LocalTime is reported every cycle while
      * the clock is valid (it moves every second), TimeStatus on change. */
     bool     time_valid;
@@ -95,7 +98,6 @@ typedef struct {
     uint8_t  sent_volt_100mv;
     uint8_t  sent_pct;
     uint16_t sent_mv;
-    uint8_t  sent_board;
     uint32_t sent_local_time;
     uint8_t  sent_time_status;
 } wake_state_t;
@@ -240,6 +242,74 @@ void wake_core_net_plan(wake_net_state_t state, wake_net_plan_t *plan);
  *                         the watchdog timer and RESET (unjoined mode).
  */
 void wake_core_plan_sleep(wake_state_t *st, wake_net_state_t net, uint32_t *sleep_ms);
+
+/* --- standard status composition (task 26, AGENTS.md 26) ------------------- */
+
+/* Water Metering Status bits used by the device (EZB_ZCL_METERING_WATER_*). */
+#define WAKE_METERING_CHECK_METER 0x01
+#define WAKE_METERING_PIPE_EMPTY  0x08
+
+/* Analog Input (Basic) codes in use (EZB_ZCL_ANALOG_INPUT_*): Reliability
+ *  enum and StatusFlags bits. */
+#define WAKE_AI_RELIABILITY_NO_FAULT         0x00
+#define WAKE_AI_RELIABILITY_NO_SENSOR        0x01
+#define WAKE_AI_RELIABILITY_OPEN_LOOP        0x04
+#define WAKE_AI_RELIABILITY_UNRELIABLE_OTHER 0x07
+#define WAKE_AI_STATUS_FAULT                 0x02
+#define WAKE_AI_STATUS_OUT_OF_SERVICE        0x08
+
+/* Sensor diagnostic bits, identical to VEDGA_SENSOR_* in main/pressure.h
+ *  (duplicated here to keep wake_core free of adapter headers):
+ *  bit0 = the sensor answered on the bus, bit1 = read error, bit2 = bus error. */
+#define WAKE_SENSOR_PRESENT  0x01
+#define WAKE_SENSOR_READ_ERR 0x02
+#define WAKE_SENSOR_BUS_ERR  0x04
+
+/**
+ * PipeEmpty inference with hysteresis (task 26): a gauge pressure near zero
+ * marks an empty/vented pipe. Set when the sensor is ok and |P| <=
+ * WAKE_PIPE_EMPTY_SET_MBAR, cleared when |P| > WAKE_PIPE_EMPTY_CLEAR_MBAR;
+ * unchanged between the thresholds and without a valid reading (the bit is
+ * never set from a missing or failing sensor).
+ *
+ * @param[in]     sensor_ok The sensor answered and the read is reliable.
+ * @param[in]     mbar      Gauge pressure, mbar (may be slightly negative).
+ * @param[in]     current   The previous PipeEmpty decision.
+ * @return The new PipeEmpty decision.
+ */
+bool wake_core_pipe_empty(bool sensor_ok, int16_t mbar, bool current);
+
+/**
+ * Water Metering Status bits of one channel (task 26): the standard
+ * CheckMeter covers BOTH the noisy reed of this channel and the LP-core
+ * restart (both meters may have missed pulses; the cause is told apart by
+ * the custom DeviceStatus attribute), PipeEmpty comes from the hysteresis.
+ *
+ * @param[in] noisy_reed The reed bounce series of this channel is over the
+ *                       noisy-contact threshold.
+ * @param[in] lp_restarted The LP core was restarted by the safety net.
+ * @param[in] pipe_empty   The current PipeEmpty decision.
+ * @return The Metering Status byte published in cluster 0x0702.
+ */
+uint8_t wake_core_meter_status(bool noisy_reed, bool lp_restarted, bool pipe_empty);
+
+/**
+ * Analog Input (Basic) attributes of one sensor (task 26): the sensor
+ * diagnostics map onto the standard Reliability / StatusFlags /
+ * OutOfService, and PresentValue is NaN while the reading is unreliable
+ * (the float analogue of the 0x8000 "invalid value" of the measurement
+ * clusters). Reliability determines the flags deterministically, so it is
+ * enough as the report change key.
+ *
+ * @param[in]  sensor_status  WAKE_SENSOR_* bit mask of the channel.
+ * @param[in]  mbar           Gauge pressure, mbar (used when reliable).
+ * @param[out] present_kpa    PresentValue in kPa (NaN when unreliable).
+ * @param[out] reliability    Reliability enum value.
+ * @param[out] status_flags   StatusFlags bitmap.
+ * @param[out] out_of_service OutOfService flag.
+ */
+void wake_core_analog_input(uint8_t sensor_status, int16_t mbar, float *present_kpa,
+                            uint8_t *reliability, uint8_t *status_flags, bool *out_of_service);
 
 #ifdef __cplusplus
 }

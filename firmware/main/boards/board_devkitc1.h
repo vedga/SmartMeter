@@ -7,13 +7,8 @@
  */
 #pragma once
 
-/* Human-readable board id (also used by the z2m converter via BoardType). */
-#define VEDGA_BOARD_NAME "devkitc1"
-
-/* 0xFC00 custom cluster, BoardType attribute (read-only). */
-#define VEDGA_BOARD_TYPE 1
-
-/* Basic cluster HWVersion attribute. */
+/* Basic cluster HWVersion attribute (the board code, mapped to the board
+ * name by the z2m converter). */
 #define VEDGA_HW_VERSION 1
 
 /* Status LEDs. */

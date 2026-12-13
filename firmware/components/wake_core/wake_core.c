@@ -113,7 +113,7 @@ uint32_t wake_core_report_plan(const wake_state_t *st, int64_t now_us, const wak
     }
     /* Board type never changes at runtime; DeviceStatus (same group) does:
      * a LP restart must reach the coordinator. */
-    if (!(st->valid & WAKE_GROUP_BIT(WAKE_GROUP_BOARD)) || cur->board != st->sent_board ||
+    if (!(st->valid & WAKE_GROUP_BIT(WAKE_GROUP_BOARD)) ||
         cur->device_status != st->sent_device_status) {
         mask |= WAKE_GROUP_BIT(WAKE_GROUP_BOARD);
     }
@@ -155,7 +155,6 @@ void wake_core_report_commit(wake_state_t *st, int64_t now_us, uint32_t mask, bo
         st->sent_mv         = cur->mv;
     }
     if (mask & WAKE_GROUP_BIT(WAKE_GROUP_BOARD)) {
-        st->sent_board        = cur->board;
         st->sent_device_status = cur->device_status;
     }
     if (mask & WAKE_GROUP_BIT(WAKE_GROUP_TIME)) {
@@ -278,4 +277,65 @@ void wake_core_service_open(wake_state_t *st, int64_t now_us, uint32_t window_s)
 bool wake_core_service_active(const wake_state_t *st, int64_t now_us)
 {
     return now_us < st->svc_until_us;
+}
+
+/* --- standard status composition (task 26) --------------------------------- */
+
+bool wake_core_pipe_empty(bool sensor_ok, int16_t mbar, bool current)
+{
+    if (!sensor_ok) {
+        return current; /* never set or cleared from a missing/failed sensor */
+    }
+    const int32_t abs_mbar = mbar < 0 ? -(int32_t)mbar : mbar;
+    if (abs_mbar <= WAKE_PIPE_EMPTY_SET_MBAR) {
+        return true;
+    }
+    if (abs_mbar > WAKE_PIPE_EMPTY_CLEAR_MBAR) {
+        return false;
+    }
+    return current; /* between the thresholds: hysteresis holds */
+}
+
+uint8_t wake_core_meter_status(bool noisy_reed, bool lp_restarted, bool pipe_empty)
+{
+    uint8_t bits = 0;
+    if (noisy_reed || lp_restarted) {
+        bits |= WAKE_METERING_CHECK_METER;
+    }
+    if (pipe_empty) {
+        bits |= WAKE_METERING_PIPE_EMPTY;
+    }
+    return bits;
+}
+
+void wake_core_analog_input(uint8_t sensor_status, int16_t mbar, float *present_kpa,
+                            uint8_t *reliability, uint8_t *status_flags, bool *out_of_service)
+{
+    const bool present = (sensor_status & WAKE_SENSOR_PRESENT) != 0;
+    *out_of_service = !present;
+
+    if (!present) {
+        /* The sensor does not answer: the point is out of service. */
+        *present_kpa  = __builtin_nanf("");
+        *reliability  = WAKE_AI_RELIABILITY_NO_SENSOR;
+        *status_flags = WAKE_AI_STATUS_FAULT | WAKE_AI_STATUS_OUT_OF_SERVICE;
+        return;
+    }
+    if (sensor_status & WAKE_SENSOR_BUS_ERR) {
+        /* The bus itself failed (wiring / stuck lines). */
+        *present_kpa  = __builtin_nanf("");
+        *reliability  = WAKE_AI_RELIABILITY_OPEN_LOOP;
+        *status_flags = WAKE_AI_STATUS_FAULT;
+        return;
+    }
+    if (sensor_status & WAKE_SENSOR_READ_ERR) {
+        /* A transient conversion/transaction failure. */
+        *present_kpa  = __builtin_nanf("");
+        *reliability  = WAKE_AI_RELIABILITY_UNRELIABLE_OTHER;
+        *status_flags = WAKE_AI_STATUS_FAULT;
+        return;
+    }
+    *present_kpa  = mbar / 100.0f; /* 0.1 kPa steps -> kPa */
+    *reliability  = WAKE_AI_RELIABILITY_NO_FAULT;
+    *status_flags = 0;
 }

@@ -23,9 +23,11 @@
 #include <stdio.h>
 
 #include "esp_zigbee.h"
+#include "ezbee/zcl/cluster/analog_input_desc.h"
 #include "ezbee/zcl/cluster/pressure_measurement_desc.h"
 #include "ezbee/zcl/cluster/temperature_measurement_desc.h"
 #include "ezbee/zcl/zcl_reporting.h"
+#include "wake_core.h"
 
 static const char *TAG = "pressure";
 
@@ -200,10 +202,28 @@ static void publish_attr(uint8_t ep, uint16_t cluster, uint16_t attr, const void
     ezb_zcl_set_attr_value(ep, cluster, EZB_ZCL_CLUSTER_SERVER, attr, EZB_ZCL_STD_MANUF_CODE, value, false);
 }
 
-static void publish_custom(uint8_t ep, uint16_t attr, const void *value)
+/* Analog Input (Basic) attributes of one sensor (task 26): the standard
+ * Reliability/StatusFlags/OutOfService diagnostics instead of the former
+ * custom ChannelStatus. PresentValue is NaN while the reading is unreliable
+ * - the float analogue of the 0x8000 the measurement clusters use. The
+ * mapping is pure wake_core logic (host-tested). The Zigbee lock must be
+ * held by the caller (same contract as publish_attr). */
+static void publish_analog_input(sensor_t *s)
 {
-    ezb_zcl_set_attr_value(ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER, attr, EZB_ZCL_STD_MANUF_CODE,
-                           value, false);
+    float   present_kpa;
+    uint8_t reliability, status_flags;
+    bool    out_of_service;
+    wake_core_analog_input(s->status, s->snap.mbar, &present_kpa, &reliability, &status_flags,
+                           &out_of_service);
+    const uint8_t oos = out_of_service ? 1 : 0;
+    publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
+                 EZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID, &present_kpa);
+    publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
+                 EZB_ZCL_ATTR_ANALOG_INPUT_STATUS_FLAGS_ID, &status_flags);
+    publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
+                 EZB_ZCL_ATTR_ANALOG_INPUT_RELIABILITY_ID, &reliability);
+    publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
+                 EZB_ZCL_ATTR_ANALOG_INPUT_OUT_OF_SERVICE_ID, &oos);
 }
 
 /* Marks the sensor as invalid for the coordinator (ZCL "invalid value"). */
@@ -218,8 +238,7 @@ static void publish_invalid(sensor_t *s)
                  EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, &invalid);
     publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
                  EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &invalid);
-    const uint8_t ch_status = s->status;
-    publish_custom(s->ep, VEDGA_ATTR_CHANNEL_STATUS, &ch_status);
+    publish_analog_input(s);
     esp_zigbee_lock_release();
     s->published_invalid = true;
 }
@@ -417,8 +436,7 @@ static void sensor_poll(sensor_t *s)
                  EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID, &mbar);
     publish_attr(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
                  EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID, &temp);
-    const uint8_t ch_status = s->status;
-    publish_custom(s->ep, VEDGA_ATTR_CHANNEL_STATUS, &ch_status);
+    publish_analog_input(s);
     esp_zigbee_lock_release();
 }
 
@@ -516,7 +534,8 @@ void pressure_collect_now(void)
     pressure_persist_dirty();
 }
 
-/** Explicit reports of one sensor endpoint (pressure, temperature, status). */
+/** Explicit reports of one sensor endpoint (pressure, temperature, Analog
+ *  Input diagnostics). */
 void pressure_report_ep(uint8_t index)
 {
     if (index > 1) {
@@ -529,7 +548,12 @@ void pressure_report_ep(uint8_t index)
                      EZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MEASURED_VALUE_ID);
     send_attr_report(s->ep, EZB_ZCL_CLUSTER_ID_TEMPERATURE_MEASUREMENT,
                      EZB_ZCL_ATTR_TEMPERATURE_MEASUREMENT_MEASURED_VALUE_ID);
-    send_attr_report(s->ep, VEDGA_CLUSTER_ID_CUSTOM, VEDGA_ATTR_CHANNEL_STATUS);
+    send_attr_report(s->ep, EZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
+                     EZB_ZCL_ATTR_ANALOG_INPUT_PRESENT_VALUE_ID);
+    send_attr_report(s->ep, EZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
+                     EZB_ZCL_ATTR_ANALOG_INPUT_STATUS_FLAGS_ID);
+    send_attr_report(s->ep, EZB_ZCL_CLUSTER_ID_ANALOG_INPUT,
+                     EZB_ZCL_ATTR_ANALOG_INPUT_RELIABILITY_ID);
     esp_zigbee_lock_release();
 }
 
@@ -579,9 +603,4 @@ bool pressure_write_attr(uint8_t ep_id, uint16_t attr_id, void *new_value)
         return true;
     }
     return false;
-}
-
-uint8_t pressure_channel_status(uint8_t index)
-{
-    return index < 2 ? s_sensors[index].status : 0;
 }

@@ -37,6 +37,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "wake_core.h"
 
 #include "esp_zigbee.h"
 #include "ezbee/core_types.h"
@@ -105,18 +106,30 @@ static inline uint64_t meter_calc_total_ml(const meter_state_t *m)
 }
 
 /**
- * Build the Metering Status attribute (bitmap8) live: bit0 =
- * EZB_ZCL_METERING_WATER_CHECK_METER while the reed bounce diagnostics of the
- * LP core show a noisy contact series; the remaining bits are 0.
+ * Build the Metering Status attribute (bitmap8) live (task 26):
+ *  - bit0 CheckMeter: the noisy reed of this channel OR the LP-core restart
+ *    (both meters may have missed pulses - the cause is told apart by the
+ *    custom DeviceStatus attribute, which stays sensor-independent because
+ *    the reed-noise signal cannot be trusted after a restart);
+ *  - bit3 PipeEmpty: inferred from the channel pressure with hysteresis, the
+ *    decision state lives in RTC memory and is fed by the report snapshot.
  *
  * @param[in] index Channel index.
  * @return The status byte published in cluster 0x0702.
  */
+RTC_DATA_ATTR static bool s_pipe_empty[METER_COUNT];
+
+void meter_update_pipe_empty(uint8_t index, bool sensor_ok, int16_t mbar)
+{
+    if (index < METER_COUNT) {
+        s_pipe_empty[index] = wake_core_pipe_empty(sensor_ok, mbar, s_pipe_empty[index]);
+    }
+}
+
 static inline uint8_t meter_calc_status(uint8_t index)
 {
-    return lpc_link_series_max(index) >= VEDGA_COUNTER_NOISY_SERIES
-               ? EZB_ZCL_METERING_WATER_CHECK_METER
-               : 0;
+    return wake_core_meter_status(lpc_link_series_max(index) >= VEDGA_COUNTER_NOISY_SERIES,
+                                  lpc_link_restart_count() != 0, s_pipe_empty[index]);
 }
 
 /* ------------------------------------------------------------------------- */

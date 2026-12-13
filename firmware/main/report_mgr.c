@@ -25,30 +25,45 @@ static const char *TAG = "report";
 /** Gap between the report groups of one flush (see report_mgr_flush). */
 #define REPORT_GROUP_GAP_MS 15
 
-void report_mgr_snapshot(wake_cur_t *cur)
+void report_mgr_snapshot(wake_state_t *st, wake_cur_t *cur)
 {
     memset(cur, 0, sizeof(*cur));
 
     for (uint8_t i = 0; i < 2; i++) {
+        const pressure_values_t *pv = pressure_values(i);
+        const bool sensor_ok = pv && pv->present &&
+                               (pv->status & (VEDGA_SENSOR_READ_ERR | VEDGA_SENSOR_BUS_ERR)) == 0;
+
+        /* PipeEmpty (task 26): the standard Metering Status bit inferred from
+         * the channel pressure with hysteresis (never set without a valid
+         * reading); the state lives in meter.c's RTC memory. */
+        meter_update_pipe_empty(i, sensor_ok, pv ? pv->mbar : 0);
+
         cur->total_ml[i] = meter_total_ml(i);
         cur->pulses[i]   = meter_pulse_count(i);
         cur->status[i]   = meter_status_bits(i);
 
-        const pressure_values_t *pv = pressure_values(i);
         if (pv) {
             cur->sensor_ok[i] = pv->present;
             cur->mbar[i]      = pv->mbar;
             cur->temp[i]      = pv->temp;
         }
-        /* ChannelStatus: the sensor bits (bit 3 is reserved). */
-        cur->sensor_status[i] = pressure_channel_status(i);
+        /* The Analog Input Reliability is the change key of the SENSOR group:
+         * a connect/disconnect or an error class change must be reported even
+         * without a fresh reading. The Fault/OutOfService flags follow it
+         * deterministically (wake_core_analog_input). */
+        float   present_kpa;
+        uint8_t reliability, status_flags;
+        bool    out_of_service;
+        wake_core_analog_input(pv ? pv->status : 0, pv ? pv->mbar : 0, &present_kpa, &reliability,
+                               &status_flags, &out_of_service);
+        cur->sensor_status[i] = reliability;
     }
 
     /* DeviceStatus (EP1): bit0 = the LP safety net restarted the core. */
     cur->device_status = lpc_link_restart_count() != 0 ? 0x01 : 0x00;
     cur->battery_ok    = VEDGA_BATTERY_ADC_ENABLED != 0;
     battery_last(&cur->volt_100mv, &cur->pct, &cur->mv);
-    cur->board = VEDGA_BOARD_TYPE;
 
     /* Device wall clock (task 25): invalid until the first sync from the
      * coordinator; then LocalTime moves every second. */
@@ -57,29 +72,33 @@ void report_mgr_snapshot(wake_cur_t *cur)
     cur->time_status  = time_sync_status();
 }
 
-/** Explicit report of the BoardType attribute on both endpoints. */
-static void report_board(void)
+/**
+ * Report the device-wide DeviceStatus (EP1): bit0 = the LP safety net
+ * restarted the core (the former BoardType moved to the standard Basic
+ * HWVersion in task 26). The value lives in RTC memory; the report follows
+ * from the wake cycle (the BOARD group carries the change). Callable only
+ * when the ZCL model exists.
+ */
+static void report_device_status(void)
 {
-    uint8_t board = VEDGA_BOARD_TYPE;
+    const uint8_t status = lpc_link_restart_count() != 0 ? 0x01 : 0x00;
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    for (uint8_t ep = VEDGA_EP_METER1; ep <= VEDGA_EP_METER2; ep++) {
-        ezb_zcl_set_attr_value(ep, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
-                               VEDGA_ATTR_BOARD_TYPE, EZB_ZCL_STD_MANUF_CODE, &board, false);
-        ezb_zcl_cmd_ctrl_t ctrl = {
-            .dst_addr   = EZB_ADDRESS_SHORT(0x0000),
-            .dst_ep     = 1,
-            .src_ep     = ep,
-            .cluster_id = VEDGA_CLUSTER_ID_CUSTOM,
-            .manuf_code = EZB_ZCL_STD_MANUF_CODE,
-            .fc         = {.direction = 1, .dis_default_rsp = 1},
-        };
-        ezb_zcl_report_attr_cmd_t req = {
-            .cmd_ctrl        = ctrl,
-            .payload.attr_id = VEDGA_ATTR_BOARD_TYPE,
-        };
-        ezb_zcl_report_attr_cmd_req(&req);
-    }
+    ezb_zcl_set_attr_value(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
+                           VEDGA_ATTR_DEVICE_STATUS, EZB_ZCL_STD_MANUF_CODE, &status, false);
+    ezb_zcl_cmd_ctrl_t ctrl = {
+        .dst_addr   = EZB_ADDRESS_SHORT(0x0000),
+        .dst_ep     = 1,
+        .src_ep     = VEDGA_EP_METER1,
+        .cluster_id = VEDGA_CLUSTER_ID_CUSTOM,
+        .manuf_code = EZB_ZCL_STD_MANUF_CODE,
+        .fc         = {.direction = 1, .dis_default_rsp = 1},
+    };
+    ezb_zcl_report_attr_cmd_t req = {
+        .cmd_ctrl        = ctrl,
+        .payload.attr_id = VEDGA_ATTR_DEVICE_STATUS,
+    };
+    ezb_zcl_report_attr_cmd_req(&req);
     esp_zigbee_lock_release();
 }
 
@@ -138,7 +157,7 @@ void report_mgr_device_status_now(void)
 uint32_t report_mgr_flush(wake_state_t *st, int64_t now_us, bool *full)
 {
     wake_cur_t cur;
-    report_mgr_snapshot(&cur);
+    report_mgr_snapshot(st, &cur);
 
     bool     is_full = false;
     uint32_t mask    = wake_core_report_plan(st, now_us, &cur, &is_full);
@@ -167,7 +186,7 @@ uint32_t report_mgr_flush(wake_state_t *st, int64_t now_us, bool *full)
         vTaskDelay(pdMS_TO_TICKS(REPORT_GROUP_GAP_MS));
     }
     if (mask & WAKE_GROUP_BIT(WAKE_GROUP_BOARD)) {
-        report_board();
+        report_device_status();
         vTaskDelay(pdMS_TO_TICKS(REPORT_GROUP_GAP_MS));
     }
     if (mask & WAKE_GROUP_BIT(WAKE_GROUP_TIME)) {
