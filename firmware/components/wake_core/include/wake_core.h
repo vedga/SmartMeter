@@ -109,6 +109,31 @@ void wake_core_reset(wake_state_t *st);
  *  group, even the unchanged ones, and restarts the hourly clock. */
 void wake_core_invalidate(wake_state_t *st);
 
+/* --- boot classification (0.22.2, OTA rollback fix) ------------------------- */
+
+/**
+ * Cold-start decision of the cycle. Any non-deep-sleep boot is cold: the boot
+ * machinery reloaded/cleared the RTC memory. The first boot of a NEW firmware
+ * image is cold too, even though it may arrive as a deep-sleep wake: the OTA
+ * reboot can lose the race against the wake cycle's deep sleep (ota.c FINISH),
+ * and on such a boot the bootloader skips the RTC segments, so the new image
+ * inherits the previous image's RTC layout (the 0.22.0 rollback on the object,
+ * 13.12). The first-boot flag is the SDK's own "new image" marker
+ * (ESP_OTA_IMG_PENDING_VERIFY).
+ */
+bool wake_core_boot_is_cold(bool deep_sleep_wake, bool image_first_boot);
+
+/* --- DeviceStatus bits (0xFC00/0x0008, 0.22.2) ------------------------------ */
+
+#define WAKE_DEVICE_LP_RESTARTED      0x01 /* the LP safety net restarted the core */
+#define WAKE_DEVICE_IMAGE_FIRST_BOOT  0x02 /* first boot of a new firmware image  */
+#define WAKE_DEVICE_IMAGE_UNCONFIRMED 0x04 /* image not confirmed: it will roll
+                                            * back at the next reset              */
+
+/** Build the DeviceStatus attribute value from the diagnostic flags. */
+uint8_t wake_core_device_status(bool lp_restarted, bool image_first_boot,
+                                bool image_unconfirmed);
+
 /**
  * LP liveness check, run on every cycle.
  *

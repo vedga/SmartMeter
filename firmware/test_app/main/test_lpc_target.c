@@ -151,7 +151,8 @@ static void bounce_print(uint32_t t_s)
  */
 static void bounce_session(void)
 {
-    ESP_ERROR_CHECK(lpc_link_init(REED0_GPIO, REED1_GPIO, ulp_lpc_bin_start, ulp_lpc_bin_end));
+    ESP_ERROR_CHECK(lpc_link_init(REED0_GPIO, REED1_GPIO, ulp_lpc_bin_start, ulp_lpc_bin_end,
+                                  false));
 
 #if CONFIG_LPC_TEST_HOOKS
     /* Count the pads, not the injected levels. */
@@ -459,7 +460,8 @@ static void test_09_pullup_active(void)
 static uint32_t stage_open_sleep_check(void)
 {
     int fails = 0;
-    ESP_ERROR_CHECK(lpc_link_init(REED0_GPIO, REED1_GPIO, ulp_lpc_bin_start, ulp_lpc_bin_end));
+    ESP_ERROR_CHECK(lpc_link_init(REED0_GPIO, REED1_GPIO, ulp_lpc_bin_start, ulp_lpc_bin_end,
+                                  false));
 
     printf("stage2 (open): cause=%d wakes=%lu (before %lu) pulses=%lu (before %lu) "
            "last_level=%lu/%lu\n",
@@ -493,7 +495,8 @@ static uint32_t stage_closed_sleep_check(void)
 {
     int fails = 0;
     const uint16_t restarts_before = lpc_link_restart_count();
-    ESP_ERROR_CHECK(lpc_link_init(REED0_GPIO, REED1_GPIO, ulp_lpc_bin_start, ulp_lpc_bin_end));
+    ESP_ERROR_CHECK(lpc_link_init(REED0_GPIO, REED1_GPIO, ulp_lpc_bin_start, ulp_lpc_bin_end,
+                                  false));
 
     printf("stage3 (held): cause=%d last_level=%lu/%lu half=%lu/%lu wakes=%lu (before %lu) "
            "pulse=%lu (before %lu) restarts=%u/%u\n",
@@ -537,7 +540,8 @@ static uint32_t stage_closed_sleep_check(void)
 /* First boot: logic tests, pull-up in the active state, then stage 2. */
 static void stage_first(void)
 {
-    ESP_ERROR_CHECK(lpc_link_init(REED0_GPIO, REED1_GPIO, ulp_lpc_bin_start, ulp_lpc_bin_end));
+    ESP_ERROR_CHECK(lpc_link_init(REED0_GPIO, REED1_GPIO, ulp_lpc_bin_start, ulp_lpc_bin_end,
+                                  false));
 
     /* Detect the jumper rig: drive EMU0 low and see whether the LP core
      * follows. Produces one pulse when the rig is present. */

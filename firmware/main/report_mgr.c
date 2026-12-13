@@ -10,6 +10,7 @@
 #include "battery.h"
 #include "lpc_link.h"
 #include "meter.h"
+#include "ota.h"
 #include "pressure.h"
 #include "time_sync.h"
 
@@ -60,8 +61,11 @@ void report_mgr_snapshot(wake_state_t *st, wake_cur_t *cur)
         cur->sensor_status[i] = reliability;
     }
 
-    /* DeviceStatus (EP1): bit0 = the LP safety net restarted the core. */
-    cur->device_status = lpc_link_restart_count() != 0 ? 0x01 : 0x00;
+    /* DeviceStatus (EP1): bit0 = the LP safety net restarted the core; bits
+     * 1/2 = OTA image diagnostics (0.22.2). */
+    cur->device_status = wake_core_device_status(lpc_link_restart_count() != 0,
+                                                 ota_image_first_boot(),
+                                                 ota_image_unconfirmed());
     cur->battery_ok    = VEDGA_BATTERY_ADC_ENABLED != 0;
     battery_last(&cur->volt_100mv, &cur->pct, &cur->mv);
 
@@ -72,16 +76,22 @@ void report_mgr_snapshot(wake_state_t *st, wake_cur_t *cur)
     cur->time_status  = time_sync_status();
 }
 
+/** DeviceStatus value of this boot (the attribute and the report frame). */
+static uint8_t device_status_now(void)
+{
+    return wake_core_device_status(lpc_link_restart_count() != 0,
+                                   ota_image_first_boot(), ota_image_unconfirmed());
+}
+
 /**
  * Report the device-wide DeviceStatus (EP1): bit0 = the LP safety net
- * restarted the core (the former BoardType moved to the standard Basic
- * HWVersion in task 26). The value lives in RTC memory; the report follows
- * from the wake cycle (the BOARD group carries the change). Callable only
- * when the ZCL model exists.
+ * restarted the core; bits 1/2 = OTA image diagnostics (0.22.2). The value
+ * lives in RTC memory; the report follows from the wake cycle (the BOARD
+ * group carries the change). Callable only when the ZCL model exists.
  */
 static void report_device_status(void)
 {
-    const uint8_t status = lpc_link_restart_count() != 0 ? 0x01 : 0x00;
+    const uint8_t status = device_status_now();
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
     ezb_zcl_set_attr_value(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
@@ -106,11 +116,17 @@ static void report_device_status(void)
  * Report the device wall clock (task 25): LocalTime is recomputed from the
  * RTC counter right before the frame, so the coordinator sees the clock at
  * report time - the base of the time_offset diagnostic. Task context.
+ *
+ * TimeStatus is reported when it changed, on a full report and on the first
+ * report of the group: z2m derives time_synced from it, and only LocalTime
+ * frames left it stuck at N/A on the object (0.22.2 finding).
  */
-static void report_time(void)
+static void report_time(const wake_state_t *st, bool full)
 {
     const uint32_t local  = time_sync_local_now();
     const uint8_t  status = time_sync_status();
+    const bool with_status = full || !(st->valid & WAKE_GROUP_BIT(WAKE_GROUP_TIME)) ||
+                             st->sent_time_status != status;
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
     ezb_zcl_set_attr_value(VEDGA_EP_METER1, EZB_ZCL_CLUSTER_ID_TIME, EZB_ZCL_CLUSTER_SERVER,
@@ -132,6 +148,10 @@ static void report_time(void)
         .payload.attr_id = EZB_ZCL_ATTR_TIME_LOCAL_TIME_ID,
     };
     const ezb_err_t rc = ezb_zcl_report_attr_cmd_req(&req);
+    if (with_status) {
+        req.payload.attr_id = EZB_ZCL_ATTR_TIME_TIME_STATUS_ID;
+        ezb_zcl_report_attr_cmd_req(&req);
+    }
     esp_zigbee_lock_release();
     if (rc != EZB_ERR_NONE) {
         ESP_LOGW(TAG, "time report failed: 0x%x", rc);
@@ -146,7 +166,7 @@ static void report_time(void)
  */
 void report_mgr_device_status_now(void)
 {
-    const uint8_t status = lpc_link_restart_count() != 0 ? 0x01 : 0x00;
+    const uint8_t status = device_status_now();
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
     ezb_zcl_set_attr_value(VEDGA_EP_METER1, VEDGA_CLUSTER_ID_CUSTOM, EZB_ZCL_CLUSTER_SERVER,
@@ -190,7 +210,7 @@ uint32_t report_mgr_flush(wake_state_t *st, int64_t now_us, bool *full)
         vTaskDelay(pdMS_TO_TICKS(REPORT_GROUP_GAP_MS));
     }
     if (mask & WAKE_GROUP_BIT(WAKE_GROUP_TIME)) {
-        report_time();
+        report_time(st, is_full);
         vTaskDelay(pdMS_TO_TICKS(REPORT_GROUP_GAP_MS));
     }
 

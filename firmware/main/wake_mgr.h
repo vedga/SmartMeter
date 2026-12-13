@@ -19,8 +19,13 @@
 extern "C" {
 #endif
 
-/** Run one deep-sleep cycle; never returns (ends in deep sleep). */
-void wake_mgr_run(void);
+/** Run one deep-sleep cycle; never returns (ends in deep sleep).
+ *
+ * @param image_first_boot True when this boot runs a NEW firmware image (the
+ *                         first boot after an OTA may arrive as a deep-sleep
+ *                         wake; such a boot must be treated as cold).
+ */
+void wake_mgr_run(bool image_first_boot);
 
 /** True while a factory reset is in flight (implemented in main.c next to
  *  app_zigbee_start_deep): the cycle must not sleep in the middle of it. */

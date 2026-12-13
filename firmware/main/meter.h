@@ -14,9 +14,11 @@ extern "C" {
  * meter states. Must be called before the Zigbee device is created so the
  * attribute table is seeded with the restored values.
  *
+ * @param fw_changed True when this boot runs a NEW firmware image (passed to
+ *                   lpc_link_init: the LP baselines must be resynchronised).
  * @return ESP_OK, or ESP_ERR_NO_MEM when the internal mutex cannot be created.
  */
-esp_err_t meter_init(void);
+esp_err_t meter_init(bool fw_changed);
 
 /** Send an immediate volume report for both endpoints plus the battery
  *  values; called on a short BOOT press and at startup (Zigbee lock held). */

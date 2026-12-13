@@ -4,6 +4,8 @@
 #include "ota_file_parser.h"
 #include "status_led.h"
 
+#include <string.h>
+
 #include "esp_check.h"
 #include "esp_rtc_time.h"
 #include "esp_log.h"
@@ -35,19 +37,119 @@ static bool s_hold_awake;
 /** RTC memory: the throttle spans deep sleep. */
 static RTC_DATA_ATTR int64_t s_last_query_us;
 
+/* --- boot classification (0.22.2) ------------------------------------------- */
+
+static bool s_image_first_boot;  /* this boot runs a NEW image (PENDING_VERIFY) */
+static bool s_image_unconfirmed; /* last confirmation attempt failed            */
+
 void ota_reset(void)
 {
-    /* Cold start (power-on, RESET, an OTA reboot): the RTC throttle may hold
-     * garbage from a previous firmware with a different RTC layout (task 26
-     * fix) - with a garbage "last query" timestamp the device would never
-     * poll for a new image. */
+    /* Cold start (power-on, RESET): the boot machinery restored this variable
+     * from the image anyway; this also covers the first boot of a NEW image
+     * arriving as a deep-sleep wake, where the value would be foreign data
+     * from the previous image's RTC layout (0.22.2, AGENTS.md 26). A garbage
+     * "last query" timestamp in the future would block OTA queries for
+     * months - the object spent the 0.22.0/0.22.1 transition exactly so. */
     s_last_query_us = 0;
+}
+
+/* --- image confirmation (0.22.2, OTA rollback fix) -------------------------- */
+
+/*
+ * The bootloader confirms an image with a state machine in otadata: a new
+ * image boots as PENDING_VERIFY and is aborted (rolled back) at ANY reset
+ * unless the application writes VALID first (bootloader_utility.c marks
+ * PENDING_VERIFY -> ABORTED on every boot - including every deep-sleep wake,
+ * which on this platform runs the full bootloader). The confirmation is
+ * therefore retried every cycle with a read-back: a silently lost otadata
+ * write is repaired instead of rolling the device back unnoticed.
+ */
+static bool s_image_unconfirmed;
+
+/** True when the running partition is an OTA slot (not factory). */
+static bool running_from_ota_slot(const esp_partition_t **running)
+{
+    *running = esp_ota_get_running_partition();
+    return *running != NULL && strcmp((*running)->label, "factory") != 0;
+}
+
+void ota_boot_state_init(void)
+{
+    /* One-time classification of this boot, before anything RTC-resident is
+     * used (app_main calls it first). */
+    static bool done;
+    if (done) {
+        return;
+    }
+    done = true;
+    const esp_partition_t *running;
+    esp_ota_img_states_t st;
+    s_image_unconfirmed = false;
+    s_image_first_boot  = running_from_ota_slot(&running) &&
+                          esp_ota_get_state_partition(running, &st) == ESP_OK &&
+                          st == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
+bool ota_image_first_boot(void)
+{
+    ota_boot_state_init();
+    return s_image_first_boot;
+}
+
+bool ota_image_unconfirmed(void)
+{
+    return s_image_unconfirmed;
+}
+
+bool ota_confirm_image(void)
+{
+    const esp_partition_t *running;
+    esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
+
+    if (!running_from_ota_slot(&running)) {
+        s_image_unconfirmed = false;
+        return true; /* factory image: nothing to confirm */
+    }
+
+    const esp_err_t err = esp_ota_get_state_partition(running, &st);
+    if (err == ESP_OK && st == ESP_OTA_IMG_VALID) {
+        s_image_unconfirmed = false;
+        return true;
+    }
+
+#if VEDGA_OTA_SKIP_MARK_VALID
+    /* Bench-only rollback test: leave the image pending so the next reset
+     * rolls it back. */
+    s_image_unconfirmed = true;
+    ESP_LOGW(TAG, "image confirm SKIPPED (VEDGA_OTA_SKIP_MARK_VALID=1)");
+    return false;
+#else
+    if (err != ESP_OK || st != ESP_OTA_IMG_PENDING_VERIFY) {
+        /* The otadata entry of the running slot is lost or invalid (a flash
+         * write can be lost in the field): re-select this slot as the boot
+         * target, then confirm it. */
+        ESP_LOGW(TAG, "otadata entry invalid (err 0x%x, state %d) - reselecting", err, (int)st);
+        ESP_RETURN_ON_FALSE(esp_ota_set_boot_partition(running) == ESP_OK, false, TAG,
+                            "otadata reselect failed");
+    }
+    if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK ||
+        esp_ota_get_state_partition(running, &st) != ESP_OK || st != ESP_OTA_IMG_VALID) {
+        ESP_LOGE(TAG, "image confirm failed (state %d) - rollback at the next reset", (int)st);
+        s_image_unconfirmed = true;
+        return false;
+    }
+    s_image_unconfirmed = false;
+    ESP_LOGI(TAG, "OTA image confirmed (rollback cancelled)");
+    return true;
+#endif
 }
 
 bool ota_poll_upgrade(void)
 {
     const int64_t now = esp_rtc_get_time_us();
-    if (s_last_query_us != 0 &&
+    /* `now > s_last_query_us` guards a corrupted/foreign throttle timestamp:
+     * with s_last_query_us in the future the device would never poll. */
+    if (s_last_query_us != 0 && now > s_last_query_us &&
         now - s_last_query_us < (int64_t)OTA_QUERY_PERIOD_S * 1000000) {
         return false;
     }
@@ -215,8 +317,13 @@ static void ota_progress_handler(ezb_zcl_ota_upgrade_client_progress_message_t *
     case EZB_ZCL_OTA_UPGRADE_PROGRESS_FINISH:
         ESP_LOGI(TAG, "finish, restarting in %lu s", (unsigned long)message->in.finish.count_down_delay);
         status_led_set_mode(LED_MODE_OTA_SUCCESS);
-        ota_hold_awake(false);
-        /* Show green for a moment, then reboot into the new image. */
+        /* The hold-awake flag stays SET through the restart: clearing it here
+         * lets the wake cycle win the race (it falls into deep sleep within
+         * ~0.4 s, well before the esp_restart() below), and the new image
+         * would first boot as a deep-sleep wake - inheriting the previous
+         * image's RTC memory (the 0.22.0 rollback on the object, 13.12).
+         * With the reboot being a software reset the boot machinery restores
+         * the RTC data from the new image and the first boot is cold. */
         vTaskDelay(pdMS_TO_TICKS(2000));
         esp_restart();
         break;

@@ -286,11 +286,13 @@ void time_sync_reset(bool cold)
         return; /* deep-sleep wake: the clock keeps running */
     }
 
-    /* Cold start (power-on, RESET, an OTA reboot): the RTC memory may hold
-     * garbage from a previous firmware with a different RTC layout - the
-     * lock must be re-initialised before its first use (task 26 fix). Safe
-     * without a critical section: the Zigbee task does not exist yet, only
-     * the wake cycle runs. */
+    /* Cold start (power-on, RESET): re-initialise everything RTC-resident.
+     * The spinlock too: on a single-core build it is a no-op (the mux is
+     * eliminated by the linker), but re-initialising it keeps the code
+     * correct should the target ever become dual-core. The RTC spinlock does
+     * NOT hang on foreign data - the 0.22.0 rollback theory was wrong
+     * (0.22.2, AGENTS.md 26); the real hazard is the whole RTC state block,
+     * handled by the cold branch in wake_mgr. */
     spinlock_initialize(&s_mux);
 
     portENTER_CRITICAL(&s_mux);
@@ -342,7 +344,7 @@ static void publish_server_attrs(uint32_t utc_s, uint32_t local_s)
         {EZB_ZCL_ATTR_TIME_LAST_SET_TIME_ID, "LastSetTime", &s_last_set_s},
     };
 
-    char results[sizeof(attrs) / sizeof(attrs[0]) * 12 + 1];
+    char results[sizeof(attrs) / sizeof(attrs[0]) * 22 + 1];
     size_t pos = 0;
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
@@ -351,7 +353,11 @@ static void publish_server_attrs(uint32_t utc_s, uint32_t local_s)
                                                     EZB_ZCL_CLUSTER_SERVER, attrs[i].id,
                                                     EZB_ZCL_STD_MANUF_CODE, attrs[i].value,
                                                     false);
-        pos += snprintf(results + pos, sizeof(results) - pos, " %s=0x%x", attrs[i].name, rc);
+        /* pos is clamped: wide error codes could overflow the buffer on the
+         * next iteration (sizeof - pos underflows). */
+        if (pos < sizeof(results) - 1) {
+            pos += snprintf(results + pos, sizeof(results) - pos, " %s=0x%x", attrs[i].name, rc);
+        }
     }
     esp_zigbee_lock_release();
     ESP_LOGI(TAG, "server attrs set:%s", results);

@@ -396,6 +396,32 @@ static void test_invalidate_reports_all(void)
                              wake_core_report_plan(&st, now + 4 * SEC, &cur, &full));
 }
 
+/* --- boot classification & DeviceStatus bits (0.22.2) ---------------------- */
+
+/* Any reset is a cold start. The first boot of a new image is cold too - even
+ * when it arrives as a deep-sleep wake: the OTA reboot can lose the race
+ * against the wake cycle's deep sleep, and the new image then inherits the
+ * previous image's RTC layout. A deep-sleep wake of the same image stays
+ * warm. */
+static void test_boot_is_cold(void)
+{
+    TEST_ASSERT_TRUE(wake_core_boot_is_cold(false, false));  /* reset/power-on */
+    TEST_ASSERT_TRUE(wake_core_boot_is_cold(false, true));   /* reset          */
+    TEST_ASSERT_TRUE(wake_core_boot_is_cold(true, true));    /* new image      */
+    TEST_ASSERT_FALSE(wake_core_boot_is_cold(true, false));  /* routine wake   */
+}
+
+/* DeviceStatus bits: 0 = LP restarted, 1 = first boot of a new image,
+ * 2 = image not confirmed (will roll back at the next reset). */
+static void test_device_status_bits(void)
+{
+    TEST_ASSERT_EQUAL_HEX8(0x00, wake_core_device_status(false, false, false));
+    TEST_ASSERT_EQUAL_HEX8(0x01, wake_core_device_status(true, false, false));
+    TEST_ASSERT_EQUAL_HEX8(0x02, wake_core_device_status(false, true, false));
+    TEST_ASSERT_EQUAL_HEX8(0x04, wake_core_device_status(false, false, true));
+    TEST_ASSERT_EQUAL_HEX8(0x07, wake_core_device_status(true, true, true));
+}
+
 /* Everything is reported again once an hour (ZCL max interval). The clock
  * runs from the boot (last_full_report_us = 0 after reset). */
 static void test_hourly_full_report(void)
@@ -659,6 +685,8 @@ void app_main(void)
     RUN_TEST(test_battery_not_measured);
     RUN_TEST(test_unsent_report_is_retried);
     RUN_TEST(test_invalidate_reports_all);
+    RUN_TEST(test_boot_is_cold);
+    RUN_TEST(test_device_status_bits);
     RUN_TEST(test_hourly_full_report);
     RUN_TEST(test_liveness_progress_and_timeout);
     RUN_TEST(test_loop_again);

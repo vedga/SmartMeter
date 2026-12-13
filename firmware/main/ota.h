@@ -28,9 +28,30 @@ void ota_hold_awake(bool hold);
 bool ota_poll_upgrade(void);
 
 /** Clear the OTA query throttle: cold start (the RTC state may hold garbage
- *  from a previous firmware with a different RTC layout, task 26 fix —
- *  otherwise the device would never query for a new image). */
+ *  from a previous firmware with a different RTC layout — otherwise the
+ *  device would never query for a new image). */
 void ota_reset(void);
+
+/* --- image confirmation (0.22.2, OTA rollback fix) -------------------------- */
+
+/** One-time classification of this boot, before any RTC-resident state is
+ *  used (app_main calls it first). */
+void ota_boot_state_init(void);
+
+/** True when this boot runs a NEW firmware image (the SDK's own marker: the
+ *  running OTA slot is still ESP_OTA_IMG_PENDING_VERIFY). The first boot of a
+ *  new image may arrive as a deep-sleep wake and must be treated as cold. */
+bool ota_image_first_boot(void);
+
+/** Confirm the running image (cancel the bootloader rollback) with a
+ *  read-back; repairs a lost otadata entry by re-selecting the slot. Idempotent
+ *  and cheap when the image is already confirmed, so the wake cycle calls it
+ *  every cycle. Returns true when the image is confirmed. */
+bool ota_confirm_image(void);
+
+/** True when the last confirmation attempt failed (DeviceStatus bit2): the
+ *  image will roll back at the next reset until a retry succeeds. */
+bool ota_image_unconfirmed(void);
 
 /** True while an OTA download keeps the device awake. */
 bool ota_is_holding_awake(void);

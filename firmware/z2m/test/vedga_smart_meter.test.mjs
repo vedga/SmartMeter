@@ -96,8 +96,8 @@ test('endpoint map keeps the _1/_2 suffix routing', () => {
     assert.deepEqual(definition.endpoint({}), {default: 1, '1': 1, '2': 2});
 });
 
-test('converter version is v25 (attribute tidy-up, task 26)', () => {
-    assert.equal(definition.version, '25');
+test('converter version is v26 (device status bits, 0.22.2)', () => {
+    assert.equal(definition.version, '26');
 });
 
 test('custom-cluster fromZigbee matches the decimal cluster name', () => {
@@ -258,9 +258,30 @@ test('fromZigbee survives an empty message (regression: missing data)', () => {
 
 test('battery_mv and device status live on endpoint 1 only', () => {
     assert.deepEqual(convert('64512', {[ATTR.batteryMv]: 4123, [ATTR.deviceStatus]: 1}),
-        {battery_mv: 4123, device_status: 1, device_lp_restarted: true});
+        {battery_mv: 4123, device_status: 1, device_lp_restarted: true,
+         device_image_first_boot: false, device_image_unconfirmed: false});
     assert.deepEqual(convert('64512', {[ATTR.batteryMv]: 4123, [ATTR.deviceStatus]: 1}, 2), {});
-    assert.deepEqual(convert('64512', {[ATTR.deviceStatus]: 0}), {device_status: 0, device_lp_restarted: false});
+    assert.deepEqual(convert('64512', {[ATTR.deviceStatus]: 0}),
+        {device_status: 0, device_lp_restarted: false,
+         device_image_first_boot: false, device_image_unconfirmed: false});
+});
+
+test('device status bits 1/2: image first boot and unconfirmed image (v26)', () => {
+    assert.deepEqual(convert('64512', {[ATTR.deviceStatus]: 0x02}),
+        {device_status: 2, device_lp_restarted: false,
+         device_image_first_boot: true, device_image_unconfirmed: false});
+    assert.deepEqual(convert('64512', {[ATTR.deviceStatus]: 0x04}),
+        {device_status: 4, device_lp_restarted: false,
+         device_image_first_boot: false, device_image_unconfirmed: true});
+    assert.deepEqual(convert('64512', {[ATTR.deviceStatus]: 0x07}),
+        {device_status: 7, device_lp_restarted: true,
+         device_image_first_boot: true, device_image_unconfirmed: true});
+});
+
+test('device_status exposes carry the new diagnostic binaries (v26)', () => {
+    const names = definition.exposes.map((x) => x.property?.name ?? x.property).filter(Boolean);
+    assert.ok(names.includes('device_image_first_boot'));
+    assert.ok(names.includes('device_image_unconfirmed'));
 });
 
 test('per-endpoint attributes are published for both meters', () => {

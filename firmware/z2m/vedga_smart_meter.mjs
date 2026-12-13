@@ -256,6 +256,8 @@ const fzVedgaCustom = {
             const dev = Number(data[ATTR.deviceStatus]);
             result.device_status = dev;
             result.device_lp_restarted = (dev & 0x01) !== 0;
+            result.device_image_first_boot = (dev & 0x02) !== 0;
+            result.device_image_unconfirmed = (dev & 0x04) !== 0;
         }
         if (data[ATTR.pulseCount] !== undefined) {
             result[`pulses_${ep}`] = Number(data[ATTR.pulseCount]);
@@ -431,8 +433,14 @@ const definition = {
      *       binary) replace channel_status and sensor_present; new
      *       pipe_empty (Metering Status bit3, pressure near zero with
      *       hysteresis); check_meter now also covers an LP-core restart.
-     *       The free custom IDs 0x0003/0x0007 are NOT processed. */
-    version: '25',
+     *       The free custom IDs 0x0003/0x0007 are NOT processed.
+     * v26: device_status grew two diagnostic bits (0.22.2, AGENTS.md 26) —
+     *       bit1 device_image_first_boot (first cycle after a firmware image
+     *       change; the OTA reboot can arrive as a deep-sleep wake) and bit2
+     *       device_image_unconfirmed (the image is not confirmed in otadata:
+     *       it will roll back at the next reset). The firmware re-tries the
+     *       confirmation every cycle; this bit must never stay ON. */
+    version: '26',
     // Names "1"/"2" make z2m strip the _1/_2 suffix from exposes and route
     // the matching toZigbee write to the correct endpoint.
     endpoint: (device) => ({default: 1, '1': 1, '2': 2}),
@@ -495,9 +503,13 @@ const definition = {
         e.binary('pipe_empty_2', ea.STATE, true, false).withCategory('diagnostic')
             .withDescription('Meter 2: pipe empty (pressure near zero, inferred)'),
         e.numeric('device_status', ea.STATE).withCategory('diagnostic')
-            .withDescription('Device status bits (1 = LP core was restarted)'),
+            .withDescription('Device status bits (bit0 LP restarted, bit1 first boot of a new image, bit2 image not confirmed)'),
         e.binary('device_lp_restarted', ea.STATE, true, false).withCategory('diagnostic')
             .withDescription('LP core was restarted by the safety net since power-on'),
+        e.binary('device_image_first_boot', ea.STATE, true, false).withCategory('diagnostic')
+            .withDescription('First cycle after a firmware image change (OTA)'),
+        e.binary('device_image_unconfirmed', ea.STATE, true, false).withCategory('diagnostic')
+            .withDescription('Firmware image not confirmed (will roll back at the next reset)'),
         e.text('location_1', ea.ALL).withDescription('Meter 1 location'),
         e.text('location_2', ea.ALL).withDescription('Meter 2 location'),
         e.text('local_time', ea.STATE).withCategory('diagnostic')

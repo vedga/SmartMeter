@@ -126,7 +126,8 @@ static esp_err_t lp_load_and_run(void)
     return ESP_OK;
 }
 
-esp_err_t lpc_link_init(int gpio0, int gpio1, const uint8_t *bin_start, const uint8_t *bin_end)
+esp_err_t lpc_link_init(int gpio0, int gpio1, const uint8_t *bin_start, const uint8_t *bin_end,
+                        bool fw_changed)
 {
     s_bin_start = bin_start;
     s_bin_end   = bin_end;
@@ -138,9 +139,13 @@ esp_err_t lpc_link_init(int gpio0, int gpio1, const uint8_t *bin_start, const ui
      * The wakeup source may be the LP core itself (a pulse or an LP timer) or
      * the independent hardware watchdog timer - both mean the LP state is
      * valid. Any other boot (cold start, button RESET, panic, OTA) starts a
-     * fresh LP program. */
+     * fresh LP program - and so does the first boot of a NEW image: on a
+     * deep-sleep wake the RTC baselines below hold foreign data (the previous
+     * image's layout), and reloading the LP program resynchronises them.
+     * Pulses counted after the previous image's last drain were already
+     * persisted by that image. */
     const esp_reset_reason_t reason = esp_reset_reason();
-    if (reason != ESP_RST_DEEPSLEEP) {
+    if (reason != ESP_RST_DEEPSLEEP || fw_changed) {
         ESP_RETURN_ON_ERROR(lp_load_and_run(), TAG, "start LP core");
     } else {
         s_last_wake_count = SHARED->wake_count;

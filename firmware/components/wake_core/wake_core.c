@@ -27,6 +27,26 @@ void wake_core_invalidate(wake_state_t *st)
     st->last_full_report_us = 0;
 }
 
+bool wake_core_boot_is_cold(bool deep_sleep_wake, bool image_first_boot)
+{
+    return !deep_sleep_wake || image_first_boot;
+}
+
+uint8_t wake_core_device_status(bool lp_restarted, bool image_first_boot, bool image_unconfirmed)
+{
+    uint8_t status = 0;
+    if (lp_restarted) {
+        status |= WAKE_DEVICE_LP_RESTARTED;
+    }
+    if (image_first_boot) {
+        status |= WAKE_DEVICE_IMAGE_FIRST_BOOT;
+    }
+    if (image_unconfirmed) {
+        status |= WAKE_DEVICE_IMAGE_UNCONFIRMED;
+    }
+    return status;
+}
+
 bool wake_core_liveness(wake_state_t *st, uint32_t lp_wakes, int64_t now_us)
 {
     if (lp_wakes != st->lp_wakes_seen) {

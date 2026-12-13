@@ -603,12 +603,16 @@ static void add_time_cluster(ezb_af_ep_desc_t ep_desc)
         {EZB_ZCL_ATTR_TIME_LAST_SET_TIME_ID, "LastSetTime", &last_set},
     };
 
-    char results[sizeof(attrs) / sizeof(attrs[0]) * 16 + 1];
+    char results[sizeof(attrs) / sizeof(attrs[0]) * 25 + 1];
     size_t pos = 0;
     for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
         const ezb_err_t arc = ezb_zcl_time_cluster_desc_add_attr(desc, attrs[i].id,
                                                                  attrs[i].value);
-        pos += snprintf(results + pos, sizeof(results) - pos, " %s=0x%x", attrs[i].name, arc);
+        /* pos is clamped: a wide error code could otherwise overflow the
+         * buffer on the next iteration (sizeof - pos underflows). */
+        if (pos < sizeof(results) - 1) {
+            pos += snprintf(results + pos, sizeof(results) - pos, " %s=0x%x", attrs[i].name, arc);
+        }
     }
     ESP_LOGI(TAG, "time cluster attrs add:%s (0 = added, non-zero = already present/rejected)",
              results);
@@ -669,12 +673,14 @@ static void add_analog_input_cluster(ezb_af_ep_desc_t ep_desc, uint8_t index)
         {EZB_ZCL_ATTR_ANALOG_INPUT_APPLICATION_TYPE_ID,  "ApplicationType",  &app_type},
     };
 
-    char results[sizeof(attrs) / sizeof(attrs[0]) * 20 + 1];
+    char results[sizeof(attrs) / sizeof(attrs[0]) * 29 + 1];
     size_t pos = 0;
     for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
         const ezb_err_t arc = ezb_zcl_analog_input_cluster_desc_add_attr(desc, attrs[i].id,
                                                                          attrs[i].value);
-        pos += snprintf(results + pos, sizeof(results) - pos, " %s=0x%x", attrs[i].name, arc);
+        if (pos < sizeof(results) - 1) {
+            pos += snprintf(results + pos, sizeof(results) - pos, " %s=0x%x", attrs[i].name, arc);
+        }
     }
     ESP_LOGI(TAG, "analog input attrs add:%s (0 = added, non-zero = already present/rejected)",
              results);
@@ -847,23 +853,12 @@ static esp_err_t setup_commissioning(void)
     return ESP_OK;
 }
 
-/** Confirm a freshly OTA-installed image (disable the bootloader rollback). */
+/** Confirm a freshly OTA-installed image (disable the bootloader rollback).
+ *  The logic (state read-back, otadata repair, per-cycle retry) lives in
+ *  ota_confirm_image(); the wake cycle calls it too. */
 static void mark_image_valid(void)
 {
-    const esp_partition_t *run_part = esp_ota_get_running_partition();
-    const bool running_partition_is_ota = run_part && strcmp(run_part->label, "factory") != 0;
-
-#if !VEDGA_OTA_SKIP_MARK_VALID
-    if (running_partition_is_ota) {
-        esp_ota_mark_app_valid_cancel_rollback();
-        ESP_LOGI(TAG, "OTA image marked valid");
-    } else {
-        ESP_LOGI(TAG, "Running from factory, nothing to mark valid");
-    }
-#else
-    (void)running_partition_is_ota;
-    ESP_LOGW(TAG, "OTA mark-valid SKIPPED (VEDGA_OTA_SKIP_MARK_VALID=1)");
-#endif
+    (void)ota_confirm_image();
 }
 
 /*
@@ -1053,7 +1048,14 @@ void app_main(void)
         ESP_ERROR_CHECK(err);
     }
 
-    ESP_ERROR_CHECK(meter_init());
+    /* Classify this boot before anything RTC-resident is used: the first boot
+     * of a new firmware image may arrive as a deep-sleep wake (the OTA reboot
+     * can lose the race against the wake cycle's deep sleep), and the RTC
+     * memory then holds the previous image's layout. */
+    ota_boot_state_init();
+    const bool fw_changed = ota_image_first_boot();
+
+    ESP_ERROR_CHECK(meter_init(fw_changed));
     ESP_ERROR_CHECK(battery_init());
     ESP_ERROR_CHECK(status_led_init());
     status_led_set_mode(LED_MODE_BOOT);
@@ -1090,6 +1092,6 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(button_init(button_event_handler));
     status_led_set_mode(LED_MODE_OFF);
-    wake_mgr_run();
+    wake_mgr_run(fw_changed);
 #endif
 }

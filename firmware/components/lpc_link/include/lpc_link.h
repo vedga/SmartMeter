@@ -44,8 +44,13 @@ extern "C" {
  * @param gpio1     GPIO of reed channel 1 (GPIO1 on both boards).
  * @param bin_start Start of the embedded LP binary.
  * @param bin_end   End of the embedded LP binary.
+ * @param fw_changed True when this boot runs a NEW firmware image (it may
+ *                   arrive as a deep-sleep wake, in which case the RTC
+ *                   baseline s_seen[] holds foreign data and must be
+ *                   resynchronised by reloading the LP program).
  */
-esp_err_t lpc_link_init(int gpio0, int gpio1, const uint8_t *bin_start, const uint8_t *bin_end);
+esp_err_t lpc_link_init(int gpio0, int gpio1, const uint8_t *bin_start, const uint8_t *bin_end,
+                        bool fw_changed);
 
 /**
  * @brief Drain pulse deltas and check the LP core liveness.

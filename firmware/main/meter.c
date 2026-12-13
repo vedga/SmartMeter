@@ -444,7 +444,7 @@ void meter_report_ep(uint8_t index)
  *
  * @return ESP_OK, or ESP_ERR_NO_MEM when the meter mutex cannot be created.
  */
-esp_err_t meter_init(void)
+esp_err_t meter_init(bool fw_changed)
 {
     s_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_lock, ESP_ERR_NO_MEM, TAG, "Failed to create mutex");
@@ -461,7 +461,7 @@ esp_err_t meter_init(void)
      * LP domain. Never remove it.
      */
     ESP_RETURN_ON_ERROR(lpc_link_init(VEDGA_GPIO_METER1, VEDGA_GPIO_METER2,
-                                      ulp_lpc_bin_start, ulp_lpc_bin_end),
+                                      ulp_lpc_bin_start, ulp_lpc_bin_end, fw_changed),
                         TAG, "LP pulse counter init");
 
     return ESP_OK;

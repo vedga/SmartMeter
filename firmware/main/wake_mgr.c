@@ -450,31 +450,36 @@ static void sleep_now(uint32_t sleep_ms)
     esp_deep_sleep_start();
 }
 
-void wake_mgr_run(void)
+void wake_mgr_run(bool image_first_boot)
 {
     const esp_reset_reason_t       reason = esp_reset_reason();
     const esp_sleep_wakeup_cause_t cause  = esp_sleep_get_wakeup_cause();
     const int64_t                  boot_us = esp_timer_get_time();
 
-    /* Step 0: restore the persistent state. Only a deep-sleep wake keeps it;
-     * a RESET/power-on/panic starts a fresh cycle state (and a fresh LP). */
-    const bool cold = (reason != ESP_RST_DEEPSLEEP);
+    /* Step 0: restore the persistent state. Only a deep-sleep wake of the SAME
+     * image keeps it: any reset reloaded/cleared the RTC memory, and the first
+     * boot of a NEW image may arrive as a deep-sleep wake while inheriting the
+     * previous image's RTC layout (0.22.2, AGENTS.md 26). */
+    const bool cold = wake_core_boot_is_cold(reason == ESP_RST_DEEPSLEEP, image_first_boot);
     if (cold) {
         wake_core_reset(&s_state);
         /* The wall clock too: after a RESET/power-on the RTC reference is
          * gone, so the clock is invalid until the next sync from the
-         * coordinator (a deep-sleep wake keeps it). time_sync_reset also
-         * re-initialises the RTC spinlock: after an OTA reboot the RTC
-         * memory holds garbage from the previous firmware, and its first
-         * use would hang (interrupt WDT -> bootloader rolls the new image
-         * back). */
+         * coordinator (a deep-sleep wake keeps it). */
         time_sync_reset(cold);
-        /* The same RTC-garbage class for the parts that cannot self-heal:
-         * the PipeEmpty hysteresis and the OTA query throttle (else the
-         * device would never ask for a new image after an OTA, task 26). */
+        /* The same RTC-inheritance class for the parts that cannot self-heal:
+         * the PipeEmpty hysteresis and the OTA query throttle (a garbage
+         * "last query" timestamp in the future would block OTA queries for
+         * months). */
         meter_reset_pipe_empty();
         ota_reset();
     }
+
+    /* Self-heal the image confirmation every cycle: the bootloader aborts an
+     * unconfirmed image at ANY reset (including every deep-sleep wake, which
+     * runs the full bootloader on this platform), so a lost otadata write
+     * must be repaired, not just detected (0.22.2). No-op once confirmed. */
+    ota_confirm_image();
 
     /* A user-initiated boot — power-on or the EN/RESET button (both report
      * ESP_RST_POWERON on the ESP32-C6) — opens the service window once the
